@@ -174,7 +174,7 @@ async function showSettings(page = "models") {
       <label><input type="checkbox" id="use-background">新任务使用后台宿主</label></div></div>`;
   } else if (page === "models") {
     content.innerHTML = `<h3>连接模型</h3>${modelForm()}<h3 class="settings-next">已有 .env 凭据</h3>
-      ${settingsButton("选择 .env 所在目录", 'data-model-dotenv')}
+      ${settingsButton("选择 .env 文件", 'data-model-dotenv')}
       <div id="settings-model-dotenv"></div><div id="settings-models"></div>`;
   } else if (page === "mcp") {
     content.innerHTML = workspace ? `<div class="settings-buttons">${settingsButton("重连并检查", 'data-setting-op="mcp-reconnect"')}</div>
@@ -339,12 +339,15 @@ async function changeModelDotenv(op, path) {
     loadModelChoices();
     if (settingsGeneration !== generation || !$("settings").open) return;
     await showSettings("models");
-    settingsStatus(op === "model-dotenv-select" ? "已选择 .env 凭据目录。" : "已取消使用额外的 .env。");
+    settingsStatus(op === "model-dotenv-select" ? "已选择 .env 凭据文件。" : "已取消使用额外的 .env。");
   } catch (error) {
     if (settingsGeneration === generation && $("settings").open) settingsStatus(error.message, true);
   }
 }
-window.workbenchModelDotenvChosen = path => { void changeModelDotenv("model-dotenv-select", path); };
+window.workbenchModelDotenvChosen = (path, error) => {
+  if (error) settingsStatus(error, true);
+  else if (path) void changeModelDotenv("model-dotenv-select", path);
+};
 window.workbenchAttachmentChosen = (file, error) => {
   const thread = attachmentThread;
   attachmentThread = null;

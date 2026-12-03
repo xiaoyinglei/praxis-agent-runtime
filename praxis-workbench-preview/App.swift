@@ -161,12 +161,13 @@ final class Workbench: NSObject, NSApplicationDelegate, WKNavigationDelegate, WK
             guard liveMode, let window else { return }
             let credentials = action == "choose-model-dotenv"
             let picker = NSOpenPanel()
-            picker.canChooseFiles = false
-            picker.canChooseDirectories = true
+            picker.canChooseFiles = credentials
+            picker.canChooseDirectories = !credentials
+            picker.showsHiddenFiles = credentials
             picker.allowsMultipleSelection = false
-            picker.message = credentials ? "选择存放模型 API 凭据 .env 的目录。" :
+            picker.message = credentials ? "选择名为 .env 的本机凭据文件。" :
                 "选择包含 SKILL.md 的目录，或选择存放多个 Skill 的父目录。"
-            picker.prompt = credentials ? "使用 .env 目录" : "添加 Skill 目录"
+            picker.prompt = credentials ? "使用 .env" : "添加 Skill 目录"
             if let suggested = payload["suggested"] as? String, suggested.hasPrefix("/") {
                 picker.directoryURL = URL(fileURLWithPath: suggested, isDirectory: true).deletingLastPathComponent()
             } else {
@@ -175,10 +176,18 @@ final class Workbench: NSObject, NSApplicationDelegate, WKNavigationDelegate, WK
             pickedSkillDirectory = nil
             picker.beginSheetModal(for: window) { [weak self] response in
                 guard response == .OK, let self, let url = picker.url else { return }
-                pickedSkillDirectory = url.path
-                let callback = credentials ? "window.workbenchModelDotenvChosen(path)" :
-                    "window.workbenchSkillDirectoryChosen(path)"
-                deliverToWeb(callback, arguments: ["path": url.path])
+                if credentials {
+                    guard url.lastPathComponent == ".env" else {
+                        deliverToWeb("window.workbenchModelDotenvChosen(null, '请选择名为 .env 的文件。')")
+                        return
+                    }
+                    let directory = url.deletingLastPathComponent().path
+                    pickedSkillDirectory = directory
+                    deliverToWeb("window.workbenchModelDotenvChosen(path)", arguments: ["path": directory])
+                } else {
+                    pickedSkillDirectory = url.path
+                    deliverToWeb("window.workbenchSkillDirectoryChosen(path)", arguments: ["path": url.path])
+                }
             }
         case "open-browser-extension":
             guard liveMode, let guide = URL(string: "https://playwright.dev/mcp/configuration/browser-extension") else { return }
