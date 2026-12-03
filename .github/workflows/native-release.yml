@@ -12,7 +12,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runner: macos-14
+          - runner: macos-15
             platform: darwin-arm64
           - runner: macos-15-intel
             platform: darwin-x86_64

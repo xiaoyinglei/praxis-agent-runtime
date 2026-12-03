@@ -60,7 +60,7 @@ def test_ci_keeps_native_linux_and_macos_checks_required() -> None:
 
     assert {"linux", "macos"} <= jobs.keys(), "CI must exercise both supported OS backends"
     assert jobs["linux"]["runs-on"] == "ubuntu-24.04"
-    assert jobs["macos"]["runs-on"] == "macos-14"
+    assert jobs["macos"]["runs-on"] == "macos-15"
     for name in ("linux", "macos"):
         job = jobs[name]
         assert not job.get("continue-on-error", False)

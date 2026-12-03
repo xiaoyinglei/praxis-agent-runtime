@@ -867,9 +867,18 @@ class BudgetTracker:
         self, requested: Limits | None, observe: Callable[[Connection, FamilyBudgetSnapshot], None],
     ) -> tuple[Limits, FamilyBudgetSnapshot]:
         """Preview a new child allocation under the same family CAS as provider attempts."""
-        def preview(conn: Connection) -> tuple[Limits, FamilyBudgetSnapshot]:
-            family = _family_snapshot(conn, self._thread_id, self._turn_id, self._root_limits, self._unit_costs)
+        def observe_current(conn: Connection, family: FamilyBudgetSnapshot) -> bool:
+            if not family.current(conn):
+                return False
             observe(conn, family)
+            return True
+
+        for _ in range(BUDGET_CAS_ATTEMPTS):
+            # Catch up durable counters in a writer transaction. Resolve workspace
+            # identities in a consistent read transaction after releasing the write lock.
+            family = self._read_family()
+            if not self._store.snapshot(lambda conn: observe_current(conn, family)):
+                continue
             path = family.path
             available = remaining(path[0])
             grant = limits_merge_grant(requested, available)
@@ -889,7 +898,7 @@ class BudgetTracker:
                 bounded_grant[dim] = cap
             return Limits(**bounded_grant), family
 
-        return self._store.transact(preview)
+        raise RuntimeError("budget family kept changing during child grant")
 
     def start_model(
         self, request: WireRequest, *, compaction: bool = False, use_tail: bool = False,

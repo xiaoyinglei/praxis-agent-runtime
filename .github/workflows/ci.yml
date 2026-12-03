@@ -45,7 +45,7 @@ jobs:
           bash scripts/agent_install_smoke.sh "$RUNNER_TEMP/praxis-install" --chromium
 
   macos:
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
