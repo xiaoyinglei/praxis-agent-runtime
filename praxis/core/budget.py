@@ -21,6 +21,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from functools import partial
 from sqlite3 import Connection
 from typing import Final, Literal
 from uuid import uuid4
@@ -877,7 +878,7 @@ class BudgetTracker:
             # Catch up durable counters in a writer transaction. Resolve workspace
             # identities in a consistent read transaction after releasing the write lock.
             family = self._read_family()
-            if not self._store.snapshot(lambda conn: observe_current(conn, family)):
+            if not self._store.snapshot(partial(observe_current, family=family)):
                 continue
             path = family.path
             available = remaining(path[0])

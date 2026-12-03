@@ -890,7 +890,9 @@ def test_cli_login_validates_provider_and_key_env(tmp_path: Path) -> None:
 
 
 def test_main_app_mounts_praxis_web() -> None:
-    help_result = _runner().invoke(cli_app, ["web", "login", "--help"])
+    help_result = _runner().invoke(
+        cli_app, ["web", "login", "--help"], env={"NO_COLOR": "1", "FORCE_COLOR": None, "TERM": "dumb"},
+    )
     assert help_result.exit_code == 0, help_result.output
     assert "--key-env" in help_result.output
 

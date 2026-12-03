@@ -10,6 +10,8 @@ import tarfile
 from contextlib import closing
 from pathlib import Path
 
+import pytest
+
 from praxis.interfaces.sdk import HostJobs, open_channels, open_session_controls
 from tests.praxis.acceptance.test_background_host import HostCLI, _wait_for
 
@@ -111,6 +113,11 @@ def _git(workspace: Path, *args: str) -> str:
 
 def test_phase5_wal_and_sqlite_backup_open_keep_history_and_resume_on_the_current_host(tmp_path: Path) -> None:
     cli = HostCLI(tmp_path)
+    available = subprocess.run(
+        ["git", "cat-file", "-e", f"{_PHASE5}^{{commit}}"], cwd=_ROOT, capture_output=True, timeout=20,
+    )
+    if available.returncode != 0:
+        pytest.skip("The pinned pre-release Praxis source is available only in local historical checkouts.")
     archive = tmp_path / "phase5-source"
     archive.mkdir()
     archived = subprocess.run(

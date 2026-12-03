@@ -329,6 +329,7 @@ def make_renderer(
     limits: WebLimits | None = None,
     signaler: Any = None,
 ) -> tuple[browser.PageRenderer, FakeFetchClient, list[str]]:
+    monkeypatch.setattr(browser, "_PLAYWRIGHT_AVAILABLE", True)
     monkeypatch.setattr(browser, "async_playwright", lambda: FakePlaywrightContextManager(harness))
     client = FakeFetchClient(bodies if bodies is not None else {URL: DOM.encode()})
     authorize, calls = make_authorize(verdicts or {})
@@ -562,8 +563,8 @@ def test_overall_render_deadline_maps_render_timeout(monkeypatch: pytest.MonkeyP
 
 
 def test_missing_playwright_maps_render_unavailable(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(browser, "_PLAYWRIGHT_AVAILABLE", False)
     renderer, client, _ = make_renderer(FakeHarness(), monkeypatch)
+    monkeypatch.setattr(browser, "_PLAYWRIGHT_AVAILABLE", False)
     with pytest.raises(PublicWebError) as caught:
         asyncio.run(renderer.render(URL))
     assert caught.value.code == "render_unavailable"
