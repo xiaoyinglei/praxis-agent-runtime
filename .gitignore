@@ -34,23 +34,11 @@ docs/superpowers/
 # Local-only references, design history and evaluation material.
 /learn-claude-code/
 /docs/*
+!/docs/sdk.md
 !/docs/guide.md
 !/docs/development.md
-!/docs/rollout-storage.md
-!/docs/runtime-recovery.md
-!/docs/runtime-termination.md
-!/docs/runtime-context.md
-!/docs/runtime-events.md
-!/docs/macos-command-sessions.md
-!/docs/interactive-steering.md
 !/docs/background-execution.md
-!/docs/model-request-settings.md
-!/docs/worktrees.md
-!/docs/delivery-evidence.md
-!/docs/audit-fragility-2026-10-25.md
-!/docs/assets/
-/docs/assets/*
-!/docs/assets/praxis-demo.gif
+!/docs/channels.md
 /artifacts/
 /evals/
 /CLAUDE.md
@@ -61,3 +49,5 @@ docs/superpowers/
 
 # Local agent-session state.
 .zcode/
+
+/outputs/

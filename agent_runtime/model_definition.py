@@ -29,8 +29,12 @@ from agent_runtime.core.llm_config import (
     validate_api_key_env_name,
     validate_http_url,
 )
-from agent_runtime.modeling.config import GenerationConfig, GenerationTaskConfig
-from agent_runtime.modeling.contracts import ContextCapacityPolicy, LLMCallStage, LLMStageBudget
+from agent_runtime.modeling.contracts import (
+    DEFAULT_AGENT_STAGE_BUDGETS,
+    ContextCapacityPolicy,
+    LLMCallStage,
+    LLMStageBudget,
+)
 
 
 class GenerationTaskDefinition(BaseModel):
@@ -218,7 +222,9 @@ class ModelExecutionDefinition(BaseModel):
     )
 
     runtime: RuntimeDefinition | None
-    generation: GenerationDefinition
+    # Decode and reserialize old authenticated definitions without changing
+    # their bytes. New Agent definitions do not carry unused research settings.
+    generation: GenerationDefinition | None = None
     llm_stage_budgets: dict[str, StageBudgetDefinition]
     context_capacity_policy: ContextCapacityPolicy | None = None
     auto_compact_token_limit: int | None = Field(default=None, gt=0, strict=True)
@@ -239,7 +245,7 @@ class ModelExecutionDefinition(BaseModel):
             payload.pop("auto_compact_token_limit", None)
         if self.continuation_summary_role is None:
             payload.pop("continuation_summary_role", None)
-        for key in ("reasoning", "agent_output_policy", "remote_model_id"):
+        for key in ("reasoning", "agent_output_policy", "remote_model_id", "generation"):
             if getattr(self, key) is None:
                 payload.pop(key, None)
         return dict(payload)
@@ -312,7 +318,7 @@ def build_model_execution_definition(
         location=spec.location,
     )
     # The validated declaration owns shared field names. Freeze once here;
-    # generation/budget policies and normalized identity belong to this boundary.
+    # budget policies and normalized identity belong to this boundary.
     payload = spec.model_dump(mode="python")
     payload.update(
         model_id=model_id,
@@ -320,9 +326,9 @@ def build_model_execution_definition(
         base_url=endpoint.base_url,
         location=endpoint.location,
         defaults=RequestDefaultsDefinition.model_validate(deepcopy(spec.defaults)),
-        generation=_generation_definition(config.generation),
         llm_stage_budgets={
-            stage.value: budget.model_dump() for stage, budget in effective_stage_budgets(config=config).items()
+            stage.value: budget.model_dump()
+            for stage, budget in effective_stage_budgets(config=config, spec=spec).items()
         },
         context_capacity_policy=ContextCapacityPolicy(),
         agent_output_policy="model-aware-v1",
@@ -371,24 +377,21 @@ def _validate_canonical_value(value: object) -> None:
 def effective_stage_budgets(
     *,
     config: AgentModelsConfig,
+    spec: ModelSpec,
 ) -> dict[LLMCallStage, LLMStageBudget]:
-    return {stage: budget.model_copy() for stage, budget in config.llm_stage_budgets.items()}
-
-
-def _generation_definition(config: GenerationConfig) -> GenerationDefinition:
-    def task(value: GenerationTaskConfig) -> GenerationTaskDefinition:
-        return GenerationTaskDefinition(
-            max_tokens=value.max_tokens,
-            temperature=value.temperature,
+    # Fallback output allowances leave most of a small model's window for its
+    # input. Explicit stage overrides and per-request preferences remain owned
+    # by their callers and are checked against actual capacity at admission.
+    return {
+        stage: (
+            config.llm_stage_budgets[stage].model_copy()
+            if stage in config.llm_stage_budgets
+            else default.model_copy(update={"max_output_tokens": min(
+                default.max_output_tokens, max(1, spec.context_window_tokens // 4),
+            )})
         )
-
-    return GenerationDefinition(
-        summary=task(config.summary),
-        answer=task(config.answer),
-        planner=task(config.planner),
-        synthesize=task(config.synthesize),
-        factcheck=task(config.factcheck),
-    )
+        for stage, default in DEFAULT_AGENT_STAGE_BUDGETS.items()
+    }
 
 
 __all__ = [

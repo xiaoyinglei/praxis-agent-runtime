@@ -51,11 +51,10 @@ def rendered_configs(root: Path) -> dict[Path, str]:
     for model_id in previous_public["models"].keys() | snapshot["models"].keys():
         research["models"].pop(model_id, None)
     research["models"].update(deepcopy(public_models))
-    public = {key: deepcopy(research[key]) for key in (
-        "generation", "auto_compact_token_limit", "llm_budgets", "tokenizer",
-    ) if key in research}
+    # Agent execution policies belong to the Runtime. Research generation,
+    # chunking and RAG budgets stay in models.yaml and never enter this view.
     public = {"providers": public_providers, "models": public_models,
-              "defaults": {"primary_model": default}, **public}
+              "defaults": {"primary_model": default}}
     header = (
         f"# Cloud snapshot: {snapshot['as_of']}; maintained in configs/model-catalog.yaml.\n"
         "# Regenerate with: uv run python scripts/sync_model_catalog.py\n"

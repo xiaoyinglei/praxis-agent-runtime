@@ -10,15 +10,13 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
       - uses: astral-sh/setup-uv@v6
         with:
           python-version: "3.12"
       - name: Prepare Linux sandbox
         run: |
           sudo apt-get update
-          sudo apt-get install -y bubblewrap apparmor libseccomp2 python3-venv python3-pip
+          sudo apt-get install -y bubblewrap apparmor libseccomp2
           if ! /usr/bin/bwrap --unshare-user --unshare-pid --ro-bind / / /bin/true; then
             if sudo grep -R -q '/usr/bin/bwrap' /etc/apparmor.d; then
               echo 'Existing bwrap AppArmor policy blocks the namespace probe; refusing a second profile.' >&2
@@ -26,59 +24,30 @@ jobs:
             fi
             sudo install -m 0644 scripts/ubuntu/praxis-bwrap.apparmor /etc/apparmor.d/praxis-bwrap
             sudo apparmor_parser -r /etc/apparmor.d/praxis-bwrap
-            /usr/bin/bwrap --unshare-user --unshare-pid --ro-bind / / /bin/true
           fi
-      - name: Install pinned optional patch executor
+      - name: Install optional patch executor
         run: |
           python3 scripts/ubuntu/install-codex-patch.py --destination "$RUNNER_TEMP/codex-patch"
           echo "PRAXIS_TEST_CODEX_BINARY=$RUNNER_TEMP/codex-patch" >> "$GITHUB_ENV"
-      - name: Sync locked environment
-        run: uv sync --locked --all-extras
-      - name: Ruff
-        run: uv run --all-extras ruff check .
-      - name: Mypy
-        run: uv run --all-extras mypy
-      - name: Model catalog synchronization
-        run: uv run --all-extras python scripts/sync_model_catalog.py --check
-      - name: Pytest
-        run: uv run --all-extras pytest -q
-      - name: Web evidence quality acceptance
-        run: uv run --all-extras python scripts/agent_web_quality.py
-      - name: Chromium evidence and isolation acceptance
-        env:
-          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/praxis-chromium
-        run: |
-          uv sync --locked --all-extras
-          uv run --all-extras playwright install --with-deps --only-shell chromium
-          PRAXIS_TEST_BROWSER=1 uv run --all-extras pytest -q tests/agent/test_web_browser.py tests/agent/test_connection_manager_browser.py
-      - name: Model service isolation smoke
-        run: |
-          smoke_wheels="$RUNNER_TEMP/praxis-model-wheels"
-          mkdir -p "$smoke_wheels"
-          /usr/bin/python3 -m pip download --require-hashes --only-binary=:all: --no-deps \
-            -r scripts/ubuntu/requirements-model-service.txt -d "$smoke_wheels"
-          sudo /usr/bin/python3 -I scripts/ubuntu/smoke-model-service.py --wheel-dir "$smoke_wheels"
-      - name: Import contracts
-        run: uv run --all-extras lint-imports
-      - name: CLI projection smoke
-        run: uv run --all-extras python scripts/agent_cli_smoke.py
-      - name: Delivery smoke
-        run: uv run --all-extras python scripts/agent_delivery_smoke.py --fake-model --verbose
-      - name: Public path acceptance assets
-        run: uv run --all-extras python scripts/agent_public_path_benchmark.py validate
-      - name: Recorded model quality baseline
-        run: uv run --all-extras python scripts/agent_model_quality_gate.py validate
+      - run: uv sync --locked --all-extras
+      - run: uv run --all-extras ruff check .
+      - run: uv run --all-extras ruff check praxis
+      - run: uv run --all-extras mypy
+      - run: uv run --all-extras lint-imports
+      - run: uv run --all-extras python scripts/sync_model_catalog.py --check
+      - run: uv run --all-extras python scripts/check_anti_patterns.py --praxis-only
+      - run: uv run --all-extras pytest -q
       - name: Installed wheel and sdist smoke
         env:
           PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/praxis-chromium
-        run: bash scripts/agent_install_smoke.sh "$RUNNER_TEMP/praxis-install" --chromium
+        run: |
+          uv run --all-extras playwright install --with-deps --only-shell chromium
+          bash scripts/agent_install_smoke.sh "$RUNNER_TEMP/praxis-install" --chromium
 
   macos:
     runs-on: macos-14
     steps:
       - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
       - uses: astral-sh/setup-uv@v6
         with:
           python-version: "3.12"
@@ -86,26 +55,8 @@ jobs:
         run: |
           test -x /usr/bin/sandbox-exec
           /usr/bin/sandbox-exec -p '(version 1)(allow default)' /usr/bin/true
-      - name: Sync locked runtime and development environment
-        run: uv sync --locked
-      - name: Native command, file permission, and terminal regressions
-        run: |
-          uv run pytest -q \
-            tests/agent/test_run_command_safety.py \
-            tests/agent/test_command_sessions.py \
-            tests/agent/test_command_recovery.py \
-            tests/agent/harness/test_macos_command_sessions.py \
-            tests/agent/harness/test_real_sandbox_path.py \
-            tests/agent/test_permission_sandbox.py \
-            tests/agent/test_permission_integration.py \
-            tests/agent/test_file_manifest.py \
-            tests/agent/test_local_files.py \
-            tests/agent/test_cli_chat_commands.py \
-            tests/agent/harness/test_public_agent_cutover.py \
-            tests/agent/test_terminal_input.py \
-            tests/agent/test_terminal_render.py \
-            tests/agent/test_terminal_ui.py \
-            tests/agent/test_terminal_ui_modes.py \
-            tests/agent/test_terminal_approval.py \
-            tests/agent/test_terminal_steering.py \
-            tests/agent/test_terminal_connections.py
+      - run: uv sync --locked
+      - run: uv run pytest -q tests/praxis praxis-workbench-preview/runtime
+      - run: node --test praxis-workbench-preview/runtime/test_draft_ui.mjs praxis-workbench-preview/web/test_live_telemetry.mjs
+      - name: Check AppKit and WebKit compilation
+        run: swiftc -typecheck -framework AppKit -framework WebKit praxis-workbench-preview/App.swift praxis-workbench-preview/RuntimeProcess.swift

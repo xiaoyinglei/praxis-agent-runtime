@@ -1,0 +1,101 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; base-uri 'none'; form-action 'none'">
+<title>Praxis 工作台</title>
+<link rel="stylesheet" href="style.css">
+<script defer src="scenarios.js"></script>
+<script defer src="live.js"></script>
+<script defer src="settings.js"></script>
+<script defer src="workbench.js"></script>
+</head>
+<body>
+<header class="windowbar">
+  <div class="window-brand"><span class="brand-word">praxis<span>.</span></span><span class="window-divider"></span><span>工作台</span></div>
+  <div class="window-state" id="window-state" hidden><span class="label-preview" id="environment-label">样例数据</span><span class="window-divider"></span><span class="local"><span class="signal"></span><span id="environment-state">本机预览</span></span></div>
+  <button class="utility settings-trigger" id="open-settings" type="button" hidden>设置</button>
+</header>
+<div class="workbench">
+  <nav class="sidebar" aria-label="工作区与会话">
+    <button id="create" class="create"></button>
+    <div class="side-section"><div class="side-label">工作区 <button class="utility" data-open-workspace hidden aria-label="添加本机工作区">＋</button></div><div id="workspaces"></div></div>
+    <div class="side-section conversations"><div class="side-label" id="conversation-label">会话</div><div id="sessions"></div><div id="trash" hidden></div></div>
+    <div class="side-footer" id="saved-status"></div>
+  </nav>
+  <main class="main">
+    <header class="session-header">
+      <div class="path" id="path"></div>
+      <div class="title-row"><h1 id="title"></h1><span id="status"></span></div>
+      <div class="session-meta"><span id="branch"></span><button id="inspector-toggle" class="utility" type="button"></button></div>
+    </header>
+    <section class="conversation" aria-label="会话时间线">
+      <div class="timeline-toolbar"><span>会话时间线</span><button id="earlier" class="utility"></button></div>
+      <div id="scroll" tabindex="0" aria-label="会话历史"><div id="timeline" class="timeline"></div></div>
+      <button id="jump" class="jump" hidden></button>
+    </section>
+    <div class="composer-area">
+      <form id="composer">
+        <label class="visually-hidden" for="draft">任务或后续消息</label>
+        <div class="draft-inputs" id="draft-inputs" hidden></div>
+        <textarea id="draft" rows="2" spellcheck="false" placeholder="输入任务，或说明下一步想做什么…"></textarea>
+        <div class="composer-controls">
+          <div class="composer-settings">
+            <button class="utility" id="attach-file" type="button" aria-label="添加文本附件" title="添加文本附件" hidden>＋</button>
+            <button class="utility" id="choose-skill" type="button" hidden>Skill</button>
+            <label class="mode-control" title="选择下一轮的审批模式">
+              <span id="mode-icon"></span><span class="visually-hidden">审批模式</span>
+              <select id="mode"><option value="manual">人工审批</option><option value="auto">自动模式</option></select>
+            </label>
+            <span class="model-label" id="preview-model-label">deepseek-flash</span>
+            <div class="turn-settings" id="turn-settings" hidden>
+              <div class="model-picker" id="model-picker">
+                <button class="model-trigger" id="model-trigger" type="button" aria-haspopup="menu" aria-controls="model-menu" aria-expanded="false" disabled>
+                  <span id="model-icon" aria-hidden="true"></span><span id="model-choice">模型</span><span id="model-chevron" aria-hidden="true"></span>
+                </button>
+                <div class="model-menu" id="model-menu" role="menu" aria-label="选择模型" hidden></div>
+              </div>
+              <label class="effort-control">
+                <span class="effort-caption">思考</span><output id="effort-choice" for="effort-slider" aria-hidden="true">高</output>
+                <span class="effort-range" id="effort-range">
+                  <span class="effort-track" aria-hidden="true"></span>
+                  <span class="effort-stops" id="effort-stops" aria-hidden="true"></span>
+                  <input id="effort-slider" type="range" min="0" max="3" step="1" aria-label="思考强度">
+                </span>
+              </label>
+            </div>
+          </div>
+          <div class="send-group"><span class="shortcut">⌘ ↵</span><button id="send" class="send" type="submit" aria-label="发送"></button></div>
+        </div>
+      </form>
+      <div class="composer-footer"><div><span id="composer-note"></span> <button id="stop" class="utility" data-stop hidden>暂停样例</button></div><label class="scenario-label">情景 <select id="scenario" aria-label="下次运行的演示情景"><option value="standard">标准流程</option><option value="failure">失败与恢复</option><option value="long">长回复</option></select></label></div>
+    </div>
+  </main>
+  <aside class="inspector" id="inspector" aria-label="检查台">
+    <div class="inspector-header"><div><div class="inspector-caption"><span class="caption-square"></span>本轮任务</div><h2>检查台</h2></div><button id="inspector-close" class="icon-button" aria-label="收起检查台"></button></div>
+    <div id="tabs" class="tabs" role="tablist" aria-label="检查台分类"></div>
+    <div id="panel" class="panel" role="tabpanel" tabindex="0"></div>
+  </aside>
+</div>
+<div class="thread-actions" id="thread-actions" role="menu" aria-label="会话操作" hidden></div>
+<dialog class="workbench-settings" id="settings" aria-labelledby="settings-title">
+  <header class="settings-header">
+    <div><h2 id="settings-title">Praxis 设置</h2><p id="settings-project"></p></div>
+    <button class="action" id="close-settings" type="button" aria-label="关闭设置">关闭</button>
+  </header>
+  <nav class="settings-nav" aria-label="设置分类">
+    <button type="button" data-settings-page="start">开始使用</button>
+    <button type="button" data-settings-page="models">模型</button>
+    <button type="button" data-settings-page="browser">浏览器</button>
+    <button type="button" data-settings-page="mcp">MCP</button>
+    <button type="button" data-settings-page="skills">Skills</button>
+    <button type="button" data-settings-page="plugins">插件</button>
+  </nav>
+  <div class="settings-body" id="settings-content"></div>
+  <footer class="settings-footer"><p id="settings-status" role="status" aria-live="polite"></p></footer>
+</dialog>
+<div class="toast" id="toast" role="status" hidden></div>
+<div class="visually-hidden" role="status" id="announcement"></div>
+</body>
+</html>

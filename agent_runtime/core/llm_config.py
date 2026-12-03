@@ -11,12 +11,7 @@ from urllib.parse import urlsplit
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from agent_runtime.core.generation_settings import ReasoningCapabilities
-from agent_runtime.modeling.config import GenerationConfig
-from agent_runtime.modeling.contracts import (
-    DEFAULT_LLM_STAGE_BUDGETS,
-    LLMCallStage,
-    LLMStageBudget,
-)
+from agent_runtime.modeling.contracts import LLMCallStage, LLMStageBudget
 
 _ENVIRONMENT_NAME_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
@@ -335,10 +330,9 @@ class AgentModelsConfig(BaseModel):
     default_model: str
     fallback_model: str | None = None
     auto_compact_token_limit: int | None = Field(default=None, gt=0, strict=True)
-    generation: GenerationConfig = Field(default_factory=GenerationConfig)
-    llm_stage_budgets: dict[LLMCallStage, LLMStageBudget] = Field(
-        default_factory=lambda: {stage: budget.model_copy() for stage, budget in DEFAULT_LLM_STAGE_BUDGETS.items()}
-    )
+    # Optional overrides; Runtime defaults are resolved once for each model and
+    # frozen in its execution definition, not copied into every catalog.
+    llm_stage_budgets: dict[LLMCallStage, LLMStageBudget] = Field(default_factory=dict)
 
     @field_validator("models", mode="before")
     @classmethod
@@ -365,12 +359,5 @@ class AgentModelsConfig(BaseModel):
 
         if self.fallback_model and self.fallback_model not in self.models:
             raise ValueError(f"fallback_model not found in models: {self.fallback_model}")
-
-        # Context compaction is optional in serialized configs. New definitions
-        # derive independent model capacity and keep llm_summarize's output cap.
-        missing_stages = set(DEFAULT_LLM_STAGE_BUDGETS).difference(self.llm_stage_budgets)
-        extra_stages = set(self.llm_stage_budgets).difference(LLMCallStage)
-        if missing_stages or extra_stages:
-            raise ValueError("llm_stage_budgets must define every active LLM stage exactly once")
 
         return self

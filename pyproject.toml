@@ -12,6 +12,7 @@ requires-python = ">=3.12,<3.14"
 dependencies = [
   "beautifulsoup4>=4.13.3",
   "cryptography>=45,<49",
+  "h11>=0.16,<0.17",
   "httpx[socks]>=0.28.1",
   "httpcore>=1.0.9,<2",
   "anyio>=4,<5",
@@ -29,7 +30,7 @@ dependencies = [
   "tokenizers>=0.22.2",
   "typer>=0.15.2",
   "pyyaml>=6.0.2",
-  "mcp>=1.27.0",
+  "mcp>=1.27.0,<2",
   "fastapi>=0.136.1",
   "uvicorn>=0.46.0",
   "jsonschema>=4.26.0",
@@ -72,22 +73,25 @@ local-mlx = [
 
 [dependency-groups]
 dev = [
+  "hypothesis>=6.100",
   "import-linter>=2.11",
   "mypy>=1.15.0",
   "pytest>=8.3.5",
+  "pytest-timeout>=2.4.0",
   "ruff>=0.11.0",
   "types-regex>=2025.7.34",
 ]
 
 [project.scripts]
-agent = "agent_runtime.cli:agent_app"
+agent = "praxis.interfaces.cli:app"
 rag = "rag.cli:app"
+praxis = "praxis.interfaces.cli:app"
 
 [tool.hatch.build.targets.sdist]
 exclude = ["/.agents", "/.claude", "/.vscode", "/.import_linter_cache"]
 
 [tool.hatch.build.targets.wheel]
-packages = ["agent_runtime", "rag"]
+packages = ["agent_runtime", "rag", "praxis"]
 
 [tool.hatch.build.targets.wheel.force-include]
 "configs/agent-models.yaml" = "agent_runtime/_data/models.yaml"
@@ -95,15 +99,17 @@ packages = ["agent_runtime", "rag"]
 "configs/models.yaml" = "rag/_data/models.yaml"
 
 [tool.pytest.ini_options]
-testpaths = ["tests"]
+testpaths = ["tests", "praxis-workbench-preview/runtime"]
 pythonpath = ["."]
+# 全局单测超时：挂起的测试必须中止，绝不允许变孤儿进程吃内存过夜（2026-11-13 事故教训）
+timeout = 60
 
 [tool.ruff]
 line-length = 120
 target-version = "py312"
 # Immutable evaluation outputs, including model-generated code and failed samples.
 # Keep checking the maintained evaluation runners in the parent directory.
-extend-exclude = ["evals/context_management/deepseek-*"]
+extend-exclude = ["evals/context_management/deepseek-*", "praxis"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "B", "UP", "N"]
@@ -113,7 +119,7 @@ python_version = "3.12"
 mypy_path = ["."]
 strict = true
 warn_unused_configs = true
-packages = ["agent_runtime", "rag"]
+packages = ["agent_runtime", "rag", "praxis"]
 
 [[tool.mypy.overrides]]
 module = [

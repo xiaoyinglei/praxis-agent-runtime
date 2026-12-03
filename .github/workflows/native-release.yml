@@ -28,6 +28,18 @@ jobs:
           python-version: "3.12"
       - name: Build standalone distribution
         run: python scripts/build_native_bundle.py --out-dir native-dist --expected-platform '${{ matrix.platform }}'
+      - uses: actions/setup-node@v4
+        if: startsWith(matrix.platform, 'darwin-')
+        with:
+          node-version: '22'
+      - name: Build optional browser companions
+        if: startsWith(matrix.platform, 'darwin-')
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          for python in 3.12 3.13; do
+            uv run --no-project --python "$python" python scripts/build_browser_plugin.py --out-dir native-dist --expected-platform "$PLATFORM"
+          done
       - uses: actions/upload-artifact@v4
         with:
           name: native-${{ matrix.platform }}
@@ -59,6 +71,12 @@ jobs:
             test -f "native-dist/praxis-$target.tar.gz"
             test -f "native-dist/praxis-$target.tar.gz.sha256"
           done
+          for target in darwin-arm64 darwin-x86_64; do
+            for abi in cp312 cp313; do
+              test -f "native-dist/praxis-browser-$target-$abi.zip"
+              test -f "native-dist/praxis-browser-$target-$abi.zip.sha256"
+            done
+          done
           (cd native-dist && cat ./*.sha256 | sha256sum --check)
           cat > /tmp/praxis-release-notes.md <<'NOTES'
           Install without Python, uv or virtual-environment setup:
@@ -67,8 +85,12 @@ jobs:
           curl -fsSL https://raw.githubusercontent.com/xiaoyinglei/praxis-agent-runtime/main/install.sh | sh
           ```
 
-          Run `agent setup` to enter your own DeepSeek API key, then `agent chat`.
+          Follow the [model setup in the README](https://github.com/xiaoyinglei/praxis-agent-runtime/blob/main/README.md)
+          to configure your provider with `agent models add`, `agent models login`, and `agent models set-default`.
+          Then run `agent chat`.
           Archives include standalone CPython and locked base dependencies; they do not include MLX or model weights.
+          On macOS, install the optional browser capability with `agent plugin install browser`.
+          The companion uses your existing Google Chrome and keeps its dependencies outside the base distribution.
           Linux command execution requires the documented Bubblewrap/libseccomp system backend.
           These are native builds; no test suite was executed for this release.
           NOTES

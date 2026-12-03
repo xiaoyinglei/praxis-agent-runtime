@@ -243,10 +243,21 @@ DEFAULT_LLM_STAGE_BUDGETS: dict[LLMCallStage, LLMStageBudget] = {
 }
 
 
+# Only these stages are dispatched by the Agent. Keep research defaults above
+# unchanged for RAG; a continuation summary has its own output allowance.
+DEFAULT_AGENT_STAGE_BUDGETS: dict[LLMCallStage, LLMStageBudget] = {
+    LLMCallStage.AGENT_STEP: DEFAULT_LLM_STAGE_BUDGETS[LLMCallStage.AGENT_STEP].model_copy(),
+    LLMCallStage.CONTEXT_COMPACTION: LLMStageBudget(max_input_tokens=None, max_output_tokens=8192),
+    LLMCallStage.LLM_SUMMARIZE: DEFAULT_LLM_STAGE_BUDGETS[LLMCallStage.LLM_SUMMARIZE].model_copy(),
+}
+
+
 def parse_llm_stage_budgets(
     raw: object,
+    *,
+    defaults: Mapping[LLMCallStage, LLMStageBudget] = DEFAULT_LLM_STAGE_BUDGETS,
 ) -> dict[LLMCallStage, LLMStageBudget]:
-    parsed = {stage: budget.model_copy() for stage, budget in DEFAULT_LLM_STAGE_BUDGETS.items()}
+    parsed = {stage: budget.model_copy() for stage, budget in defaults.items()}
     if not isinstance(raw, Mapping):
         return parsed
     for raw_stage, raw_budget in raw.items():
@@ -259,6 +270,7 @@ def parse_llm_stage_budgets(
 
 
 __all__ = [
+    "DEFAULT_AGENT_STAGE_BUDGETS",
     "DEFAULT_LLM_STAGE_BUDGETS",
     "LLMCallResult",
     "LLMCallStage",

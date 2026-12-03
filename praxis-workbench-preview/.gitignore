@@ -1,0 +1,8 @@
+.build/
+/Praxis Workbench Preview.app/
+/Praxis Workbench.app/
+__pycache__/
+
+/Release/
+
+/DESIGN.md

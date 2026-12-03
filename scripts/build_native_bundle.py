@@ -23,6 +23,7 @@ def run(*args: str, cwd: Path, env: dict[str, str]) -> str:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out-dir", type=Path, required=True)
+    parser.add_argument("--standalone-python", type=Path, help="Reuse an installed standalone Python 3.12")
     parser.add_argument("--expected-platform", help="Fail if the runner differs from the requested release target")
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[1]
@@ -38,13 +39,19 @@ def main() -> None:
     with tempfile.TemporaryDirectory(prefix="praxis-native-build-") as directory:
         work = Path(directory).resolve()
         env = dict(os.environ, UV_PYTHON_INSTALL_DIR=str(work / "interpreters"), UV_PYTHON_INSTALL_BIN="0")
-        print("Preparing standalone Python 3.12", flush=True)
-        run("uv", "python", "install", "--no-bin", "3.12", cwd=root, env=env)
-        python = run("uv", "python", "find", "--no-project", "--system", "--managed-python", "3.12",
-                     cwd=work, env=env)
+        if args.standalone_python is None:
+            print("Preparing standalone Python 3.12", flush=True)
+            run("uv", "python", "install", "--no-bin", "3.12", cwd=root, env=env)
+            python = run("uv", "python", "find", "--no-project", "--system", "--managed-python", "3.12",
+                         cwd=work, env=env)
+        else:
+            python = str(args.standalone_python.resolve(strict=True))
         prefix = Path(run(python, "-I", "-c", "import sys; print(sys.base_prefix)", cwd=work, env=env)).resolve()
-        if not prefix.is_relative_to((work / "interpreters").resolve()):
+        if args.standalone_python is None and not prefix.is_relative_to(work / "interpreters"):
             raise ValueError("Build interpreter must belong to this temporary build")
+        python_minor = run(python, "-I", "-c", "import sys; print(sys.version_info[:2])", cwd=work, env=env)
+        if python_minor != "(3, 12)" or not (prefix / "bin" / "python3").is_file():
+            raise ValueError("Native bundles require a standalone Python 3.12 installation")
         bundle = work / "praxis"
         runtime = bundle / "python"
         shutil.copytree(prefix, runtime, symlinks=True)
@@ -95,17 +102,20 @@ def main() -> None:
         launcher.write_text(
             '#!/bin/sh\nset -eu\n'
             'root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)\n'
-            'exec "$root/python/bin/python3" -I -c '
-            "'from agent_runtime.cli import agent_app; agent_app(prog_name=\"agent\")' \"$@\"\n"
+            'exec "$root/python/bin/python3" -I -m praxis.interfaces.cli "$@"\n'
         )
         launcher.chmod(0o755)
         (bundle / "VERSION").write_text(version + "\n")
         shutil.copyfile(root / "LICENSE", bundle / "LICENSE")
         commit = run("git", "rev-parse", "HEAD", cwd=root, env=env)
+        source_dirty = bool(run("git", "status", "--porcelain", cwd=root, env=env))
         python_version = run(bundled_python, "-I", "-c", "import platform; print(platform.python_version())",
                              cwd=root, env=env)
         (bundle / "BUILD.json").write_text(json.dumps(
-            {"version": version, "commit": commit, "python": python_version, "platform": f"{system}-{arch}"},
+            {
+                "version": version, "commit": commit, "source_dirty": source_dirty,
+                "wheel_sha256": wheel_hash, "python": python_version, "platform": f"{system}-{arch}",
+            },
             indent=2,
         ) + "\n")
         for path in bundle.rglob("*"):
