@@ -8,6 +8,8 @@ __pycache__/
 .pytest_cache/
 .ruff_cache/
 .mypy_cache/
+/.hypothesis/
+/.import_linter_cache/
 .coverage
 coverage.xml
 htmlcov/
@@ -41,6 +43,8 @@ docs/superpowers/
 !/docs/channels.md
 /artifacts/
 /evals/
+/dist/
+/.vscode/settings.json
 /CLAUDE.md
 /claude.md
 
