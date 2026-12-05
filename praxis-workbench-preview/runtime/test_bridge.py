@@ -1,0 +1,482 @@
+"""Exercise the shipping stdio boundary with a real SDK, store, and tool."""
+
+import asyncio
+import json
+import os
+import queue
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+
+class BridgeTest(unittest.TestCase):
+    def setUp(self):
+        storage = tempfile.TemporaryDirectory(prefix="praxis-workbench-")
+        self.addCleanup(storage.cleanup)
+        self.base = Path(storage.name)
+        self.workspace = self.base / "workspace"
+        self.workspace.mkdir()
+        for args in [
+            ("init", "-q"),
+            (
+                "-c",
+                "user.name=Acceptance",
+                "-c",
+                "user.email=qa@example.test",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "base",
+            ),
+        ]:
+            subprocess.run(["/usr/bin/git", "-C", self.workspace, *args], check=True)
+        self.script = self.base / "responses.json"
+        self.script.write_text(
+            json.dumps(
+                [
+                    {
+                        "content": "先记录计划，然后写入报告。",
+                        "reasoning": "fixture-hidden-reasoning-marker",
+                        "tool_calls": [
+                            {
+                                "call_id": "plan",
+                                "name": "update_plan",
+                                "arguments": {"plan": [{"step": "写报告", "status": "in_progress"}]},
+                            }
+                        ],
+                    },
+                    {
+                        "content": "等待写入审批。",
+                        "tool_calls": [
+                            {
+                                "call_id": "write",
+                                "name": "write",
+                                "arguments": {"path": "report.txt", "content": "accepted\n"},
+                            }
+                        ],
+                        "usage": {"input_tokens": 97, "output_tokens": 22, "cached_input_tokens": 12},
+                    },
+                    {"content": "报告已经写入。", "usage": {"input_tokens": 112, "output_tokens": 6}},
+                ]
+            ),
+            encoding="utf-8",
+        )
+        self.request_id = 0
+        self.launch()
+
+    def launch(self):
+        env = os.environ | {"PRAXIS_CONFIG_DIR": str(self.base / "config")}
+        entry = Path(__file__).with_name("bridge.py")
+        self.child = subprocess.Popen(
+            [sys.executable, "-u", entry, "--scripted", self.script, "--scripted-delay", "0.25"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=env,
+        )
+        self.addCleanup(self.close)
+        child = self.child
+        incoming = self.incoming = queue.Queue()
+        self.notifications = []
+        threading.Thread(target=lambda: [incoming.put(line) for line in child.stdout], daemon=True).start()
+
+    def close(self):
+        if self.child.poll() is None:
+            self.child.stdin.close()
+            self.child.wait(timeout=10)
+        self.child.stdout.close()
+        self.child.stderr.close()
+
+    def request(self, op, **data):
+        self.request_id += 1
+        req = {"id": self.request_id, "op": op, "workspace": str(self.workspace), **data}
+        self.assertTrue(os.path.exists(Path(__file__).with_name("bridge.py")), "missing workbench bridge")
+        self.child.stdin.write(json.dumps(req) + "\n")
+        self.child.stdin.flush()
+        while True:
+            response = json.loads(self.incoming.get(timeout=10))
+            if response.get("id") == self.request_id:
+                return response
+            self.notifications.append(response)
+
+    def ok(self, op, **data):
+        response = self.request(op, **data)
+        self.assertNotIn("error", response)
+        return response["result"]
+
+    def wait_for(self, status, thread="test-thread"):
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            view = self.ok("view", thread=thread)
+            if view["turn"] and view["turn"]["status"] == status and not view["busy"]:
+                return view
+            time.sleep(0.08)
+        self.fail(f"did not reach {status}: {view}")
+
+    def test_approval_survives_relaunch_and_is_bound_to_the_original_request(self):
+        thread = "test-thread"
+        self.assertEqual(self.ok("workspace")["threads"], [])
+        self.ok("submit", thread=thread, text="写报告", mode="ask", revision=0)
+        waiting = self.wait_for("paused")
+        request = waiting["turn"]["pending"][0]
+        turn = waiting["turn"]["id"]
+        pause = waiting["turn"]["status_seq"]
+        self.assertTrue(any(n["event"] == "stream" and n["phase"] == "text" for n in self.notifications))
+        self.assertFalse((self.workspace / "report.txt").exists())
+        self.assertEqual(waiting["plan"]["steps"][0]["step"], "写报告")
+        self.close()
+        self.launch()
+        reopened = self.wait_for("paused")
+        self.assertEqual(reopened["turn"]["pending"], [request])
+        stale = self.request(
+            "decide", thread=thread, turn=turn, request=request["seq"], pause=pause - 1, verdict="allow"
+        )
+        self.assertIn("error", stale)
+        self.assertFalse((self.workspace / "report.txt").exists())
+        self.ok("decide", thread=thread, turn=turn, request=request["seq"], pause=pause, verdict="allow")
+        completed = self.wait_for("completed")
+        self.assertTrue(
+            (self.workspace / "report.txt").exists(),
+            [
+                (
+                    item["payload"].get("tool_name"),
+                    item["payload"].get("status"),
+                    item["payload"].get("error_code"),
+                )
+                for item in completed["items"]
+                if item["kind"] == "tool_result"
+            ],
+        )
+        self.assertEqual((self.workspace / "report.txt").read_text(), "accepted\n")
+        self.assertTrue(any(i["kind"] == "approval_decision" for i in completed["items"]))
+        self.assertTrue(
+            any(
+                i["kind"] == "model_response" and i["payload"]["usage"]["cached_input_tokens"] == 12
+                for i in completed["items"]
+            )
+        )
+        self.assertIn("+accepted", self.ok("diff", thread=thread)["files"][0]["patch"])
+        older = self.ok("view", thread=thread, before=completed["items"][3]["seq"], limit=2)
+        self.assertEqual(len(older["items"]), 2)
+        self.assertTrue(all(i["seq"] < completed["items"][3]["seq"] for i in older["items"]))
+        anchor = completed["items"][6]["seq"]
+        reopened_window = self.ok("view", thread=thread, around=anchor, limit=2)
+        self.assertEqual(reopened_window["items"][2]["seq"], anchor)
+        self.assertTrue(reopened_window["has_more"])
+        config = self.workspace / ".praxis" / "delivery_checks.json"
+        config.write_text(json.dumps({"checks": {"report": {"command": "grep -qx accepted report.txt"}}}))
+        self.ok("verify", thread=thread, turn=turn, check="report")
+        verifying = self.wait_for("paused")
+        verification_turn = verifying["turn"]
+        self.assertNotEqual(verification_turn["id"], turn)
+        self.ok(
+            "decide",
+            thread=thread,
+            turn=verification_turn["id"],
+            request=verification_turn["pending"][0]["seq"],
+            pause=verification_turn["status_seq"],
+            verdict="allow",
+        )
+        result = self.wait_for("completed")
+        check = next(
+            item["payload"]
+            for item in result["review"]
+            if item["kind"] == "tool_result" and item["payload"]["tool_name"] == "verify_changes"
+        )
+        self.assertEqual(check["metadata"]["exit_code"], 0)
+        self.assertEqual(check["metadata"]["source_turn_id"], turn)
+
+    def test_model_stream_exposes_progress_and_usage_without_private_text(self):
+        thread = "telemetry"
+        self.ok("submit", thread=thread, text="运行用量检查", mode="on-request", revision=0)
+        completed = self.wait_for("completed", thread)
+        notices = [item for item in self.notifications if item.get("event") == "stream"]
+        started = [item for item in notices if item["phase"] == "start"]
+        self.assertTrue(started and started[0]["usage"]["input_tokens"] > 0)
+        self.assertEqual(started[0]["usage"]["source"], "estimated")
+        self.assertTrue(
+            any(
+                item["phase"] == "progress"
+                and item["activity"] == "reasoning"
+                and item["usage"]["output_tokens"] > 0
+                for item in notices
+            )
+        )
+        final = [item for item in notices if item["phase"] == "commit"]
+        self.assertEqual(final[-1]["usage"]["output_tokens"], 6)
+        actions = [item["payload"] for item in completed["review"] if item["kind"] == "model_response"]
+        self.assertTrue(actions[0]["reasoning_present"])
+        self.assertEqual(actions[0]["tool_call_count"], 1)
+        self.assertEqual(actions[1]["usage"]["cached_input_tokens"], 12)
+        self.assertGreater(completed["turn"]["finished_at"], completed["turn"]["started_at"])
+        self.assertNotIn("fixture-hidden-reasoning-marker", json.dumps([completed, notices]))
+
+    def test_completed_turn_keeps_draft_cursor_across_relaunch(self):
+        thread = "follow-up"
+        first = self.ok("draft", thread=thread, text="第一轮", revision=0)
+        self.ok("submit", thread=thread, text="第一轮", mode="on-request", revision=first["revision"])
+        completed = self.wait_for("completed", thread)
+        consumed = completed["draft"]
+        self.assertFalse(consumed["editable"])
+        self.assertEqual(consumed["turn"], completed["turn"]["id"])
+        cursor = completed["draft_revision"]
+        self.assertEqual(cursor, consumed["revision"])
+        self.close()
+        self.launch()
+        resumed = self.ok("view", thread=thread)
+        self.assertEqual(resumed["draft_revision"], cursor)
+        follow_up = self.ok("draft", thread=thread, text="重开后发送第二轮", revision=cursor)
+        self.ok("submit", thread=thread, mode="on-request", text=follow_up["text"], revision=follow_up["revision"])
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            second = self.ok("view", thread=thread)
+            if second["turn"]["id"] != completed["turn"]["id"] and not second["busy"]:
+                messages = [item["payload"]["text"] for item in second["items"] if item["kind"] == "user_message"]
+                self.assertEqual(messages, ["第一轮", "重开后发送第二轮"])
+                return
+            time.sleep(0.08)
+        self.fail("second user message was never submitted")
+
+    def test_draft_revisions_guard_submission(self):
+        thread = "draft-thread"
+        draft = self.ok("draft", thread=thread, text="first", revision=0)
+        changed = self.ok("draft", thread=thread, text="second", revision=draft["revision"])
+        self.assertIn(
+            "error", self.request("submit", thread=thread, text="first", mode="ask", revision=draft["revision"])
+        )
+        self.assertEqual(self.ok("view", thread=thread)["draft"]["revision"], changed["revision"])
+        self.assertEqual(self.ok("view", thread=thread)["draft"]["text"], "second")
+
+    def test_switch_to_automatic_rechecks_a_pending_tool_under_the_same_turn(self):
+        thread = "mode-thread"
+        selected = self.ok(
+            "submit", thread=thread, text="写报告", mode="ask", revision=0, model="deepseek-flash", effort="low"
+        )
+        self.assertTrue(selected["accepted"])
+        waiting = self.wait_for("paused", thread)
+        original = waiting["turn"]
+        self.assertEqual(original["effort"], "low")
+        self.assertFalse((self.workspace / "report.txt").exists())
+        self.ok("mode", thread=thread, mode="on-request", turn=original["id"], pause=original["status_seq"])
+        done = self.wait_for("completed", thread)
+        self.assertEqual(done["turn"]["id"], original["id"])
+        self.assertEqual(done["turn"]["effort"], "low")
+        self.assertEqual((self.workspace / "report.txt").read_text(), "accepted\n")
+        self.assertFalse(any(item["kind"] == "approval_decision" for item in done["items"]))
+
+    def test_switch_during_model_stream_changes_the_next_tool_decision(self):
+        thread = "running-mode"
+        self.ok("submit", thread=thread, text="写报告", mode="ask", revision=0)
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            current = self.ok("view", thread=thread, mode="ask")
+            if current["turn"] and current["turn"]["status"] == "running":
+                break
+            time.sleep(0.02)
+        else:
+            self.fail("did not observe a running turn")
+        self.assertEqual(self.ok("mode", thread=thread, mode="on-request")["outcome"], "next_dispatch")
+        done = self.wait_for("completed", thread)
+        self.assertEqual(done["turn"]["id"], current["turn"]["id"])
+        self.assertFalse(any(item["kind"] == "approval_request" for item in done["items"]))
+        self.assertEqual((self.workspace / "report.txt").read_text(), "accepted\n")
+
+    def test_live_review_accepts_a_human_decision_at_the_exact_pause(self):
+        self.exercise_live_review(change_mode=False)
+
+    def test_review_model_setting_only_uses_explicit_flash_or_legacy_environment_opt_in(self):
+        from bridge import Bridge, WorkbenchModel
+
+        bridge = Bridge(None)
+        self.addCleanup(bridge.temporary_config.cleanup)
+
+        def direct_selection(_, model, **options):
+            return WorkbenchModel(model, "deepseek", "direct"), "test-key"
+
+        with patch.object(bridge, "select_model", side_effect=direct_selection):
+            self.exercise_review_model_setting(bridge)
+
+    def exercise_review_model_setting(self, bridge):
+        with (
+            patch("bridge.os.environ", {"PRAXIS_APPROVAL_MODEL": "deepseek-flash"}),
+            patch.object(bridge, "direct_config") as store,
+            patch("bridge.model_adapter_for") as adapter,
+            patch("bridge.ModelApprovalReviewer") as reviewer,
+            patch("bridge.open_session") as session,
+        ):
+            bridge.model_session(
+                self.workspace, "prefs", "on-request", None, "deepseek-v4-pro", None, review_model=""
+            )
+            reviewer.assert_not_called()
+            self.assertEqual(session.call_args.kwargs["approval_review_model"], "")
+            bridge.model_session(self.workspace, "prefs", "on-request", None, "deepseek-v4-pro", None)
+            self.assertEqual(
+                [call.args for call in store.call_args_list],
+                [("deepseek-v4-pro",), ("deepseek-v4-pro",), ("deepseek-flash",)],
+            )
+            adapter.assert_called_once_with(store.return_value.resolve_spec.return_value, "test-key")
+            reviewer.assert_called_once_with(adapter.return_value)
+            self.assertIs(session.call_args.kwargs["approval_reviewer"], reviewer.return_value)
+
+        with (
+            patch("bridge.os.environ", {}),
+            patch.object(bridge, "direct_config") as store,
+            patch("bridge.model_adapter_for") as adapter,
+            patch("bridge.ModelApprovalReviewer") as reviewer,
+            patch("bridge.open_session"),
+        ):
+            bridge.model_session(
+                self.workspace, "prefs", "on-request", None, "deepseek-flash", None, review_model="deepseek-flash"
+            )
+            adapter.assert_called_once_with(store.return_value.resolve_spec.return_value, "test-key")
+            reviewer.assert_called_once_with(adapter.return_value)
+
+        with self.assertRaisesRegex(ValueError, "审查模型"):
+            asyncio.run(bridge.handle({"op": "view", "workspace": str(self.workspace), "review_model": "other"}))
+
+    def test_live_review_allows_switching_back_to_manual_at_the_exact_pause(self):
+        self.exercise_live_review(change_mode=True)
+
+    def exercise_live_review(self, *, change_mode):
+        from bridge import Bridge
+
+        from praxis.interfaces.sdk import ScriptedAdapter, load_scripted_responses, open_session
+
+        class WaitingReviewer:
+            async def review(self, request):
+                await asyncio.Future()
+
+        script = self.base / "review-responses.json"
+        script.write_text(
+            json.dumps(
+                [
+                    {
+                        "content": "准备读取文档。",
+                        "tool_calls": [
+                            {
+                                "call_id": "docs",
+                                "name": "web_fetch",
+                                "arguments": {"url": "https://docs.example.org/schema", "render": False},
+                            }
+                        ],
+                    },
+                    {"content": "文档读取未获批准。"},
+                ]
+            ),
+            encoding="utf-8",
+        )
+
+        class ReviewBridge(Bridge):
+            def model_session(self, root, thread, mode, turn, model, effort):
+                return open_session(
+                    root,
+                    ScriptedAdapter(load_scripted_responses(script)),
+                    thread_id=thread,
+                    mode=mode,
+                    approval_reviewer=WaitingReviewer(),
+                )
+
+        async def exercise():
+            bridge = ReviewBridge(script)
+            fields = {"workspace": str(self.workspace), "thread": "live-review", "mode": "on-request"}
+
+            async def request(op, **extra):
+                return await bridge.handle({"op": op, **fields, **extra})
+
+            try:
+                await request("submit", text="读取资料", revision=0)
+                async with asyncio.timeout(4):
+                    while True:
+                        current = await request("view")
+                        turn = current["turn"]
+                        if turn and turn.get("reviewing"):
+                            break
+                        await asyncio.sleep(0.02)
+                self.assertTrue(current["busy"])
+                request_seq = turn["pending"][0]["seq"]
+                self.assertEqual(turn["reviewing"], request_seq)
+                original = {"turn": turn["id"], "pause": turn["status_seq"]}
+                if change_mode:
+                    op, action = "mode", {"mode": "ask"}
+                else:
+                    op, action = "decide", {"request": request_seq, "verdict": "deny"}
+                with self.assertRaises(ValueError):
+                    await request(op, **{**original, "pause": original["pause"] - 1}, **action)
+                self.assertTrue((await request(op, **original, **action))["accepted"])
+                await asyncio.wait_for(next(iter(bridge.tasks.values())), timeout=4)
+                final = await request("view", **({"mode": "ask"} if change_mode else {}))
+                reviews = [item["payload"] for item in final["review"] if item["kind"] == "approval_review"]
+                self.assertEqual([p["phase"] for p in reviews], ["started", "finished"])
+                self.assertEqual({p["request_seq"] for p in reviews}, {request_seq})
+                self.assertEqual(reviews[-1]["verdict"], "superseded")
+                if change_mode:
+                    self.assertEqual(final["turn"]["requested_mode"], "ask")
+                    self.assertTrue(final["turn"]["pending"])
+                else:
+                    facts = [i["payload"] for i in final["review"] if i["kind"] == "approval_decision"]
+                    self.assertEqual([(p["source"], p["verdict"]) for p in facts], [("human", "deny")])
+                    self.assertEqual(final["turn"]["status"], "completed")
+            finally:
+                for task in bridge.tasks.values():
+                    task.cancel()
+                await asyncio.gather(*bridge.tasks.values(), return_exceptions=True)
+                bridge.temporary_config.cleanup()
+
+        with patch("bridge.send"), patch.dict(os.environ, {"PRAXIS_CONFIG_DIR": str(self.base / "config")}):
+            asyncio.run(exercise())
+
+    def test_automatic_mode_preserves_an_explicit_ask_rule(self):
+        from praxis.interfaces.sdk import PermissionPolicy, ToolRule
+
+        folder = self.workspace / ".praxis"
+        folder.mkdir()
+        policy = PermissionPolicy(tools=(ToolRule(pattern="write", decision="ask"),))
+        (folder / "permissions.json").write_text(policy.model_dump_json())
+        thread = "ask-rule"
+        self.ok("submit", thread=thread, text="写报告", mode="ask", revision=0)
+        original = self.wait_for("paused", thread)["turn"]
+        self.ok("mode", thread=thread, mode="on-request", turn=original["id"], pause=original["status_seq"])
+        self.wait_for("paused", thread)
+        renewed = self.ok("view", thread=thread, mode="on-request")["turn"]
+        self.assertEqual(renewed["id"], original["id"])
+        self.assertNotEqual(renewed["pending"][0]["seq"], original["pending"][0]["seq"])
+        self.assertFalse((self.workspace / "report.txt").exists())
+
+    def test_model_choices_and_effort_change_the_outbound_request(self):
+        from praxis.adapters.models.openai_compat import OpenAICompatAdapter
+        from praxis.interfaces.sdk import ModelSpec
+        from praxis.protocol.models import ModelSettings
+
+        catalog = self.ok("models")
+        self.assertEqual([entry["id"] for entry in catalog], ["deepseek-flash", "deepseek-v4-pro"])
+        self.assertTrue(all(entry["available"] and entry["source"] == "scripted" for entry in catalog))
+        self.assertIn("max", catalog[1]["efforts"])
+        self.assertIn("error", self.request("submit", thread="models", text="test", revision=0, model="unknown"))
+        adapter = OpenAICompatAdapter(
+            ModelSpec(
+                "deepseek-v4-pro",
+                base_url="https://api.deepseek.com/v1",
+                provider_options={"extra_body": {"thinking": {"type": "enabled"}, "reasoning_effort": "high"}},
+            ),
+            api_key="mock",
+        )
+        request = json.loads(adapter.build_request((), (), ModelSettings(reasoning_effort="none")).serialized_json)
+        self.assertEqual(request["model"], "deepseek-v4-pro")
+        self.assertNotIn("reasoning_effort", request)
+        self.assertEqual(request["extra_body"]["thinking"], {"type": "disabled"})
+        enabled = json.loads(adapter.build_request((), (), ModelSettings(reasoning_effort="high")).serialized_json)
+        self.assertEqual(enabled["reasoning_effort"], "high")
+        self.assertEqual(enabled["extra_body"]["thinking"], {"type": "enabled"})
+
+
+if __name__ == "__main__":
+    unittest.main()

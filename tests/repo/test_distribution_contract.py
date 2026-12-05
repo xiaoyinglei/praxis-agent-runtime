@@ -34,9 +34,7 @@ def _wheel_members(wheel: Path) -> set[str]:
 
 def _entry_point(wheel: Path, command: str) -> str:
     with zipfile.ZipFile(wheel) as archive:
-        metadata_files = [
-            name for name in archive.namelist() if name.endswith(".dist-info/entry_points.txt")
-        ]
+        metadata_files = [name for name in archive.namelist() if name.endswith(".dist-info/entry_points.txt")]
         assert len(metadata_files) == 1, f"expected one entry_points.txt, found: {metadata_files}"
         parser = configparser.ConfigParser(interpolation=None)
         parser.read_string(archive.read(metadata_files[0]).decode("utf-8"))
@@ -48,9 +46,12 @@ def test_wheel_contains_runtime_and_excludes_legacy_agent(tmp_path: Path) -> Non
     names = _wheel_members(wheel)
     legacy_agent_prefix = "rag/" + "agent/"
 
-    assert "agent_runtime/cli.py" in names
+    assert "praxis/interfaces/cli/__main__.py" in names
+    assert not any(
+        name.startswith(("agent_runtime/cli.py", "agent_runtime/agent.py", "agent_runtime/harness/")) for name in names
+    )
     assert not any(name.startswith(legacy_agent_prefix) for name in names)
-    assert _entry_point(wheel, "agent") == "agent_runtime.cli:agent_app"
+    assert _entry_point(wheel, "agent") == "praxis.interfaces.cli:app"
 
 
 def test_ci_keeps_native_linux_and_macos_checks_required() -> None:
@@ -59,7 +60,7 @@ def test_ci_keeps_native_linux_and_macos_checks_required() -> None:
 
     assert {"linux", "macos"} <= jobs.keys(), "CI must exercise both supported OS backends"
     assert jobs["linux"]["runs-on"] == "ubuntu-24.04"
-    assert jobs["macos"]["runs-on"] == "macos-14"
+    assert jobs["macos"]["runs-on"] == "macos-15"
     for name in ("linux", "macos"):
         job = jobs[name]
         assert not job.get("continue-on-error", False)
@@ -79,27 +80,9 @@ def test_macos_ci_runs_real_sandbox_command_file_and_terminal_regressions() -> N
     assert "uv sync --locked" in commands
     assert "--all-extras" not in commands, "native regressions must not duplicate the heavy RAG/MLX install"
     assert "uv run pytest -q" in commands
-    for path in (
-        "tests/agent/test_run_command_safety.py",
-        "tests/agent/test_command_sessions.py",
-        "tests/agent/test_command_recovery.py",
-        "tests/agent/harness/test_macos_command_sessions.py",
-        "tests/agent/harness/test_real_sandbox_path.py",
-        "tests/agent/test_permission_sandbox.py",
-        "tests/agent/test_permission_integration.py",
-        "tests/agent/test_file_manifest.py",
-        "tests/agent/test_local_files.py",
-        "tests/agent/test_cli_chat_commands.py",
-        "tests/agent/harness/test_public_agent_cutover.py",
-        "tests/agent/test_terminal_input.py",
-        "tests/agent/test_terminal_render.py",
-        "tests/agent/test_terminal_ui.py",
-        "tests/agent/test_terminal_ui_modes.py",
-        "tests/agent/test_terminal_approval.py",
-        "tests/agent/test_terminal_steering.py",
-        "tests/agent/test_terminal_connections.py",
-    ):
-        assert path in commands, f"missing native macOS regression: {path}"
+    assert "uv run pytest -q tests/praxis praxis-workbench-preview/runtime" in commands
+    assert "node --test praxis-workbench-preview/runtime/test_draft_ui.mjs" in commands
+    assert "swiftc -typecheck" in commands
 
 
 def test_linux_ci_runs_full_gates_then_smokes_installed_distributions() -> None:
@@ -112,17 +95,9 @@ def test_linux_ci_runs_full_gates_then_smokes_installed_distributions() -> None:
         "uv sync --locked --all-extras",
         "uv run --all-extras ruff check .",
         "uv run --all-extras mypy",
-        "uv run --all-extras pytest -q",
-        "uv run --all-extras python scripts/agent_web_quality.py",
-        "uv run --all-extras playwright install --with-deps --only-shell chromium",
-        "PRAXIS_TEST_BROWSER=1 uv run --all-extras pytest -q tests/agent/test_web_browser.py "
-        "tests/agent/test_connection_manager_browser.py",
-        "sudo /usr/bin/python3 -I scripts/ubuntu/smoke-model-service.py --wheel-dir",
         "uv run --all-extras lint-imports",
-        "uv run --all-extras python scripts/agent_cli_smoke.py",
-        "uv run --all-extras python scripts/agent_delivery_smoke.py --fake-model --verbose",
-        "uv run --all-extras python scripts/agent_public_path_benchmark.py validate",
-        "uv run --all-extras python scripts/agent_model_quality_gate.py validate",
+        "uv run --all-extras python scripts/sync_model_catalog.py --check",
+        "uv run --all-extras pytest -q",
         "bash scripts/agent_install_smoke.sh",
     ]
 
@@ -138,13 +113,12 @@ def test_linux_ci_runs_full_gates_then_smokes_installed_distributions() -> None:
     smoke = (ROOT / "scripts/agent_install_smoke.sh").read_text(encoding="utf-8")
     assert 'uv build --python 3.12 --out-dir "$out/dist"' in smoke
     assert "uv export --locked --all-extras --no-dev --no-hashes --no-emit-project" in smoke
-    assert '[[ ${#wheel[@]} -eq 1 && ${#sdist[@]} -eq 1 ]]' in smoke
+    assert "[[ ${#wheel[@]} -eq 1 && ${#sdist[@]} -eq 1 ]]" in smoke
     assert 'cd "$work/$profile/workspace"' in smoke
     assert 'uv venv --no-project --python 3.12 "$venv"' in smoke
     assert 'uv pip install --python "$python" --constraint "$out/constraints.txt" "$requirement"' in smoke
     assert '"$venv/bin/agent" --help' in smoke
     assert '"$venv/bin/agent" run --help' in smoke
-    assert '"$python" -I "$repo/scripts/agent_delivery_smoke.py" --fake-model' in smoke
     assert '"$venv/bin/rag" --help' in smoke
     assert 'verify wheel "${wheel[0]}" "${wheel[0]}"' in smoke
     assert 'verify sdist "${sdist[0]}" "${sdist[0]}"' in smoke

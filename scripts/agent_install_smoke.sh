@@ -2,12 +2,14 @@
 # Verify the built distributions from fresh environments outside the checkout.
 set -euo pipefail
 
-if [[ $# -lt 1 || $# -gt 2 || ( $# -eq 2 && $2 != --chromium ) ]]; then
-    echo "Usage: bash scripts/agent_install_smoke.sh NEW_EVIDENCE_DIR [--chromium]" >&2
+if [[ $# -lt 1 || $# -gt 2 || ( $# -eq 2 && $2 != --chromium && $2 != --base-only ) ]]; then
+    echo "Usage: bash scripts/agent_install_smoke.sh NEW_EVIDENCE_DIR [--chromium|--base-only]" >&2
     exit 2
 fi
 
-chromium=${2:-}
+profile_option=${2:-}
+chromium=
+if [[ "$profile_option" == "--chromium" ]]; then chromium=1; fi
 if [[ -n "$chromium" && "${PLAYWRIGHT_BROWSERS_PATH:-}" != /* ]]; then
     echo "Set PLAYWRIGHT_BROWSERS_PATH to the absolute path to an installed Chromium cache." >&2
     exit 2
@@ -35,18 +37,19 @@ uv export --locked --all-extras --no-dev --no-hashes --no-emit-project \
 verify_base() {
     "$venv/bin/agent" --help
     "$venv/bin/agent" run --help
-    "$venv/bin/agent" background status --help
-    "$venv/bin/agent" connections --help
-    "$venv/bin/agent" model list --source
+    "$venv/bin/agent" host status --help
+    "$venv/bin/agent" models list
     "$python" -I - "$artifact" <<'PY'
 import json
 import sys
 from importlib.metadata import distribution, distributions
+from importlib.util import find_spec
 from importlib.resources import files
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
 import agent_runtime
+import praxis
 from agent_runtime.modeling.tokenization import TokenAccountingService, TokenizerContract
 from rag.models.runtime import resolve_runtime_config
 
@@ -54,8 +57,12 @@ package = distribution("praxis-agent")
 direct_url = json.loads(package.read_text("direct_url.json") or "{}")
 assert Path(unquote(urlsplit(direct_url["url"]).path)) == Path(sys.argv[1]), direct_url
 assert "archive_info" in direct_url, direct_url
-assert Path(agent_runtime.__file__).resolve().is_relative_to(Path(sys.prefix).resolve())
-print("Installed package", package.version, agent_runtime.__file__, direct_url)
+assert agent_runtime.__spec__.origin is None
+assert all(find_spec(f"agent_runtime.{name}") is None for name in ("agent", "cli", "host_worker"))
+assert next(entry.value for entry in package.entry_points if entry.name == "agent") == "praxis.interfaces.cli:app"
+assert Path(praxis.__file__).resolve().is_relative_to(Path(sys.prefix).resolve())
+print("Installed Praxis", praxis.__file__)
+print("Installed package", package.version, direct_url)
 print(package.read_text("WHEEL"), end="")
 
 installed = {dist.metadata["Name"].lower() for dist in distributions()}
@@ -63,15 +70,15 @@ assert {"pandas", "openpyxl", "pymupdf", "python-docx", "scipy", "matplotlib"} <
 assert {
     "docling", "flagembedding", "torch", "transformers", "mlx-lm", "pymilvus", "playwright", "pytest"
 }.isdisjoint(installed)
-for module in ("pandas", "openpyxl", "fitz", "docx", "scipy", "matplotlib"):
+for module in ("pandas", "openpyxl", "pymupdf", "docx", "scipy", "matplotlib"):
     __import__(module)
 
 agent_data = files("agent_runtime")
 assert agent_data.joinpath("_data", "models.yaml").is_file()
 assert agent_data.joinpath("_data", "model-catalog.yaml").is_file()
-assert "连接服务" in agent_data.joinpath("connection_assets", "index.html").read_text(encoding="utf-8")
-for asset in ("style.css", "app.js"):
-    assert agent_data.joinpath("connection_assets", asset).is_file()
+assert files("praxis.adapters.models").joinpath(
+    "_model_data", "deepseek_v41_flash_1017_tokenizer.json.gz",
+).is_file()
 tokenizer = TokenAccountingService(TokenizerContract("", "deepseek-v4-official", "deepseek-v4-official"))
 assert tokenizer.budget_count_source() == "tokenizers:deepseek-v4-official"
 assert tokenizer.count_for_budget("安装验证") > 0
@@ -85,7 +92,108 @@ except FileNotFoundError:
 else:
     raise AssertionError("An explicit missing catalog must report the missing path")
 PY
-    "$python" -I "$repo/scripts/agent_delivery_smoke.py" --fake-model
+    "$python" -I - <<'PY'
+import asyncio
+import json
+import os
+import subprocess
+import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+from praxis import TurnStatus, open_controls, open_session
+
+workspace = Path.cwd()
+launcher = Path(sys.executable).with_name("agent")
+script = workspace / "scripted-provider.json"
+script.write_text(json.dumps([
+    {"content": "", "tool_calls": [
+        {"call_id": "command", "name": "bash", "arguments": {"command": "printf installed-seatbelt"}},
+    ]},
+    {"content": "installed CLI and host"},
+]))
+
+
+def invoke(*arguments: str) -> str:
+    attempt = subprocess.run(
+        [str(launcher), *arguments, "--workspace", str(workspace)],
+        check=True, text=True, capture_output=True, timeout=20,
+    )
+    print(attempt.stdout, end="")
+    return attempt.stdout
+
+
+assert "installed CLI and host" in invoke("run", "Smoke test the CLI.", "--scripted", str(script))
+with open_controls(workspace) as session:
+    assert session.turns()[0].status == "completed"
+    if sys.platform == "darwin":
+        (receipt,) = [item for item in session.items() if item.kind == "tool_result"]
+        assert receipt.payload["status"] == "ok" and "installed-seatbelt" in str(receipt.payload["content"])
+
+
+class Handler(BaseHTTPRequestHandler):
+    def do_POST(self):
+        self.rfile.read(int(self.headers["Content-Length"]))
+        base = {"id": "local", "object": "chat.completion.chunk", "created": 0, "model": "installed-sdk"}
+        body = [
+            {**base, "choices": [{"index": 0, "delta": {"content": "installed SDK"}, "finish_reason": "stop"}]},
+            {**base, "choices": [], "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}},
+        ]
+        data = ("".join("data: " + json.dumps(event) + "\n\n" for event in body) + "data: [DONE]\n\n").encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def log_message(self, *args):
+        pass
+
+
+server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+worker = threading.Thread(target=server.serve_forever, daemon=True)
+worker.start()
+os.environ["PRAXIS_INSTALL_SMOKE_API_KEY"] = "loopback-fixture"
+endpoint = f"http://127.0.0.1:{server.server_port}/v1"
+subprocess.run([
+    str(launcher), "models", "add", "installed-sdk", "--provider", "openai-compatible",
+    "--base-url", endpoint, "--api-key-env", "PRAXIS_INSTALL_SMOKE_API_KEY", "--context-window", "16000",
+], check=True, capture_output=True, text=True, timeout=20)
+
+
+async def sdk_smoke() -> None:
+    async with open_session(workspace, thread_id="sdk-smoke", model="installed-sdk") as session:
+        result = await session.submit("Smoke test the public SDK.")
+        assert result.status is TurnStatus.COMPLETED and result.output == "installed SDK"
+        assert session.result(result.turn_id).output == result.output
+
+
+try:
+    asyncio.run(sdk_smoke())
+finally:
+    server.shutdown()
+    server.server_close()
+    worker.join(timeout=5)
+invoke("host", "start", "--scripted", str(script))
+try:
+    queued = json.loads(invoke("run", "Smoke test the detached host.", "--background", "--thread", "host-smoke"))
+    assert queued["state"] == "queued"
+    with open_controls(workspace, thread_id="host-smoke") as session:
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            turns = session.turns()
+            if turns and turns[0].status == "completed":
+                assert session.result(turns[0].turn_id).output == "installed CLI and host"
+                break
+            time.sleep(0.05)
+        else:
+            raise RuntimeError("installed host did not finish its accepted job")
+finally:
+    assert json.loads(invoke("host", "stop"))["state"] == "stopped"
+print("PASS installed agent CLI, public SDK, and detached host")
+PY
 }
 
 verify_extra() {
@@ -168,6 +276,7 @@ sdist=("$out"/dist/*.tar.gz)
 [[ ${#wheel[@]} -eq 1 && ${#sdist[@]} -eq 1 ]]
 verify wheel "${wheel[0]}" "${wheel[0]}"
 verify sdist "${sdist[0]}" "${sdist[0]}"
+if [[ "$profile_option" == "--base-only" ]]; then exit 0; fi
 verify browser "${wheel[0]}" "${wheel[0]}[browser]"
 verify rag "${wheel[0]}" "${wheel[0]}[rag]"
 if [[ "$(uname -sm)" == 'Darwin arm64' ]]; then

@@ -38,7 +38,6 @@ from agent_runtime.model_definition import (
     build_model_execution_definition,
 )
 from agent_runtime.model_registry import UserModelDefinition, UserModelRegistryStore
-from agent_runtime.modeling.config import GenerationConfig, GenerationTaskConfig
 from agent_runtime.modeling.contracts import (
     LLMCallStage,
     LLMStageBudget,
@@ -65,7 +64,6 @@ class ResolvedModel:
     capabilities: ModelCapabilities
     token_accounting: TokenAccountingService
     request_defaults: RequestDefaultsDefinition
-    generation_config: GenerationConfig
     definition_revision: str | None = None
     pricing_micros_per_1m: Mapping[str, int | None] = field(default_factory=dict)
     pricing_revision: str | None = None
@@ -84,9 +82,6 @@ class ModelResolver(Protocol):
 
     @property
     def fallback_model(self) -> str | None: ...
-
-    @property
-    def generation_config(self) -> GenerationConfig: ...
 
     def resolve(self, model_id: str) -> ResolvedModel: ...
 
@@ -149,10 +144,6 @@ class ModelRegistry:
     @property
     def fallback_model(self) -> str | None:
         return self._config.fallback_model
-
-    @property
-    def generation_config(self) -> GenerationConfig:
-        return self._config.generation
 
     @property
     def model_ids(self) -> tuple[str, ...]:
@@ -418,8 +409,7 @@ class ModelRegistry:
                 "models": agent_models,
                 "default_model": default_model,
                 "fallback_model": data.get("fallback_model", default_model),
-                "generation": _parse_generation_config(data.get("generation")),
-                "llm_stage_budgets": parse_llm_stage_budgets(data.get("llm_budgets")),
+                "llm_stage_budgets": parse_llm_stage_budgets(data.get("llm_budgets"), defaults={}),
                 "auto_compact_token_limit": data.get("auto_compact_token_limit"),
             }
         )
@@ -543,7 +533,6 @@ class ModelRegistry:
             capabilities=capabilities,
             token_accounting=token_accounting,
             request_defaults=definition.defaults,
-            generation_config=_generation_config_from_definition(definition),
             definition_revision=definition.definition_revision,
             continuation_summary_role=_definition_summary_role(definition),
             pricing_micros_per_1m=pricing,
@@ -594,25 +583,6 @@ def _definition_summary_role(definition: ModelExecutionDefinition) -> Literal["c
     # Newly declared models always freeze their configured value.
     return (
         "assistant" if definition.provider_name == "deepseek" and definition.model_id == "deepseek-flash" else "context"
-    )
-
-
-def _generation_config_from_definition(
-    definition: ModelExecutionDefinition,
-) -> GenerationConfig:
-    def task(name: str) -> GenerationTaskConfig:
-        value = getattr(definition.generation, name)
-        return GenerationTaskConfig(
-            max_tokens=value.max_tokens,
-            temperature=value.temperature,
-        )
-
-    return GenerationConfig(
-        summary=task("summary"),
-        answer=task("answer"),
-        planner=task("planner"),
-        synthesize=task("synthesize"),
-        factcheck=task("factcheck"),
     )
 
 
@@ -767,33 +737,6 @@ def _agent_provider_kind(entry: dict[str, object]) -> str:
 
 def _normalized_provider_value(value: object) -> str:
     return str(value or "").strip().lower().replace("-", "_")
-
-
-def _parse_generation_config(raw: object) -> GenerationConfig:
-    if not isinstance(raw, dict):
-        return GenerationConfig()
-
-    def parse_task(name: str) -> GenerationTaskConfig:
-        entry = raw.get(name)
-        if not isinstance(entry, dict):
-            return GenerationTaskConfig()
-        _reject_unknown_keys(
-            entry,
-            {"max_tokens", "temperature"},
-            where=f"generation.{name}",
-        )
-        return GenerationTaskConfig(
-            max_tokens=int(entry["max_tokens"]) if "max_tokens" in entry else None,
-            temperature=float(entry["temperature"]) if "temperature" in entry else None,
-        )
-
-    return GenerationConfig(
-        summary=parse_task("summary"),
-        answer=parse_task("answer"),
-        planner=parse_task("planner"),
-        synthesize=parse_task("synthesize"),
-        factcheck=parse_task("factcheck"),
-    )
 
 
 def _validate_raw_catalog(data: object) -> None:
