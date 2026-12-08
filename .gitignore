@@ -39,6 +39,7 @@ docs/superpowers/
 !/docs/sdk.md
 !/docs/guide.md
 !/docs/development.md
+!/docs/architecture.md
 !/docs/background-execution.md
 !/docs/channels.md
 /artifacts/

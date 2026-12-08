@@ -13,15 +13,18 @@ uv run python scripts/sync_model_catalog.py --check
 
 生成脚本将已核验接口声明的条目同步到公开目录 `configs/agent-models.yaml`，并更新 `configs/models.yaml` 中对应的云模型条目。移除或降为仅元数据的受管型号会从两份运行配置撤下；保留研究目录中的本地、嵌入和其他旧定义。后者不自动成为本次核验范围。检查模式不写文件，CI 检查两份视图是否过期。wheel 同时包含公开配置和带来源的快照。
 
-公开 CLI 和 Python SDK 继续使用现有 ModelRegistry / ModelControlPlane，没有新增运行时解析器。默认模型仍为 `deepseek-flash`。普通用户只需配置所选模型的 Key，再切换模型；内置条目的容量无需重复手填。
+## 在当前 Praxis 运行时使用
+
+本页的表格是维护时的元数据快照。终端 CLI 从宿主注册库读取已登记模型，用 `agent models list` 查看当前配置。首次使用通过 `agent models add` 登记连接和模型，再用 `agent models login` 保存凭据，或提供连接所引用的环境变量。SDK 和 CLI 可显式选用已登记别名。在 Workbench 中可以查看模型设置并选择模型。
 
 ```bash
-uv run agent model list --source
-uv run agent setup --model kimi-k3 --no-mcp
-uv run agent chat --model kimi-k3
+agent models list
+agent models show work
+agent models check work
+agent chat --model work
 ```
 
-安装包使用模型登记能力，不联网自动更新目录。需要后续更新时重新核验官方资料、修改维护源、再生成与测试。即使元数据快照不变，服务商也可能更新模型别名背后的权重。
+`work` 代表本机已登记的模型。连接检查会发送真实请求。配置步骤见 [使用指南](../docs/guide.md#模型和凭据)。维护声明时仍从目录快照生成发布视图。
 
 ## 覆盖范围
 

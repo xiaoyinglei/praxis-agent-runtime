@@ -1,16 +1,12 @@
 # Praxis
 
-Praxis 是面向本机项目的编码代理。它通过明确的工具与权限操作工作区，并把用户输入、计划、审批、工具回执和原始证据写入同一份运行记录。
+**面向本机项目的编码代理。** 在项目目录里交代目标、让代理操作工作区，再用计划、改动和测试回执核对结果。需要审批、预算或故障恢复时，可以从原来的执行记录继续。
 
-[使用指南](docs/guide.md) · [Python SDK](docs/sdk.md) · [后台执行](docs/background-execution.md)
+[快速上手](#快速上手) · [使用指南](docs/guide.md) · [系统架构](docs/architecture.md) · [Python SDK](docs/sdk.md) · [开发与构建](docs/development.md)
 
-## macOS 工作台
+## 快速上手
 
-从 Finder 打开本机 DMG 中的 Praxis Workbench，再选择要操作的项目文件夹。在模型设置中可以配置模型、测试连接并设置默认模型。已有本地凭据文件时，可选择本机 `.env` 文件。Praxis 按模型连接配置里的变量名查找凭据。
-
-## 命令行安装和运行
-
-需要 Python 3.12 或 3.13。构建并安装当前候选 wheel 后，在目标项目里配置模型。
+使用 Python 3.12 或 3.13 和 uv。从本仓库构建 wheel，再到你的项目目录配置模型并启动终端会话。
 
 ```bash
 uv build --wheel
@@ -22,54 +18,25 @@ agent models add work --provider openai-compatible \
   --api-key-env WORK_MODEL_API_KEY --context-window 65536 --max-output 4096
 agent models login work
 agent models set-default work
-agent chat
+agent chat --thread first-task
 ```
 
-也可以用现有进程环境中的 `WORK_MODEL_API_KEY`，或在注册模型前通过本机安全的凭据加载方式设置它。连接验证用 `agent models check work`，会发送真实请求。
+将 URL、模型 ID、上下文与输出上限替换为你的服务配置。有进程环境变量时，也可以直接提供 `WORK_MODEL_API_KEY`。连接检查用 `agent models check work`，会发送真实请求。可先给代理一个能查验结果的小任务，例如“找出负责 CSV 解析的入口，列出相关测试和文件位置”。[使用流程与离线演练](docs/guide.md)
 
-```bash
-agent run "修复配置加载失败并运行相关测试" --thread config-fix
-agent status TURN_ID
-agent resume TURN_ID --confirm
-agent chat --thread config-fix
-```
+## 选择入口
 
-运行记录默认保存在工作区 `.praxis/praxis.sqlite`。意外中断后可用原 Turn ID 续跑。需要审批或对账时，状态会显示相应调用 ID。命令工具在 macOS 上使用 Seatbelt。模型、MCP 和凭据使用宿主配置，工具运行在当前工作区的权限策略下。
+| 入口 | 适合场景 | 从这里开始 |
+| --- | --- | --- |
+| 终端 CLI | 对话、一次性任务、脚本与故障恢复 | `agent chat`、`agent run`、`agent status` |
+| macOS Workbench | 在桌面上选项目、配置模型、查看计划与结果 | 从当前源码构建本机 DMG，打开后选择项目文件夹。[构建方法](docs/development.md#构建独立包和-workbench) |
+| Python SDK | 把代理嵌入自己的异步程序 | `from praxis import open_session, open_controls`。[调用示例](docs/sdk.md) |
+| 后台宿主 | 让任务在终端关闭后继续，由另一个进程查看 | `agent host start` 与 `agent run --background`。[后台指南](docs/background-execution.md) |
 
-在 macOS 上可选装浏览器插件，使用本机 Google Chrome 读取动态网页或验证本地应用。
+## 从任务到交付
 
-```bash
-agent plugin install browser
-agent plugin status browser
-```
+- **Thread 和 Turn**。Thread 串起多轮工作，每次提交创建一个 Turn。状态、模型回复、工具调用、审批和回执写入工作区的 SQLite 记录；用 Turn ID 定位与续跑。[状态与恢复](docs/guide.md#执行查看和恢复)
+- **权限与执行**。单独审查文件、网络和工具权限。需要子进程隔离的工具使用 macOS Seatbelt。Ubuntu 可以运行 CLI 和可用的工具，依赖子进程沙箱的操作会拒绝派发。[Ubuntu 使用说明](DEPLOY_UBUNTU.md)
+- **验证与发布**。可按原 Turn 预览变更，用配置好的检查验证指定快照，再审阅提交或发布动作。[交付流程](docs/guide.md#核对变更与交付)
+- **扩展与协作**。在聊天中用 F10 浏览 MCP、Skills 和可选插件。后台可接收已配置来源的 GitHub 或飞书事件，并观察指定提交的 CI。[扩展指南](docs/guide.md#聊天里的能力面板) · [渠道配置](docs/channels.md)
 
-本机构建的候选用 `agent plugin install browser --from PATH` 安装配套制品。 [浏览器使用指南](docs/guide.md#可选浏览器插件)
-
-## Python SDK
-
-```python
-import asyncio
-from praxis import open_session
-
-
-async def main() -> None:
-    async with open_session("/path/to/project", thread_id="config-fix") as session:
-        result = await session.submit("修复配置加载失败并运行相关测试")
-        print(result.turn_id, result.status, result.output)
-
-
-asyncio.run(main())
-```
-
-SDK、CLI 和后台宿主共用 Praxis Session/Turn 执行链。用 `open_session(..., resume_turn_id=turn_id)` 重开执行上下文，再调用 `resume`。用 `open_controls` 查看已提交事件和请求取消。 [SDK 方法和退出状态](docs/sdk.md)
-
-## 开发验证
-
-```bash
-uv sync --locked
-uv run pytest tests/praxis -q
-uv run ruff check praxis
-uv run lint-imports
-```
-
-用 `scripts/build_native_bundle.py` 构建独立 macOS 候选。许可证见 [MIT](LICENSE)。
+许可证见 [MIT](LICENSE)。
