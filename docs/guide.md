@@ -1,105 +1,157 @@
 # Praxis 使用指南
 
-## 安装与模型
+## 第一次运行
 
-使用项目生成的 wheel 和 Python 3.12 或 3.13。macOS 独立候选包含 Python 和依赖。
+先在项目目录选择一个具体、可查验的任务。CLI 适合在任何编辑器旁工作。macOS Workbench 提供项目选择、模型设置和运行界面。两个入口都能用 Thread 组织多轮任务。
 
-```bash
-uv build --wheel
-uv tool install ./dist/praxis_agent-0.1.1-py3-none-any.whl
-agent models list
-agent models add work --provider openai-compatible \
-  --base-url https://your-provider.example/v1 --remote-model-id YOUR_MODEL \
-  --api-key-env WORK_MODEL_API_KEY --context-window 65536 --max-output 4096
-agent models login work
-agent models set-default work
-agent models check work
+```mermaid
+flowchart TD
+    A["选择项目目录"] --> B["配置模型与凭据"]
+    B --> C["提交目标 · agent chat / run 或 Workbench"]
+    C --> D["查看计划、状态与工具回执"]
+    D --> E{"需要处理的状态"}
+    E -->|"等待审批"| F["核对调用范围 · 批准或拒绝"]
+    E -->|"中断或预算耗尽"| G["排除阻塞或调整预算"]
+    E -->|"结果未知"| H["核对实际结果 · 提交对账"]
+    F --> I["用原 Turn ID 恢复"]
+    G --> I
+    H --> I
+    I --> D
+    E -->|"本轮完成"| J["检查 diff 和验证回执"]
+    J --> K["在同一 Thread 提交下一轮"]
+
+    classDef action fill:#eaf2fe,stroke:#6c95c6,color:#162941
+    classDef recovery fill:#fff3df,stroke:#c09c61,color:#412c0f
+    classDef verified fill:#e6f4ec,stroke:#64947a,color:#17382b
+    class A,B,C,D action
+    class E,F,G,H,I recovery
+    class J,K verified
 ```
 
-模型的上下文容量与输出上限按服务规格配置。 `models login` 用隐藏输入将凭据写入本机凭据存储。也可在环境中提供注册时指定的变量。`models check` 会发真实请求。全局注册库默认在 `~/.config/praxis/config.sqlite`。模型别名用于选择模型，`--remote-model-id` 是发给供应商的模型 ID。
+### 模型和凭据
 
-## 执行、继续聊天和恢复
+按 [安装步骤](../README.md#快速上手) 构建并安装当前源码。已有模型时可直接使用以下命令。
+
+```bash
+agent models list
+agent models show work
+agent models check work
+agent chat --model work --thread parser
+```
+
+`work` 是本地别名，`--remote-model-id` 是模型服务识别的 ID。模型容量和输出上限按服务配置。环境变量优先于保存的凭据；`agent models login` 用隐藏输入保存凭据，macOS 使用 Keychain，POSIX 文件后端使用私有文件。Workbench 中也可以选择本机 `.env` 文件，运行时按连接配置中的变量名查找凭据。连接检查会发真实请求。
+
+### 无凭据的离线演练
+
+这个例子用一次固定模型回复验证 CLI、Turn 创建与持久回放。安装 `agent` 后，在临时工作区运行。
+
+```bash
+demo_dir="$(mktemp -d)"
+cat > "$demo_dir/responses.json" <<'JSON'
+[{"content":"离线运行成功。"}]
+JSON
+agent run "检查运行入口" --workspace "$demo_dir" \
+  --scripted "$demo_dir/responses.json" --thread demo
+agent status --workspace "$demo_dir" --thread demo
+agent log --workspace "$demo_dir" --thread demo --after-seq 0
+```
+
+## 执行、查看和恢复
 
 ```bash
 cd /absolute/project
-agent run "修复解析器并运行相关测试" --thread parser
-agent chat --thread parser
-agent status TURN_ID
+agent run "修复 CSV 解析并运行相关测试" --thread parser
+agent status --thread parser
+agent status TURN_ID --after-seq 0
 agent log --thread parser --after-seq 0
-agent cancel TURN_ID
+agent chat --thread parser
 ```
 
-Thread 保存同一组对话。每条新请求创建一个 Turn。Turn 的用户输入、计划、权限决策与工具结果会持续写入工作区的 `.praxis/praxis.sqlite`。在聊天里输入 `/help` 查看命令。 `agent status TURN_ID --after-seq N` 可以回放该 Turn 在序号 N 后的记录。
+将 `TURN_ID` 替换为 `run` 或 `status` 显示的实际 ID。每条新请求创建 Turn。使用同一 `--thread` 可以接着聊，使用 `resume` 则继续原 Turn。自定义数据库时，在执行、查看和恢复命令中使用相同的 `--db-path`。
 
-| 状态 | 后续操作 |
+| 观察到的状态 | 操作 |
 | --- | --- |
-| `interrupted` | 排除欠费、网络或执行器故障后运行 `agent resume TURN_ID --confirm` |
-| `paused`，等待审批 | 检查调用，使用 `agent resume TURN_ID --allow CALL_ID` 或 `--deny CALL_ID` |
-| `paused`，等待对账 | 检查外部实际结果，再用 `agent resume TURN_ID --reconcile CALL_ID=ok\|failed` |
-| `paused`，预算不足 | 按状态显示的维度增加预算，再续跑同一 Turn |
-| `completed`、`cancelled`、`failed` | 查阅本轮记录 |
+| `paused`，等待审批 | 查看目标和工具，选择 `agent resume TURN_ID --allow CALL_ID` 或 `agent resume TURN_ID --deny CALL_ID` |
+| `paused`，结果未知 | 核对文件或远端实际结果，运行 `agent resume TURN_ID --reconcile CALL_ID=ok` 或使用 `CALL_ID=failed` |
+| `paused`，预算耗尽 | 按状态显示的维度增加预算，例如 `agent resume TURN_ID --extend-steps 5` |
+| `interrupted` | 排除进程、模型或网络故障后，执行 `agent resume TURN_ID --confirm` |
+| `completed`、`cancelled`、`failed` | 回看本轮原因、事件和验证记录，按需在原 Thread 中提交新任务 |
 
-重启后，已提交的应用结果会留在原 Turn；有持久回执的工具可以补收回执。仍待派发的调用重新走工具管道和当前权限。已开始且结果不明的非幂等调用进入对账。只读工具可以在其结果未确认时继续，其他新派发和模型续作等待对账。上下文压缩会保留原始任务、近期调用和证据索引，原始持久记录仍可回放。用 `read_artifact` 的 `find` 按原工具参数的完整值查找当前 Turn 的压缩回执，例如原文件名。
-
-CLI 执行退出码为 `0` 完成、`1` 终态失败或运行配置错误、`2` 暂停或中断、`3` 用法或选择错误、`130` 取消。`agent cancel` 自身在请求成功写入时返回 `0`。
+`agent cancel TURN_ID` 持久化取消请求。CLI 执行退出码为 `0` 完成、`1` 失败或运行配置错误、`2` 暂停或中断、`3` 用法或选择错误、`130` 取消。日志按持久序号回放。压缩后的大回执可用 `read_artifact` 查找具体证据，例如用 `find` 匹配原工具参数中的文件名。[执行记录与恢复设计](architecture.md#暂停恢复与上下文)
 
 ## 聊天里的能力面板
 
-运行 `agent chat`，按 **F10** 或输入 `/extensions` 打开面板。左右键切换页签，上下键选择条目，Enter 查看详情，Esc 返回输入框。有鼠标时也可以点击页签和操作。
+在 `agent chat` 里按 **F10** 或输入 `/extensions`。用方向键切换页签和条目，Enter 查看详情，Esc 返回。输入 `/help` 可查看当前聊天命令。
 
-| 页签 | 可以做什么 |
+| 页签 | 适合的操作 |
 | --- | --- |
-| **MCP** | 查看已配置的服务、发现状态和工具范围。添加 HTTP 或 Stdio 服务，启用、禁用、移除、重连，或打开浏览器做 OAuth 登录。 |
-| **Skills** | 查看当前目录、来源和说明。按 **U** 把选中的 Skill 加到本轮，原有输入和附件会保留。新建或编辑 `.agents/skills/<名称>/SKILL.md` 后按 **R** 刷新。 |
-| **插件** | 查看 Browser 插件的安装和启用状态。按 **I** 从相应版本的发布制品安装，按 **Z** 选择本机 ZIP，也可以从面板启用或禁用。 |
+| **MCP** | 查看已注册服务和发现的工具范围，管理 HTTP、Stdio 和 OAuth 连接。 |
+| **Skills** | 查看来源和说明。按 **U** 把选中的 Skill 加到本轮。编辑 `.agents/skills/<名称>/SKILL.md` 后按 **R** 刷新。 |
+| **插件** | 查看 Browser 插件状态，选择发布制品或本机 ZIP 安装，按需启用和停用。 |
 
-前台聊天在下一次执行时使用更新后的工具。后台聊天保存同一份配置，宿主在装配任务时加载它。明确选中的 Skill 由该任务通过 `invoke_skill` 加载，回执随 Turn 保存。工具和网络仍按当前工作区策略执行。
-
-管道输入同样可以使用这些命令。
-
-```text
-/mcp add http example --url https://provider.example/mcp --oauth --tool read_example
-/mcp login example
-/mcp disable example
-/skill use project-review 检查这次改动
-/plugin install browser --from /absolute/path/browser.zip
-```
-
-## 工作区与权限
-
-权限声明位于项目 `.praxis/permissions.json`。它支持工具、路径和网络规则。默认命令执行由 macOS Seatbelt 约束。工具准入、审批复用、调用日志和检查点由同一管道管理。可以用 `agent checkpoint --help` 查看检查点操作，用 `agent delivery --help` 查看交付命令。工具扩展通过 `agent mcp --help` 配置和检查。
-
-## 可选浏览器插件
-
-在装有 Google Chrome 的 Mac 上，按需安装由 Praxis 分发的浏览器插件。终端、Python SDK 和后台宿主共用同一份安装状态。安装插件后，任务需要浏览器时才会启动 Chrome。
-
-```bash
-agent plugin install browser
-agent plugin status browser
-agent chat
-```
-
-在聊天里直接说“读一下这个动态网页”或“用 Chrome 打开 http://127.0.0.1:3000，点保存，再检查页面结果”。公开网页渲染和本地交互都使用系统 Chrome。本地页面工具限定到当前开发地址的端口，并按当前会话的工具与网络权限执行。截图写入工作区的工件目录，路径和摘要随工具回执保存。
-
-要让代理使用你已登录的页面，在 Chrome 中安装官方 Playwright Extension，再在聊天里请它连接现有标签页。Chrome 会打开选择页，你选择一个要共享的标签。关闭标签或更换站点后需要重新共享。 [Chrome 扩展说明](https://playwright.dev/mcp/configuration/browser-extension)
-
-用 `agent plugin disable browser` 停用插件，用 `agent plugin enable browser` 重新启用。验证本机发布候选时，可用 `agent plugin install browser --from /absolute/path/praxis-browser-PLATFORM-PYTHON.zip` 安装配套制品。
-
-## 外部 MCP OAuth
-
-连接支持浏览器 OAuth 的远程 MCP 服务时，添加服务并选择要开放给代理的工具，然后手动登录。
+远程 MCP 示例。用服务商提供的地址和实际工具名替换示例值。
 
 ```bash
 agent mcp add http example --url https://provider.example/mcp --oauth --tool read_example
 agent mcp login example
 ```
 
-在服务商页面核对账号和授权范围，授权完成后回到 Praxis。登录与后续调用共用工作区的网络权限。服务商需要预注册应用时，使用由该服务商为你的应用颁发的客户端配置。
+授权时核对服务商、账号和权限范围。HTTP MCP 登录和后续调用均受网络策略约束。宿主可通过显式 `PRAXIS_MCP_PROXY` 配置受信代理；代理负责目的地址路由和校验，Praxis 继续检查公开 HTTPS 地址和 OAuth 授权域名。
 
-远程 MCP 默认直连并校验公共地址。如果你在受信代理环境中运行，可仅在启动 Praxis 的宿主环境中显式设置 `PRAXIS_MCP_PROXY`。代理负责最终目的地址的路由和校验。Praxis 仍逐请求检查公开 HTTPS 地址与 OAuth 授权域名。浏览器登录后的凭据由本机凭据设施保存。
+## 工作区与权限
 
-## 后台与嵌入程序
+Praxis 在选定项目目录运行。项目可通过 `.praxis/permissions.json` 声明工具、路径和网络规则。CLI、SDK 和 Workbench 使用这套权限管道；选用某个工具、MCP 服务或 Skill 后，实际调用仍会接受权限检查。
 
-用 `agent host start` 启动当前工作区数据库的执行宿主，`agent run ... --background` 提交任务。`agent host status` 查看宿主状态，`agent host stop` 停止执行进程。 [后台执行](background-execution.md)
+下面的示例声明工作区外的一处只读资料和一个需要询问的网络域名。相对文件路径以当前工作区为基准。使用前替换示例绝对路径。
 
-应用按需用 `async with open_session(...)` 打开执行会话，用 `open_controls(...)` 查看状态、回放或请求取消。 [CLI 与 SDK 对照](sdk.md)
+```json
+{
+  "profile": "workspace",
+  "approval": "on-request",
+  "filesystem": [
+    {"path": "/absolute/shared/reference", "access": "read"}
+  ],
+  "network": {
+    "rules": [{"domain": "docs.example.com", "decision": "ask"}]
+  }
+}
+```
+
+文件工具与子进程沙箱分别检查权限。隔离环境当前由 macOS Seatbelt 提供，Ubuntu 的可用范围见 [部署说明](../DEPLOY_UBUNTU.md)。
+
+## 可选浏览器插件
+
+在装有 Google Chrome 的 Mac 上，用同版本、同平台及适配 Python ABI 的插件制品。源码构建与已安装制品的版本来源不同或需要验证本机候选时，直接指定配套 ZIP。
+
+```bash
+agent plugin install browser --from /absolute/path/praxis-browser-darwin-arm64-cp312.zip
+agent plugin status browser
+agent chat
+```
+
+任务需要时启动 Chrome，公开页面可渲染读取，本地交互按当前会话的网络和工具权限执行。要共享已登录的页面，可以安装官方 Playwright 扩展，在 Chrome 的选择页中选定标签。截图的路径和摘要随工具回执保存。[Playwright 扩展说明](https://playwright.dev/mcp/configuration/browser-extension)
+
+## 核对变更与交付
+
+在 Git 工作区中先核对 `git diff`，再选择对应 Turn 和交付分支。预览会显示目标、选中的改动路径和冲突。
+
+在 `.praxis/delivery_checks.json` 中配置可复用的验证命令。下面的例子适用于测试位于 `tests/` 的 Pytest 项目，可按项目已经配置好的解释器和测试入口调整。
+
+```json
+{
+  "checks": {
+    "test": {"command": "python -m pytest -q tests", "timeout_seconds": 120}
+  }
+}
+```
+
+```bash
+git diff --stat
+agent delivery preview TURN_ID --thread parser \
+  --branch praxis/parser-fix --message "Fix CSV parsing"
+agent delivery verify --thread parser --check test --preview-id PREVIEW_ID
+```
+
+使用预览返回的 `PREVIEW_ID` 验证对应快照。核对预览和验证结果后，可通过 `agent delivery commit --help` 查看如何申请提交对应预览。提交、推送和建 PR 各有单独的动作。需要还原工作区改动时，可以先用 `agent checkpoint preview --help` 查看影响范围。 [检查配置读取](../praxis/core/verification.py) · [远端观测](channels.md#观察-ci-与准备发布)
+
+要在关闭终端后继续运行，使用 [后台宿主](background-execution.md)。应用内嵌和恢复使用 [Python SDK](sdk.md)。

@@ -1,123 +1,48 @@
-# Ubuntu 安装与服务器使用
+# 在 Ubuntu 上使用 Praxis
 
-本文只介绍当前推荐的安装方式：普通用户运行 CLI，凭据保存在该用户的个人配置目录，通过 SSH 使用终端。项目定位与日常操作见 [README](README.md) 和[使用指南](docs/guide.md)。
+Ubuntu 可以运行 Praxis CLI、连接模型、查看 Turn 日志和使用当前平台可执行的工具。**需要子进程隔离的调用会返回 `sandbox_unavailable`**。当前沙箱选择器只启用 macOS Seatbelt，安装 Bubblewrap 不会改变这个结果。[沙箱选择器](praxis/adapters/sandbox/base.py)
 
-## 环境准备
+## 从当前源码安装
 
-推荐 Ubuntu 24.04、Python 3.12，以及 Git、uv、Bubblewrap 和 libseccomp。
-
-```bash
-sudo apt-get update
-sudo apt-get install -y git python3-venv bubblewrap libseccomp2
-```
-
-安装 uv 的方法见 [uv 官方文档](https://docs.astral.sh/uv/getting-started/installation/)。检查实际沙箱能否启动：
-
-```bash
-/usr/bin/bwrap --unshare-user --unshare-pid --ro-bind / / /bin/true
-```
-
-Ubuntu 的 AppArmor 可能限制非特权用户命名空间。只有确认这是阻断原因后，才由管理员审查并安装仓库提供的单程序策略：
-
-```bash
-sudo install -m 0644 scripts/ubuntu/praxis-bwrap.apparmor /etc/apparmor.d/praxis-bwrap
-sudo apparmor_parser -r /etc/apparmor.d/praxis-bwrap
-```
-
-若系统已有 `/usr/bin/bwrap` 的策略，应调整现有策略，不叠加第二份。不要通过全局关闭 AppArmor 或放开所有命名空间来绕过检查。
-
-## 安装与启动
-
-以自己的普通账号克隆仓库、安装依赖并配置模型：
+准备 Git、uv 和 Python 3.12 或 3.13。使用普通用户，登入后在自己的账号下配置模型。
 
 ```bash
 git clone https://github.com/xiaoyinglei/praxis-agent-runtime.git
 cd praxis-agent-runtime
-uv sync --locked --link-mode copy
-uv run agent setup
-uv run agent chat
+uv build --wheel
+uv tool install ./dist/praxis_agent-0.1.1-py3-none-any.whl
+agent --help
 ```
 
-模型 API Key 由使用者在隐藏输入中填写。Linux 将保存的凭据放在个人配置目录的私有文件中；账号配置、项目文件和聊天记录应分开管理，不把密钥放进 Git。
-
-默认依赖包含数据与文档工具。RAG 和浏览器按需增加，MLX 不是 Linux 推理后端：
+把项目目录作为工作区，再按 [模型配置步骤](README.md#快速上手) 登记凭据。也可以把工作区路径显式传给 CLI。
 
 ```bash
-uv sync --locked --extra rag --link-mode copy
-# 或安装需要的浏览器能力
-uv sync --locked --extra browser --link-mode copy
-uv run --extra browser playwright install --with-deps --only-shell chromium
+agent models list
+agent chat --workspace /absolute/project --thread server
+agent status --workspace /absolute/project --thread server
 ```
 
-如果同时需要两项能力，在同一次同步中传入两个 `--extra`；后续 uv 命令也保留所需 extras，避免同步时移除它们。
+CLI 的模型凭据可由当前用户的进程环境提供，或用 `agent models login` 存入该用户的私有配置。SSH 连接时使用 `ssh -t USER@SERVER` 保留交互式 TTY。之后重新连入，仍可用同一工作区和 Thread 回看结果。
 
-## 工作区与依赖
+## 运行能力与限制
 
-Agent 以命令执行时所在的目录作为工作区。源码安装目录可以与工作项目分开：
+| 操作 | Ubuntu 上的行为 |
+| --- | --- |
+| 模型连接、聊天、状态与日志 | 使用上述 CLI 命令。模型连接由宿主配置控制。 |
+| 文件工具与可用的 HTTP 工具 | 由工作区策略及工具本身的能力决定。 |
+| 隔离命令、Python 子进程、需要隔离的本地 Stdio MCP | 需要可用的子进程沙箱，当前平台返回拒绝。 |
+| Workbench 与 Browser 伴随插件 | 当前构建目标为 macOS。 |
+| 后台任务 | 用 `agent host start` 启动本机宿主，所用工具仍受平台限制。 |
+
+看到 `sandbox_unavailable` 时，从 `agent status TURN_ID` 和 `agent log` 检查失败工具。需要代理真实运行命令、测试或验证交付时，在支持 Seatbelt 的 macOS 上执行对应流程。 [后台执行](docs/background-execution.md) · [工作区权限](docs/guide.md#工作区与权限)
+
+## 源码开发与原生包
+
+在仓库开发使用 `uv sync --locked` 和 `uv run agent --help`。项目设置 `link-mode = "copy"`；如果切换系统，在目标机器重建 Python 环境。原生包可在同架构的 glibc Linux 主机上构建，例如 x86-64。
 
 ```bash
-cd /path/to/project
-uv run --project /path/to/praxis-agent-runtime agent chat
+uv run python scripts/build_native_bundle.py \
+  --out-dir dist/native --expected-platform linux-x86_64
 ```
 
-项目已在 `pyproject.toml` 中将 uv 的默认 `link-mode` 固定为 `copy`，普通 `uv sync`、`uv run` 和 `uv pip install` 的安装也使用独立文件，避免与外部缓存形成硬链接。
-更改默认值不会改造已安装的旧文件。旧环境若触发 `workspace_hardlink_detected`，先核对错误路径，再在安装目录重装依赖；后续更新沿用项目默认值：
-
-```bash
-uv sync --locked --reinstall --link-mode copy
-```
-
-不要从 macOS 复制 `.venv` 到 Linux。若项目自身的依赖也在工作区内，同样应使用复制模式，或将执行环境放到工作区之外；不要删除实际的沙箱边界检查。
-
-## Linux 执行边界
-
-Shell 与 Python 默认在只读、禁网络的 Bubblewrap 环境中运行，只有私有临时区可写。普通文件工具的权限与子进程权限分别检查。
-
-- 明确授权 `network=true` 后，可以使用出站 IPv4/IPv6。libseccomp 仍阻断主机 Unix IPC、监听和 io_uring；按域名限制的网络策略不能直接授予任意命令联网。
-- 明确授权 `workspace_write=true` 后，子进程在私有候选工作区中运行。只有成功退出且完整变更通过当前权限、受保护路径和并发版本检查后，才发布到原工作区。
-- 失败、超时和取消会丢弃候选写入。普通输入输出文件内容上限为 64 MiB；元数据、依赖和 Agent 状态保持保护。
-- 单个文件替换是原子的，多文件发布不是整个文件系统的事务。子进程向外部目录写入暂不支持。
-
-缺少 Bubblewrap、libseccomp 或无法表达当前策略时，工具拒绝执行，不退回无隔离进程。本地 stdio MCP 在 Linux 下保持只读、禁网络。完整权限示例见[使用指南](docs/guide.md#权限与跨目录资料)。
-
-## 通过 SSH 使用
-
-交互聊天需要保留 TTY：
-
-```bash
-ssh -t USER@SERVER
-cd /path/to/praxis-agent-runtime
-uv run agent chat
-```
-
-连接管理页面只监听服务器本机。需要从自己的电脑登录服务时，先建立 SSH 端口转发：
-
-```bash
-ssh -L 18765:127.0.0.1:18765 USER@SERVER
-```
-
-随后在该远程终端中启动：
-
-```bash
-cd /path/to/praxis-agent-runtime
-uv run agent connections --port 18765 --no-open
-```
-
-在自己的电脑浏览器中打开命令输出的本机地址。管理地址带有本次会话权限，不要分享，也不要将管理端口暴露到公网。SSH 中的聊天 `/connections` 同样不会把页面自动转发到你的电脑，远程场景使用上述明确的管理命令。
-
-## 更新已有安装
-
-先检查工作区，保存自己的修改，再安全快进；不要用 reset 或 clean 覆盖项目资料：
-
-```bash
-git status --short --branch
-git fetch --prune origin
-git switch main
-git merge --ff-only origin/main
-uv sync --locked --link-mode copy
-uv run agent --help
-```
-
-需要额外能力时，在同步命令中保留已选择的 extras。更新源码不要求覆盖个人模型配置、API Key 或聊天数据库。正在运行的进程继续使用它已加载的代码；完成当前任务后重新启动聊天，新的进程才使用更新版本。
-
-已有 `praxis` 快捷启动器的机器，可以继续用该入口；它属于本机部署配置，不是新安装的前置条件。同步时先确认启动器引用的源码和 Python 环境，不复制其他用户的凭据，不重启未结束的聊天。
+解包后用包内 `bin/agent` 启动，运行能力适用上面的平台边界。发布标签的产物以当时源码为准。[构建与测试](docs/development.md)

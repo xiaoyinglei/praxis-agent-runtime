@@ -1,20 +1,17 @@
-# Praxis 开发指南
+# Praxis 开发与构建
 
-## 执行入口与组件
+## 从入口追到执行层
 
-| 路径 | 职责 |
-| --- | --- |
-| `praxis/interfaces/cli/` | 默认 `agent` 命令和终端入口 |
-| `praxis/sdk.py` | Python 会话入口和生命周期 |
-| `praxis/interfaces/host.py` | 独立进程消费后台任务 |
-| `praxis/composition.py` | 组装 Session、模型、工具、权限和资源 |
-| `praxis/core/session.py`、`turn.py` | Thread 执行锁、Turn 推进、恢复和结果 |
-| `praxis/core/pipeline.py` | 工具准入、审批、并发和派发 |
-| `praxis/core/context_window.py`、`compaction.py` | 上下文增量读取、压缩和原始证据索引 |
-| `praxis/store/` | SQLite 事件持久化、状态投影和 artifact 存储 |
-| `tests/praxis/` | 工具和模型契约、故障注入、真实进程与沙箱验收 |
+| 要改的行为 | 从这里开始 | 优先验证 |
+| --- | --- | --- |
+| 命令、TUI 与退出码 | [CLI](../praxis/interfaces/cli/main.py)、[聊天命令](../praxis/interfaces/chat.py)、[TUI](../praxis/interfaces/tui/app.py) | `tests/praxis/test_cli.py` 与交互验收 |
+| SDK、后台与终端的一致性 | [SDK](../praxis/sdk.py)、[宿主](../praxis/interfaces/host.py)、[装配](../praxis/composition.py) | `tests/praxis/test_three_entry_consistency.py` |
+| 工具权限与派发 | [工具管道](../praxis/core/pipeline.py)、[权限](../praxis/core/permission.py)、[沙箱编译](../praxis/adapters/sandbox/compile.py) | `tests/praxis/test_permission_pipeline.py` 与沙箱验收 |
+| 状态、恢复与证据 | [Session](../praxis/core/session.py)、[Turn](../praxis/core/turn.py)、[Store](../praxis/store/log.py) | `tests/praxis/test_session_resume.py` 与故障注入 |
+| 桌面工作台 | [Python bridge](../praxis-workbench-preview/runtime/bridge.py)、[Swift 宿主](../praxis-workbench-preview/App.swift) | `praxis-workbench-preview/runtime` 和 Web 测试 |
+| 渠道与 CI | [channels_cli.py](../praxis/interfaces/cli/channels_cli.py)、[channel_delivery.py](../praxis/core/channel_delivery.py) | `tests/praxis/test_channel_ingress.py` 与 `test_channel_publication_ci.py` |
 
-三个产品入口通过 composition 组装同一 Session。创建 Turn 时，用户输入和执行身份在同一事务提交。工具派发前持久化调用身份，回执按声明窗口配对。暂停、恢复、预算和权限围绕同一个 Turn。运行状态和恢复操作见[后台执行](background-execution.md)。
+完整的系统图和责任边界见 [系统架构](architecture.md)。
 
 ## 本机检查
 
@@ -26,12 +23,29 @@ uv run pytest -q tests/praxis
 uv run python scripts/check_anti_patterns.py --praxis-only
 ```
 
-本机 CLI、SDK、后台宿主和 Seatbelt 通过实际启动验证。可控供应商验收在回环地址上运行，真实模型验收使用独立目录、数据库和获准模型。
+如需验证 Workbench，再运行 Python bridge 测试、前端脚本和 Swift 类型检查，其中 Swift 命令在 macOS 上执行。
 
 ```bash
-bash scripts/agent_install_smoke.sh /absolute/new-evidence-dir --base-only
-uv run python scripts/build_native_bundle.py \
-  --out-dir /absolute/native-candidate --expected-platform darwin-arm64
+uv run pytest -q praxis-workbench-preview/runtime
+node --test praxis-workbench-preview/runtime/test_draft_ui.mjs \
+  praxis-workbench-preview/web/test_live_telemetry.mjs
+swiftc -typecheck -framework AppKit -framework WebKit \
+  praxis-workbench-preview/App.swift praxis-workbench-preview/RuntimeProcess.swift
 ```
 
-安装检查从 wheel 和 sdist 分别创建新环境。独立包的 `BUILD.json` 记录基础提交、构建时工作树状态和 wheel 摘要。解包到仓库外的位置后，通过候选的 `bin/agent` 启动验证。
+脚本模型、回环模拟服务和真实模型分别用于不同层次的验证。用独立工作区、数据库和已授权模型做真实模型任务。安装检查和全量 CI 的入口见 [CI 配置](../.github/workflows/ci.yml) 与 [安装验收脚本](../scripts/agent_install_smoke.sh)。
+
+## 构建独立包和 Workbench
+
+下面以 Apple Silicon Mac 为例。Intel Mac 将平台参数和制品名改为 `darwin-x86_64`。独立包内含 Python 3.12，构建需要 uv 和可用的依赖来源；构建 Workbench 需要 macOS 工具链。
+
+```bash
+uv run python scripts/build_native_bundle.py \
+  --out-dir dist/native --expected-platform darwin-arm64
+zsh praxis-workbench-preview/build.sh dist/native/praxis-darwin-arm64.tar.gz
+zsh praxis-workbench-preview/package-dmg.sh
+```
+
+原生构建会写入 tarball 和 SHA-256 校验文件，包内 `BUILD.json` 记录源码提交、构建时的工作树状态和 wheel 摘要。Workbench 构建校验输入包，生成 `praxis-workbench-preview/Release/Praxis Workbench.app`，打包脚本在同目录生成 DMG 和校验文件。解开独立包后可直接执行包内的 `bin/agent --help`。
+
+已有 GitHub 发布标签的制品以该标签的源码为准。当前架构的验收应使用从相应提交构建的制品。 [独立包脚本](../scripts/build_native_bundle.py) · [发布流程](../.github/workflows/native-release.yml)
