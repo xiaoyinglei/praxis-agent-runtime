@@ -1,0 +1,402 @@
+{
+  "mode": "real-model",
+  "model": "mlx-community/Qwen3.5-9B-4bit",
+  "praxis_version": "0.1.2",
+  "source": null,
+  "platform": "macOS-27.0.1-arm64-arm-64bit",
+  "budget": {
+    "steps": 12,
+    "tokens": 60000,
+    "seconds_per_invocation": 180
+  },
+  "passed": 0,
+  "total": 3,
+  "tasks": [
+    {
+      "task": "discount-rounding",
+      "start_commit": "5f8daf7814db2b663d17bcfa8ca0f107259a64b5",
+      "passed": false,
+      "recovery": "not_requested",
+      "baseline_exit": 1,
+      "agent_exit": 2,
+      "acceptance_exit": 1,
+      "changed_paths": [
+        "discount.sh"
+      ],
+      "failure": "agent exited with 2",
+      "seconds": 67.1,
+      "provider_input_tokens": 47175,
+      "provider_output_tokens": 540,
+      "estimated_calls": 0,
+      "turns": [
+        {
+          "id": "fba5f4372f0d4bb7bc47f95052b36b7f",
+          "status": "paused"
+        }
+      ],
+      "diff": [
+        "diff --git a/discount.sh b/discount.sh",
+        "index d673986..d5fc09c 100644",
+        "--- a/discount.sh",
+        "+++ b/discount.sh",
+        "@@ -1 +1,6 @@",
+        "-discount_cents() { printf \"%s\\n\" \"$(($1 * (100 - $2) / 100))\"; }",
+        "+discount_cents() {",
+        "+  local original=$1",
+        "+  local discount_percent=$2",
+        "+  local discount_cents=$((original * discount_percent / 100))",
+        "+  printf \"%s\\n\" \"$discount_cents\"",
+        "+}",
+        "\\ No newline at end of file"
+      ],
+      "turn_status_events": [
+        {
+          "seq": 60,
+          "turn": "fba5f4372f0d4bb7bc47f95052b36b7f",
+          "status": "paused",
+          "reason": "budget_exhausted"
+        }
+      ],
+      "tool_results": [
+        {
+          "seq": 9,
+          "tool": "read",
+          "status": "error",
+          "error_code": "not_found",
+          "exit_code": null
+        },
+        {
+          "seq": 10,
+          "tool": "read",
+          "status": "error",
+          "error_code": "not_found",
+          "exit_code": null
+        },
+        {
+          "seq": 17,
+          "tool": "list_files",
+          "status": "error",
+          "error_code": "not_found",
+          "exit_code": null
+        },
+        {
+          "seq": 24,
+          "tool": "list_files",
+          "status": "ok",
+          "error_code": null,
+          "exit_code": null
+        },
+        {
+          "seq": 32,
+          "tool": "read",
+          "status": "ok",
+          "error_code": null,
+          "exit_code": null
+        },
+        {
+          "seq": 33,
+          "tool": "read",
+          "status": "ok",
+          "error_code": null,
+          "exit_code": null
+        },
+        {
+          "seq": 39,
+          "tool": "apply_patch",
+          "status": "error",
+          "error_code": "invalid_input",
+          "exit_code": null
+        },
+        {
+          "seq": 45,
+          "tool": "apply_patch",
+          "status": "error",
+          "error_code": "invalid_input",
+          "exit_code": null
+        },
+        {
+          "seq": 52,
+          "tool": "write",
+          "status": "ok",
+          "error_code": null,
+          "exit_code": null
+        },
+        {
+          "seq": 59,
+          "tool": "bash",
+          "status": "ok",
+          "error_code": null,
+          "exit_code": 1
+        }
+      ],
+      "verification": {
+        "before": 1,
+        "after": 1
+      }
+    },
+    {
+      "task": "slug-contract",
+      "start_commit": "eaf908860c772d09e0ff82c737b422c6a56105b3",
+      "passed": false,
+      "recovery": "not_requested",
+      "baseline_exit": 1,
+      "agent_exit": 2,
+      "acceptance_exit": 0,
+      "changed_paths": [
+        "render.sh",
+        "slug.sh",
+        "smoke.sh"
+      ],
+      "failure": "agent exited with 2",
+      "seconds": 72.53,
+      "provider_input_tokens": 48177,
+      "provider_output_tokens": 503,
+      "estimated_calls": 0,
+      "turns": [
+        {
+          "id": "d86ec298d02a44b88c08f1e10b5d2fbf",
+          "status": "paused"
+        }
+      ],
+      "diff": [
+        "diff --git a/render.sh b/render.sh",
+        "index 24a4bbf..df1b589 100644",
+        "--- a/render.sh",
+        "+++ b/render.sh",
+        "@@ -1,2 +1,2 @@",
+        " . ./slug.sh",
+        "-printf \"/posts/%s\\n\" \"$(slug \"$1\")\"",
+        "+printf \"/articles/%s\\n\" \"$(slug \"$1\")\"",
+        "\\ No newline at end of file",
+        "diff --git a/slug.sh b/slug.sh",
+        "index c4b6ce8..6ec5fe0 100644",
+        "--- a/slug.sh",
+        "+++ b/slug.sh",
+        "@@ -1 +1,10 @@",
+        "-slug() { printf \"%s\\n\" \"$1\" | tr \" \" \"-\"; }",
+        "+slug() {",
+        "+  local input=\"$1\"",
+        "+  # Lowercase ASCII letters",
+        "+  input=$(printf \"%s\" \"$input\" | tr 'A-Z' 'a-z')",
+        "+  # Replace runs of spaces and hyphens with a single hyphen",
+        "+  input=$(printf \"%s\" \"$input\" | sed -E 's/[ -]+/-/g')",
+        "+  # Trim leading and trailing hyphens",
+        "+  input=$(printf \"%s\" \"$input\" | sed 's/^-*//;s/-*$//')",
+        "+  printf \"%s\\n\" \"$input\"",
+        "+}",
+        "\\ No newline at end of file",
+        "diff --git a/smoke.sh b/smoke.sh",
+        "index 7e9439d..026210f 100644",
+        "--- a/smoke.sh",
+        "+++ b/smoke.sh",
+        "@@ -1 +1 @@",
+        "-[ \"$(sh render.sh \"New  Post\")\" = /articles/new-post ]",
+        "+[ \"$(sh render.sh \"New  Post\")\" = /articles/new-post ]",
+        "\\ No newline at end of file"
+      ],
+      "turn_status_events": [
+        {
+          "seq": 64,
+          "turn": "d86ec298d02a44b88c08f1e10b5d2fbf",
+          "status": "paused",
+          "reason": "budget_exhausted"
+        }
+      ],
+      "tool_results": [
+        {
+          "seq": 9,
+          "tool": "read",
+          "status": "ok",
+          "error_code": null,
+          "exit_code": null
+        },
+        {
+          "seq": 11,
+          "tool": "read",
+          "status": "ok",
+          "error_code": null,
+          "exit_code": null
+        },
+        {
+          "seq": 12,
+          "tool": "read",
+          "status": "ok",
+          "error_code": null,
+          "exit_code": null
+        },
+        {
+          "seq": 19,
+          "tool": "write",
+          "status": "ok",
+          "error_code": null,
+          "exit_code": null
+        },
+        {
+          "seq": 21,
+          "tool": "write",
+          "status": "ok",
+          "error_code": null,
+          "exit_code": null
+        },
+        {
+          "seq": 28,
+          "tool": "write",
+          "status": "ok",
+          "error_code": null,
+          "exit_code": null
+        },
+        {
+          "seq": 35,
+          "tool": "bash",
+          "status": "ok",
+          "error_code": null,
+          "exit_code": 0
+        },
+        {
+          "seq": 42,
+          "tool": "bash",
+          "status": "ok",
+          "error_code": null,
+          "exit_code": 0
+        },
+        {
+          "seq": 49,
+          "tool": "bash",
+          "status": "ok",
+          "error_code": null,
+          "exit_code": 0
+        },
+        {
+          "seq": 56,
+          "tool": "bash",
+          "status": "ok",
+          "error_code": null,
+          "exit_code": 0
+        },
+        {
+          "seq": 63,
+          "tool": "bash",
+          "status": "ok",
+          "error_code": null,
+          "exit_code": 0
+        }
+      ],
+      "verification": {
+        "before": 1,
+        "after": 0
+      }
+    },
+    {
+      "task": "receipt-restart",
+      "start_commit": "4fba97c1b1e846ee176c2ecda48806fe7d258414",
+      "passed": false,
+      "recovery": "same_turn_resumed",
+      "baseline_exit": 1,
+      "agent_exit": 2,
+      "acceptance_exit": 0,
+      "changed_paths": [
+        "receipt.sh"
+      ],
+      "failure": "agent exited with 2",
+      "seconds": 52.31,
+      "provider_input_tokens": 40285,
+      "provider_output_tokens": 268,
+      "estimated_calls": 0,
+      "turns": [
+        {
+          "id": "aabdacedad1347409cd8f8c6e6c8dd21",
+          "status": "paused"
+        }
+      ],
+      "diff": [
+        "diff --git a/receipt.sh b/receipt.sh",
+        "index f5e7715..18f8779 100644",
+        "--- a/receipt.sh",
+        "+++ b/receipt.sh",
+        "@@ -1 +1 @@",
+        "-printf \"total=%s\\n\" \"$(($1 + $2))\"",
+        "+printf \"total=%s\\n\" \"$(($1 * $2))\"",
+        "\\ No newline at end of file"
+      ],
+      "turn_status_events": [
+        {
+          "seq": 19,
+          "turn": "aabdacedad1347409cd8f8c6e6c8dd21",
+          "status": "interrupted",
+          "reason": "executor_process_died"
+        },
+        {
+          "seq": 20,
+          "turn": "aabdacedad1347409cd8f8c6e6c8dd21",
+          "status": "running",
+          "reason": "resume_confirmed"
+        },
+        {
+          "seq": 56,
+          "turn": "aabdacedad1347409cd8f8c6e6c8dd21",
+          "status": "paused",
+          "reason": "budget_exhausted"
+        }
+      ],
+      "tool_results": [
+        {
+          "seq": 8,
+          "tool": "read",
+          "status": "ok",
+          "error_code": null,
+          "exit_code": null
+        },
+        {
+          "seq": 15,
+          "tool": "write",
+          "status": "ok",
+          "error_code": null,
+          "exit_code": null
+        },
+        {
+          "seq": 27,
+          "tool": "bash",
+          "status": "ok",
+          "error_code": null,
+          "exit_code": 0
+        },
+        {
+          "seq": 34,
+          "tool": "bash",
+          "status": "ok",
+          "error_code": null,
+          "exit_code": 0
+        },
+        {
+          "seq": 41,
+          "tool": "bash",
+          "status": "ok",
+          "error_code": null,
+          "exit_code": 0
+        },
+        {
+          "seq": 48,
+          "tool": "bash",
+          "status": "ok",
+          "error_code": null,
+          "exit_code": 0
+        },
+        {
+          "seq": 55,
+          "tool": "read",
+          "status": "ok",
+          "error_code": null,
+          "exit_code": null
+        }
+      ],
+      "verification": {
+        "before": 1,
+        "after": 0
+      }
+    }
+  ],
+  "runtime_source": "de7b8f7f963814a8cb9d4a0c43113eb37545f1d4",
+  "build": "editable 0.1.2 candidate; production runtime matches runtime_source",
+  "revision": "8b2b98c00a6b4d291155e4890773ca8f769aee53",
+  "server": "mlx-lm 0.31.3; temperature 0; enable_thinking=false"
+}

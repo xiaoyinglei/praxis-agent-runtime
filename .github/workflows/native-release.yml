@@ -4,10 +4,52 @@ on:
   workflow_dispatch:
 
 permissions:
+  actions: read
   contents: read
 
+concurrency:
+  group: publish-praxis-release
+  cancel-in-progress: false
+
 jobs:
+  source-check:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Require successful CI for the dispatched main commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          test "$GITHUB_REF" = refs/heads/main
+          test -n "$(gh run list --workflow ci.yml --branch main --commit "$GITHUB_SHA" \
+            --event push --status success --limit 1 --json databaseId --jq '.[0].databaseId // empty')"
+
+  python-distributions:
+    needs: source-check
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.12"
+      - name: Cold-install and exercise both Python distributions
+        run: |
+          bash scripts/agent_install_smoke.sh "$RUNNER_TEMP/source-smoke" --base-only
+          wheel=("$RUNNER_TEMP"/source-smoke/dist/*.whl)
+          uv run --isolated --no-project --python 3.12 --with "${wheel[0]}" \
+            python -I scripts/praxis_review.py offline "$RUNNER_TEMP/review" --source "$GITHUB_SHA"
+          mkdir release-assets
+          cp "$RUNNER_TEMP"/source-smoke/dist/*.whl "$RUNNER_TEMP"/source-smoke/dist/*.tar.gz release-assets/
+          cp scripts/praxis_review.py "$RUNNER_TEMP/review/summary.json" release-assets/
+          mv release-assets/summary.json release-assets/offline-review.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-python
+          path: release-assets/*
+          if-no-files-found: error
+
   build:
+    needs: source-check
     strategy:
       fail-fast: false
       matrix:
@@ -28,6 +70,15 @@ jobs:
           python-version: "3.12"
       - name: Build standalone distribution
         run: python scripts/build_native_bundle.py --out-dir native-dist --expected-platform '${{ matrix.platform }}'
+      - name: Cold-start the relocated archive
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          work=$(mktemp -d)
+          tar -xzf "native-dist/praxis-$PLATFORM.tar.gz" -C "$work"
+          cd "$work"
+          PATH=/usr/bin:/bin ./praxis/bin/agent --help
+          ./praxis/python/bin/python3 -I -c 'import json, os; from pathlib import Path; m=json.loads(Path("praxis/BUILD.json").read_text()); assert m["commit"] == os.environ["GITHUB_SHA"] and not m["source_dirty"], m'
       - uses: actions/setup-node@v4
         if: startsWith(matrix.platform, 'darwin-')
         with:
@@ -48,7 +99,7 @@ jobs:
           if-no-files-found: error
 
   publish:
-    needs: build
+    needs: [build, python-distributions]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -77,22 +128,26 @@ jobs:
               test -f "native-dist/praxis-browser-$target-$abi.zip.sha256"
             done
           done
-          (cd native-dist && cat ./*.sha256 | sha256sum --check)
-          cat > /tmp/praxis-release-notes.md <<'NOTES'
-          Install without Python, uv or virtual-environment setup:
+          test -f "native-dist/praxis_agent-$version-py3-none-any.whl"
+          test -f "native-dist/praxis_agent-$version.tar.gz"
+          test -f native-dist/praxis_review.py
+          test -f native-dist/offline-review.json
+          (
+            cd native-dist
+            cat ./*.sha256 | sha256sum --check
+            sha256sum ./*.tar.gz ./*.whl ./*.zip praxis_review.py offline-review.json > SHA256SUMS
+            sha256sum --check SHA256SUMS
+          )
+          cat > /tmp/praxis-release-notes.md <<NOTES
+          Source commit: $RELEASE_COMMIT
 
-          ```sh
-          curl -fsSL https://raw.githubusercontent.com/xiaoyinglei/praxis-agent-runtime/main/install.sh | sh
-          ```
+          Python 3.12 or 3.13 can install the attached wheel. The native archives include CPython
+          and locked base dependencies. On macOS the runtime uses Seatbelt for isolated commands.
+          Linux supports the CLI and tools that do not require an isolated process backend.
 
-          Follow the [model setup in the README](https://github.com/xiaoyinglei/praxis-agent-runtime/blob/main/README.md)
-          to configure your provider with `agent models add`, `agent models login`, and `agent models set-default`.
-          Then run `agent chat`.
-          Archives include standalone CPython and locked base dependencies; they do not include MLX or model weights.
-          On macOS, install the optional browser capability with `agent plugin install browser`.
-          The companion uses your existing Google Chrome and keeps its dependencies outside the base distribution.
-          Linux command execution requires the documented Bubblewrap/libseccomp system backend.
-          These are native builds; no test suite was executed for this release.
+          Follow the [installation and credential-free review](https://github.com/$GH_REPO/blob/$RELEASE_COMMIT/README.md).
+          Use SHA256SUMS to check the downloads. The attached offline-review.json records a
+          cold-installed wheel completing the scripted repair after process interruption.
           NOTES
           if gh release view "$tag" >/dev/null 2>&1; then
             test "$(gh release view "$tag" --json isDraft --jq .isDraft)" = true

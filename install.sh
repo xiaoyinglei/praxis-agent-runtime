@@ -133,8 +133,8 @@ case ":$PATH:" in
         fi
         ;;
 esac
-printf '\n在你的项目目录中执行：\n  %s setup\n  %s chat\n' "$command_name" "$command_name"
-printf '\n默认连接 DeepSeek，首次配置时输入你自己的 API Key。\n'
-if [ "$system" = linux ] && { [ ! -x /usr/bin/bwrap ] || ! ldconfig -p 2>/dev/null | grep -q libseccomp.so.2; }; then
-    printf '\nLinux 命令沙箱需要 Bubblewrap 和 libseccomp；请按项目 Ubuntu 部署说明准备系统后端。\n'
+printf '\n检查安装：%s --help\n' "$command_name"
+printf '按使用指南配置模型或运行无凭据演示：%s/blob/%s/README.md\n' "$repository" "$tag"
+if [ "$system" = linux ]; then
+    printf '\nLinux 支持 CLI 与无沙箱依赖的工具；需要子进程隔离的调用会被拒绝。\n'
 fi

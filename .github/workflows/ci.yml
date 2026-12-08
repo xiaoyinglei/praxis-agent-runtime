@@ -44,6 +44,8 @@ jobs:
           test -x /usr/bin/sandbox-exec
           /usr/bin/sandbox-exec -p '(version 1)(allow default)' /usr/bin/true
       - run: uv sync --locked
+      - name: Verify the public offline review
+        run: uv run --locked python scripts/praxis_review.py offline "$RUNNER_TEMP/praxis-review" --source "$GITHUB_SHA"
       - run: uv run pytest -q tests/praxis praxis-workbench-preview/runtime
       - run: node --test praxis-workbench-preview/runtime/test_draft_ui.mjs praxis-workbench-preview/web/test_live_telemetry.mjs
       - name: Check AppKit and WebKit compilation

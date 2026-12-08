@@ -1,0 +1,111 @@
+{
+  "mode": "scripted-http-fixture",
+  "model": null,
+  "praxis_version": "0.1.2",
+  "source": null,
+  "platform": "macOS-27.0.1-arm64-arm-64bit",
+  "budget": {
+    "steps": 12,
+    "tokens": 60000,
+    "seconds_per_invocation": 180
+  },
+  "passed": 1,
+  "total": 1,
+  "tasks": [
+    {
+      "task": "discount-rounding",
+      "start_commit": "5f8daf7814db2b663d17bcfa8ca0f107259a64b5",
+      "passed": true,
+      "recovery": "same_turn_completed",
+      "baseline_exit": 1,
+      "agent_exit": 0,
+      "acceptance_exit": 0,
+      "changed_paths": [
+        "discount.sh"
+      ],
+      "seconds": 5.16,
+      "provider_input_tokens": 0,
+      "provider_output_tokens": 0,
+      "estimated_calls": 0,
+      "turns": [
+        {
+          "id": "2612e795110549b7baef140bb231090a",
+          "status": "completed"
+        }
+      ],
+      "final_reason": "model_finished",
+      "diff": [
+        "diff --git a/discount.sh b/discount.sh",
+        "index d673986..5cdf55b 100644",
+        "--- a/discount.sh",
+        "+++ b/discount.sh",
+        "@@ -1 +1 @@",
+        "-discount_cents() { printf \"%s\\n\" \"$(($1 * (100 - $2) / 100))\"; }",
+        "+discount_cents() { printf \"%s\\n\" \"$(($1 - $1 * $2 / 100))\"; }"
+      ],
+      "turn_status_events": [
+        {
+          "seq": 26,
+          "turn": "2612e795110549b7baef140bb231090a",
+          "status": "interrupted",
+          "reason": "executor_process_died"
+        },
+        {
+          "seq": 27,
+          "turn": "2612e795110549b7baef140bb231090a",
+          "status": "running",
+          "reason": "resume_confirmed"
+        },
+        {
+          "seq": 47,
+          "turn": "2612e795110549b7baef140bb231090a",
+          "status": "completed",
+          "reason": "model_finished"
+        }
+      ],
+      "tool_results": [
+        {
+          "seq": 8,
+          "tool": "update_plan",
+          "status": "ok",
+          "error_code": null,
+          "exit_code": null
+        },
+        {
+          "seq": 15,
+          "tool": "bash",
+          "status": "ok",
+          "error_code": null,
+          "exit_code": 1
+        },
+        {
+          "seq": 22,
+          "tool": "write",
+          "status": "ok",
+          "error_code": null,
+          "exit_code": null
+        },
+        {
+          "seq": 34,
+          "tool": "bash",
+          "status": "ok",
+          "error_code": null,
+          "exit_code": 0
+        },
+        {
+          "seq": 41,
+          "tool": "update_plan",
+          "status": "ok",
+          "error_code": null,
+          "exit_code": null
+        }
+      ],
+      "verification": {
+        "before": 1,
+        "after": 0
+      }
+    }
+  ],
+  "runtime_source": "de7b8f7f963814a8cb9d4a0c43113eb37545f1d4",
+  "build": "editable 0.1.2 candidate; production runtime matches runtime_source"
+}
