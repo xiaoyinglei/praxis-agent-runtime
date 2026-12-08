@@ -128,9 +128,14 @@ def invoke(*arguments: str) -> str:
 assert "installed CLI and host" in invoke("run", "Smoke test the CLI.", "--scripted", str(script))
 with open_controls(workspace) as session:
     assert session.turns()[0].status == "completed"
+    (receipt,) = [item for item in session.items() if item.kind == "tool_result"]
     if sys.platform == "darwin":
-        (receipt,) = [item for item in session.items() if item.kind == "tool_result"]
         assert receipt.payload["status"] == "ok" and "installed-seatbelt" in str(receipt.payload["content"])
+    else:
+        assert (receipt.payload["status"], receipt.payload["error_code"], receipt.payload["error_message"]) == (
+            "denied", "permission_denied", "sandbox_unavailable",
+        )
+
 
 
 class Handler(BaseHTTPRequestHandler):

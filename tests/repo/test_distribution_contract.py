@@ -58,7 +58,7 @@ def test_ci_keeps_native_linux_and_macos_checks_required() -> None:
     config = yaml.safe_load(CI_WORKFLOW.read_text(encoding="utf-8"))
     jobs = config["jobs"]
 
-    assert {"linux", "macos"} <= jobs.keys(), "CI must exercise both supported OS backends"
+    assert {"linux", "macos"} <= jobs.keys(), "CI must exercise the macOS and Ubuntu platform contracts"
     assert jobs["linux"]["runs-on"] == "ubuntu-24.04"
     assert jobs["macos"]["runs-on"] == "macos-15"
     for name in ("linux", "macos"):
@@ -79,6 +79,7 @@ def test_macos_ci_runs_real_sandbox_command_file_and_terminal_regressions() -> N
     assert "/usr/bin/sandbox-exec -p" in commands
     assert "uv sync --locked" in commands
     assert "--all-extras" not in commands, "native regressions must not duplicate the heavy RAG/MLX install"
+    assert "scripts/praxis_review.py offline" in commands
     assert "uv run pytest -q" in commands
     assert "uv run pytest -q tests/praxis praxis-workbench-preview/runtime" in commands
     assert "node --test praxis-workbench-preview/runtime/test_draft_ui.mjs" in commands
@@ -106,8 +107,11 @@ def test_linux_ci_runs_full_gates_then_smokes_installed_distributions() -> None:
         cursor = commands.find(command, cursor + 1)
         assert cursor >= 0, f"missing or out-of-order CI command: {command}"
 
-    assert "sudo apt-get install -y bubblewrap apparmor libseccomp2" in commands
-    assert "/usr/bin/bwrap --unshare-user --unshare-pid --ro-bind / / /bin/true" in commands
+    assert "bubblewrap" not in commands and "bwrap" not in commands
+    # The installed CLI must refuse subprocess execution without a native backend.
+    assert '"denied", "permission_denied", "sandbox_unavailable"' in (
+        ROOT / "scripts/agent_install_smoke.sh"
+    ).read_text(encoding="utf-8")
     assert "python3 scripts/ubuntu/install-codex-patch.py --destination" in commands
     assert "--chromium" in workflow
     smoke = (ROOT / "scripts/agent_install_smoke.sh").read_text(encoding="utf-8")
