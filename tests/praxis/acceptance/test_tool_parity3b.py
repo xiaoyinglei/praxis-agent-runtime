@@ -2165,7 +2165,7 @@ def test_child_env_still_the_only_minimal_environment(tmp_path: Path, monkeypatc
 def test_ps_orphan_census_helper_smoke() -> None:
     # 验收装置自检:ps 探针可用(fault-injection 与 kill9 文件共用同一口径)。
     completed = subprocess.run(
-        ["ps", "-eo", "pid=,args="], capture_output=True, text=True, timeout=20, check=False
+        ["ps", "-ww", "-e", "-o", "pid=", "-o", "args="], capture_output=True, text=True, timeout=20, check=True
     )
     assert completed.returncode == 0
     assert completed.stdout.strip()
