@@ -18,6 +18,7 @@ from praxis.protocol.policy import (
     PolicyRule,
     PolicyVerdict,
     ToolRule,
+    overlay_policy,
 )
 
 UpdateDestination = Literal["once", "session", "always"]
@@ -151,3 +152,7 @@ class PermissionContext:
     once_rules: tuple[PolicyRule, ...] = ()
     always_rules: tuple[PolicyRule, ...] = ()
     sandbox: SandboxAvailability = SandboxAvailability(backend=None, available=False)
+
+    def policy_overlays(self) -> tuple[PermissionPolicy, ...]:
+        """Return the restrictive session and once layers in precedence order."""
+        return tuple(overlay_policy(rules) for rules in (self.session_rules, self.once_rules) if rules)

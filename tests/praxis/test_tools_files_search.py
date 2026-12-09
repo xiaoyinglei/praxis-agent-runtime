@@ -495,6 +495,17 @@ def test_list_files_rejects_escape_paths(tmp_path: Path) -> None:
         tool.resolve_use({"path": "../outside"})
 
 
+def test_read_target_retains_requested_path_and_canonical_target(workspace: Path) -> None:
+    canonical = workspace / "document.txt"
+    canonical.write_text("fixture", encoding="utf-8")
+    alias = workspace / "alias.txt"
+    alias.symlink_to(canonical)
+
+    target, = create_read_tool(workspace).resolve_use({"path": alias.name}).targets
+    assert target.value == str(canonical.resolve())
+    assert target.policy_paths() == (str(workspace.resolve() / alias.name), str(canonical.resolve()))
+
+
 def test_list_files_policy_and_resolve_use(tmp_path: Path) -> None:
     workspace = tmp_path / "ws"
     workspace.mkdir()
@@ -674,7 +685,7 @@ def test_worker_isolated_env_and_flags(tmp_path: Path, monkeypatch: pytest.Monke
     # S-1:已编译沙箱前缀在真实命令之前(fake spec 用 identity `env` 前缀)。
     assert args[0] == "/usr/bin/env"
     assert args[1] == sys.executable
-    assert args[2:4] == ("-I", "-c")
+    assert args[2:5] == ("-I", "-B", "-c")
     env = captured["kwargs"]["env"]
     # child_env 唯一构造:固定 PATH、HOME/TMPDIR 指向 scratch,不继承宿主 env。
     assert "PYTHONPATH" not in env

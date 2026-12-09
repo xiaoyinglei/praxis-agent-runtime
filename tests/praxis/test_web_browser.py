@@ -772,6 +772,15 @@ def test_load_web_limits_browser_block(tmp_path: Path, monkeypatch: pytest.Monke
     assert load_web_limits(config) == WebLimits(browser_requests=7)
 
 
+def test_web_limits_example_loads_as_host_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    example = Path(__file__).resolve().parents[2] / "configs" / "web-limits.example.json"
+    shutil.copyfile(example, tmp_path / "web.json")
+    monkeypatch.setenv("PRAXIS_CONFIG_DIR", str(tmp_path))
+    monkeypatch.delenv("PRAXIS_WEB_LIMITS", raising=False)
+
+    assert load_web_limits() == WebLimits(turn_requests=64, browser_requests=96, browser_network_bytes=16_000_000)
+
+
 @pytest.mark.parametrize(
     "payload",
     [

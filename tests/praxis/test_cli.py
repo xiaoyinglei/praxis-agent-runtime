@@ -22,10 +22,10 @@ from praxis.core import permission
 from praxis.core.locks import thread_execution_lock
 from praxis.interfaces import cli as cli_pkg
 from praxis.interfaces import sdk as sdk_pkg
+from praxis.interfaces.chat import REGISTRY
 from praxis.interfaces.cli import app
 from praxis.interfaces.cli import main as cli_main
 from praxis.interfaces.cli.render import render_item
-from praxis.interfaces.cli.slash import REGISTRY
 from praxis.interfaces.sdk import (
     ApprovalSummary,
     ConversationBusy,

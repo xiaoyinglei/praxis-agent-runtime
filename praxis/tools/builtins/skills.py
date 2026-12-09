@@ -70,7 +70,12 @@ from praxis.protocol.tools import (
     json_schema_input,
 )
 from praxis.tools.builtins.filesystem import PENDING_TOOL_CALL_ID
-from praxis.tools.builtins.paths import atomic_write_bytes, checked_path, parent_descriptor, workspace_parent_descriptor
+from praxis.tools.builtins.paths import (
+    atomic_write_bytes,
+    parent_descriptor,
+    workspace_parent_descriptor,
+    workspace_target,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -633,17 +638,13 @@ def _asset_destination(workspace: Path, skill_id: str, relative: Path) -> Path:
     return workspace / _scratch_relative_destination(skill_id, relative)
 
 
-def _checked_destination(workspace: Path, skill_id: str, relative: Path) -> Path:
-    """目标围栏:与 write/read 同一 ``checked_path``(符号链接解析后仍须在 workspace 内)。
-
-    目标路径由本工具拼装(``safe_id`` + 已校验相对路径),但 ``.scratch`` 本身
-    可能是代理事先放置的越界符号链接——执行侧仍走唯一围栏,不信任自己的拼接。
-    """
-    path = checked_path(workspace, str(_asset_destination(workspace, skill_id, relative)), write=True)
+def _checked_destination(workspace: Path, skill_id: str, relative: Path) -> ToolTarget:
+    """Resolve the destination and retain the original path for permission checks."""
+    destination = workspace_target(workspace, str(_asset_destination(workspace, skill_id, relative)))
     # The tool's original root may itself have been replaced since the catalog was loaded.
-    if not path.is_relative_to(workspace):
+    if not Path(destination.value).is_relative_to(workspace):
         raise ToolValidationError(path="$.relative_path", message="workspace root changed")
-    return path
+    return destination
 
 
 def _materialize_error(code: str, message: str) -> ToolResult:
@@ -667,7 +668,7 @@ def create_materialize_skill_asset_tool(workspace: Path) -> Tool:
     ``(skill:<id>, path:<dest>)`` 目标并交 ``decide`` 裁决(``skill`` 目标不匹配
     任何 path/url 规则,也不进地板评估);``skill_id`` 是否已激活**不是权限裁决**,
     而是执行侧事实查询——``run`` 检查 ``exec_ctx.active_skill_ids``(本回合已提交
-    ``invoke_skill`` 成功结果的投影,见 ``core.skill_state``),不在其中即
+    ``invoke_skill`` 成功结果的投影,见 ``store.tool_state``),不在其中即
     ``ERROR / skill_not_active``。目标自身带 ``skill`` target 绝不构成激活证明。
 
     清单来源:签名按计划固定为 ``(workspace)``,故构造时用同一 loader 从该
@@ -759,10 +760,11 @@ def create_materialize_skill_asset_tool(workspace: Path) -> Tool:
         if changed or len(data) != file_stat.st_size:
             return _materialize_error("asset_content_changed", "skill asset changed while reading")
 
-        destination = _checked_destination(workspace, skill_id, relative)
+        target = _checked_destination(workspace, skill_id, relative)
         authorized = exec_ctx.resolved_use
-        if authorized is not None and ToolTarget(kind="path", value=str(destination)) not in authorized.targets:
+        if authorized is not None and target not in authorized.targets:
             return _materialize_error("asset_destination_changed", "materialize destination changed during execution")
+        destination = Path(target.value)
         # M5:保留源权限位(旧 shutil.copy2 的 exec-bit fidelity)。
         with workspace_parent_descriptor(
             workspace, destination, exec_ctx.workspace_write_fd, create=True,
@@ -794,7 +796,7 @@ def create_materialize_skill_asset_tool(workspace: Path) -> Tool:
             effects=frozenset({ToolEffect.READ_WORKSPACE, ToolEffect.WRITE_WORKSPACE}),
             targets=(
                 ToolTarget(kind="skill", value=skill_id),
-                ToolTarget(kind="path", value=str(destination)),
+                destination,
             ),
         )
 

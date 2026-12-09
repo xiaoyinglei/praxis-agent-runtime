@@ -65,6 +65,7 @@ from praxis.protocol.policy import NetworkPolicy, PermissionPolicy
 from praxis.protocol.sandbox import SandboxSpec, ToolExecContext
 from praxis.protocol.tools import Tool, ToolCall
 from praxis.store.log import Store
+from praxis.store.tool_state import read_active_skills_tx
 from praxis.store.turns import create_turn
 from praxis.tools.builtins.child_env import child_env
 from praxis.tools.builtins.skills import create_invoke_skill_tool, load_skill_catalog
@@ -85,7 +86,7 @@ def _token() -> str:
 
 def _ps_lines(token: str) -> list[str]:
     completed = subprocess.run(
-        ["ps", "-eo", "pid=,args="], capture_output=True, text=True, timeout=20, check=False
+        ["ps", "-ww", "-e", "-o", "pid=", "-o", "args="], capture_output=True, text=True, timeout=20, check=True
     )
     return [row for row in completed.stdout.splitlines() if token in row]
 
@@ -319,10 +320,10 @@ def test_skill_rewrite_and_constraint_injection_through_real_execute(tmp_path: P
         assert [r.payload.get("status") for r in _results(items, "c1")] == ["ok"]
         assert [r.payload.get("error_code") for r in _results(items, "c2")] == ["skill_content_changed"]
         assert [r.payload.get("error_code") for r in _results(items, "c3")] == ["unsupported_skill_constraints"]
-        # 失败结果不授予激活态(core.skill_state 只投影成功项)。
-        from praxis.core.skill_state import latest_active_skill_ids
-
-        assert latest_active_skill_ids(items) == frozenset({"demo"})  # 仅 c1 成功
+        # Failed reinvocations preserve the activation from the first commit.
+        assert store.snapshot(lambda conn: read_active_skills_tx(conn, ctx.turn_id)) == {
+            "demo": first.metadata["fingerprint"],
+        }
     finally:
         store.close()
 

@@ -263,9 +263,10 @@ class BoundedPromptHistory(History):
 
 
 STYLE = Style.from_dict({
-    "header": "bold fg:#398b9d",
+    "header": "bold fg:#d97757",
     "user": "bold",
-    "assistant": "bold fg:#3c9d82",
+    "assistant": "bold fg:#d97757",
+    "status": "dim",
     "notice": "dim",
     "group": "bold",
     "tool": "fg:#388b9d",
@@ -278,6 +279,10 @@ STYLE = Style.from_dict({
 })
 
 _TOOL_ITEMS = frozenset((ItemKind.TOOL_CALL, ItemKind.TOOL_RESULT))
+_DIAGNOSTIC_ITEMS = frozenset((
+    ItemKind.TURN_STATUS, ItemKind.APPROVAL_REQUEST, ItemKind.APPROVAL_REVIEW, ItemKind.APPROVAL_DECISION,
+    ItemKind.APPROVAL_CONSUMED, ItemKind.COMPACTION_BOUNDARY, ItemKind.SUMMARY,
+))
 
 
 def is_command_prefix(text: str) -> bool:
@@ -334,6 +339,7 @@ class ConversationView:
         self._pointer = 0
         self._last_row = 0
         self._follow = True
+        self._show_diagnostics = False
         self._revision = 0
         self._cache_key: tuple[int, int, int | None] = (0, 0, None)
         self._cached: StyleAndTextTuples = []
@@ -371,7 +377,8 @@ class ConversationView:
 
     def toggle_all(self) -> None:
         tools = {row.seq for row in self._rows if row.kind in _TOOL_ITEMS}
-        self._expanded = set() if tools.issubset(self._expanded) else tools
+        self._show_diagnostics = not self._show_diagnostics
+        self._expanded = tools if self._show_diagnostics else set()
         self._revision += 1
 
     def _toggle(self, seq: int) -> None:
@@ -388,6 +395,8 @@ class ConversationView:
         self._fold_rows.clear()
         line_number = 0
         for row in self._rows:
+            if row.kind in _DIAGNOSTIC_ITEMS and not self._show_diagnostics:
+                continue
             if row.kind == ItemKind.MODEL_RESPONSE and row.text.startswith("Assistant: "):
                 answer = _answer_fragments(row.text.removeprefix("Assistant: "), width, "NO_COLOR" not in os.environ)
                 output.extend(answer)

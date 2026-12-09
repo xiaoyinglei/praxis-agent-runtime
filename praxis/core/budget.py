@@ -808,6 +808,8 @@ class BudgetTracker:
         child_reader: Callable[[str], Sequence[Item]] | None = None,
         measure_input: BudgetInputMeasure | None = None,
         classify_failure: Callable[[BaseException], ModelFailure] | None = None,
+        approval_review: bool = False,
+        review_unit_costs: CostMicros | None = None,
     ) -> None:
         self._store = store
         self._thread_id = thread_id
@@ -817,6 +819,8 @@ class BudgetTracker:
         self._child_reader = child_reader
         self._measure_input = measure_input
         self._classify_failure = classify_failure
+        self._approval_review = approval_review
+        self._request_unit_costs = review_unit_costs if approval_review else unit_costs
         self._node: BudgetNode | None = None
         self._snapshot: FamilyBudgetSnapshot | None = None
 
@@ -902,37 +906,38 @@ class BudgetTracker:
         raise RuntimeError("budget family kept changing during child grant")
 
     def start_model(
-        self, request: WireRequest, *, compaction: bool = False, use_tail: bool = False,
+        self, request: WireRequest | None, *, compaction: bool = False, use_tail: bool = False,
         authorize_dispatch: Callable[[Connection], None] | None = None,
     ) -> str | None:
         """Commit one model reservation and publish dispatch before opening provider I/O."""
         if (
-            self._child_reader is None
+            not self._approval_review
+            and self._child_reader is None
             and not _has_model_limit(self._root_limits)
             and self._store.transact(lambda conn: self._authorize_uncapped_root(conn, authorize_dispatch))
         ):
             return None
 
         claim_id = uuid4().hex
-        prices = self._unit_costs
-        if request.local_usage is None and prices is not None:
+        prices = self._request_unit_costs
+        usage = request.local_usage if request is not None else None
+        if usage is None and prices is not None:
             # The provider may bill any of its input/cache rates; hold the upper rate.
             prices = CostMicros(
                 input_per_1m=max(prices.input_per_1m, prices.cache_read_per_1m, prices.cache_write_per_1m),
                 output_per_1m=prices.output_per_1m,
             )
-        usage = request.local_usage
         source = "scripted"
         for _ in range(BUDGET_CAS_ATTEMPTS):
             snapshot = self._read_family()
             if snapshot.cancel_items:
                 raise ModelDispatchRefusedError("cancel_requested")
-            if not any(_has_model_limit(node.limits) for node in snapshot.path):
+            if not self._approval_review and not any(_has_model_limit(node.limits) for node in snapshot.path):
                 if self.commit_if_current(snapshot, authorize_dispatch or (lambda _conn: None)):
                     return None
                 continue
             if usage is None:
-                if request.serialized_json:
+                if request is not None and request.serialized_json:
                     input_tokens, source = (
                         self._measure_input(request) if self._measure_input is not None
                         else (len(request.serialized_json.encode("utf-8")), "utf8_bytes")
@@ -946,17 +951,23 @@ class BudgetTracker:
                 else:
                     usage = Usage(0, 0)
                     source = "unbounded_metrics"
+            if self._approval_review and (prices is None or prices.is_zero) and any(
+                node.limits.cost_micros is not None for node in snapshot.path
+            ):
+                raise ModelDispatchRefusedError("pricing_unavailable", "cost_micros")
             amount = UsageFacts(tokens=usage.total_tokens, cost_micros=estimate_cost(usage, prices) if prices else 0,
-                                steps=0 if compaction else 1)
-            admission = _admit_family(snapshot.path, amount, MODEL_DIMENSIONS, protected=not use_tail,
-                                      check_exhausted=True, model=True)
+                                steps=0 if compaction or self._approval_review else 1)
+            dimensions = ("tokens", "cost_micros") if self._approval_review else MODEL_DIMENSIONS
+            admission = _admit_family(snapshot.path, amount, dimensions, protected=not use_tail,
+                                      check_exhausted=True, model=not self._approval_review)
             if not admission.allowed:
                 raise ModelDispatchRefusedError(admission.reason, admission.dimension)
             epoch = snapshot.target_epoch
+            purpose = "approval_review" if self._approval_review else "compaction" if compaction else "sampling"
             entry = ItemEntry(ItemKind.MODEL_BUDGET_CLAIM, {
-                CLAIM_ID: claim_id, "epoch": epoch, "purpose": "compaction" if compaction else "sampling",
+                CLAIM_ID: claim_id, "epoch": epoch, "purpose": purpose,
                 "tokens": amount.tokens, "cost_micros": amount.cost_micros, "steps": amount.steps,
-                "model": request.model, "source": source,
+                "model": request.model if request is not None else None, "source": source,
                 "input_tokens": usage.input_tokens, "output_tokens": usage.output_tokens,
             })
 
@@ -964,14 +975,14 @@ class BudgetTracker:
                 append_items_tx(conn, self._thread_id, self._turn_id, [entry])
 
             if self.commit_if_current(snapshot, hold):
-                if authorize_dispatch is None:
-                    self.mark_model_dispatched(claim_id, epoch)
-                else:
-                    try:
+                try:
+                    if authorize_dispatch is None:
+                        self.mark_model_dispatched(claim_id, epoch)
+                    else:
                         self.mark_model_dispatched(claim_id, epoch, authorize_dispatch=authorize_dispatch)
-                    except PermissionError:
-                        self.fail_model(claim_id, not_sent=True)
-                        raise
+                except (PermissionError, ModelDispatchRefusedError):
+                    self.fail_model(claim_id, not_sent=True)
+                    raise
                 return claim_id
         raise ModelDispatchRefusedError(BUDGET_CONTENTION_REASON)
 
@@ -1013,7 +1024,8 @@ class BudgetTracker:
         """Recheck cancellation at the final commitment point for a held request."""
         def begin(conn: Connection) -> None:
             turn = get_turn_tx(conn, self._turn_id)
-            if turn is not None and turn.status != "running":
+            expected_status = "paused" if self._approval_review else "running"
+            if turn is not None and turn.status != expected_status:
                 raise ModelDispatchRefusedError("cancel_requested")
             if (last_control_seq_tx(conn, self._turn_id, ItemKind.TURN_STATUS) != epoch
                     or last_control_seq_tx(conn, self._turn_id, ItemKind.CANCEL_REQUEST)):
@@ -1056,7 +1068,8 @@ class BudgetTracker:
             receipt: dict[str, JsonValue] = {CLAIM_ID: claim_id, "outcome": "unknown"}
             if usage.source == "provider":
                 receipt.update(outcome="settled", tokens=usage.total_tokens,
-                               cost_micros=estimate_cost(usage, self._unit_costs) if self._unit_costs else 0)
+                               cost_micros=estimate_cost(usage, self._request_unit_costs)
+                               if self._request_unit_costs else 0)
             batch.append(ItemEntry(ItemKind.MODEL_BUDGET_SETTLED, receipt))
             return self._commit_model_receipt(claim_id, batch)
         if not batch:

@@ -228,13 +228,17 @@ class Terminal:
 
 
 @contextmanager
-def _chat(client: HostCLI, thread: str, scripted: Path | None = None, *, classic: bool = False) -> Iterator[Terminal]:
+def _chat(
+    client: HostCLI, thread: str, scripted: Path | None = None, *, classic: bool = False, ui: str | None = None,
+) -> Iterator[Terminal]:
     master, slave = pty.openpty()
     process = None
     try:
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", _ROWS, _COLUMNS, 0, 0))
         options = ("--scripted", str(scripted)) if scripted is not None else ("--background",)
-        if not classic:
+        if ui is not None:
+            options += ("--ui", ui)
+        elif not classic:
             options += ("--ui", "panes")
         process = subprocess.Popen(
             [sys.executable, "-c", _TERMINAL, *client.args("chat", "--thread", thread, *options)],
@@ -256,6 +260,26 @@ def _chat(client: HostCLI, thread: str, scripted: Path | None = None, *, classic
         if slave >= 0:
             os.close(slave)
         os.close(master)
+
+
+@pytest.mark.parametrize("ui", [None, "fullscreen"])
+def test_default_terminal_keeps_debug_events_out_of_the_conversation(tmp_path: Path, ui: str | None) -> None:
+    client = HostCLI(tmp_path)
+    (client.workspace / "note.txt").write_text("local fixture", encoding="utf-8")
+    script = _script(tmp_path, [
+        {"content": "", "tool_calls": [
+            {"call_id": "compact-read", "name": "read", "arguments": {"path": "note.txt"}},
+        ]},
+        {"content": "**A readable answer.**"},
+    ])
+    with _chat(client, "classic-display", script, classic=True, ui=ui) as terminal:
+        terminal.expect(f"✳ Praxis · {client.workspace.name}")
+        terminal.expect("A readable answer.", after=terminal.command("Read the note."))
+        terminal.expect("read · 已完成")
+        assert "tool_result read call=compact-read" not in terminal.text()
+        assert "**A readable answer.**" not in terminal.text()
+        terminal.expect("tool_result read call=compact-read", after=terminal.send(b"\x0f"))
+        assert terminal.exit() == 0
 
 
 def _script(tmp_path: Path, entries: Sequence[dict[str, object]], *, name: str = "script.json") -> Path:
@@ -316,7 +340,7 @@ def test_classic_chat_reviews_and_approves_the_persisted_request(tmp_path: Path,
         closing(open_session_controls(client.workspace, thread_id=thread, read_only=True)) as observer,
     ):
         terminal.expect("操作审批", after=terminal.send(b"Write the reviewed file.\nSecond line.\r"))
-        terminal.expect(output.name)
+        terminal.expect(f"目标 {output.name}")
         pending = _wait_for(lambda: _turn_with_status(observer, "paused"))
         (request,) = observer.result(pending.turn_id).pending_approvals
         assert not output.exists()

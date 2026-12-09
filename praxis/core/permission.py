@@ -49,7 +49,6 @@ from praxis.protocol.policy import (
     ToolRule,
     network_decision,
     network_rule_requires_approval,
-    overlay_policy,
     path_access,
     path_reason,
     resolve_policy,
@@ -87,12 +86,7 @@ def _rule_layers(ctx: PermissionContext) -> tuple[ResolvedPolicy, ...]:
     声明构造委托 ``protocol.policy.overlay_policy``(基线与折叠规则的唯一实现);
     core 只负责逐层 resolve。ToolRule 无基线问题:无命中 tool_decision 返回 None。
     """
-    layers: list[ResolvedPolicy] = []
-    for rules in (ctx.session_rules, ctx.once_rules):
-        if not rules:
-            continue
-        layers.append(resolve_policy(overlay_policy(rules), Path(ctx.workspace)))
-    return tuple(layers)
+    return tuple(resolve_policy(policy, Path(ctx.workspace)) for policy in ctx.policy_overlays())
 
 
 def _all_sources(ctx: PermissionContext) -> tuple[ResolvedPolicy, ...]:
@@ -100,7 +94,7 @@ def _all_sources(ctx: PermissionContext) -> tuple[ResolvedPolicy, ...]:
 
 
 def _path_targets(use: ResolvedUse) -> tuple[str, ...]:
-    return tuple(target.value for target in use.targets if target.kind == "path")
+    return tuple(value for target in use.targets for value in target.policy_paths())
 
 
 def _url_targets(use: ResolvedUse) -> tuple[str, ...]:

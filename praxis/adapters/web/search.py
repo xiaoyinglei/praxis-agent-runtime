@@ -39,9 +39,11 @@ from __future__ import annotations
 import json
 import os
 import re
+import stat
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Any, Literal, cast
 
 import httpx
@@ -110,7 +112,7 @@ _WEB_JSON_MAX_BYTES = 16_384
 # provider 覆盖 env 名的**唯一定义点**(T20 规则 23):CLI 归因展示经 sdk
 # 复用该名字,不得再写第二份字面量。
 WEB_SEARCH_PROVIDER_ENV = "PRAXIS_WEB_SEARCH_PROVIDER"
-_CONFIG_KEYS = frozenset({"version", "provider", "api_key_env", "limits"})
+_CONFIG_KEYS = frozenset({"version", "provider", "api_key_env", "limits", "browser"})
 _MAX_ERROR_CHARACTERS = 1_000
 _MAX_TITLE_CHARACTERS = 500
 _MAX_SNIPPET_CHARACTERS = 2_000
@@ -147,16 +149,7 @@ class WebSearchError(Exception):
         super().__init__(message)
 
 
-def load_web_search_config(
-    path: Path | None = None, *, environ: Mapping[str, str] | None = None
-) -> SearchProviderConfig | None:
-    """加载搜索 provider 配置:显式 path > ``host_config_dir()/web.json``。
-
-    文件缺失 ⇒ None;malformed(坏 JSON/未知键/坏 provider/非法 env 名)⇒
-    ValueError 并点名文件。``PRAXIS_WEB_SEARCH_PROVIDER`` 覆盖文件里的 provider
-    (取值仍须三选一);``PRAXIS_WEB_SEARCH_KEY_FILE`` **不读**(有意差异)。
-    """
-    source = path if path is not None else web_configuration_path()
+def _read_web_search_settings(source: Path) -> dict[str, Any] | None:
     try:
         with source.open("rb") as handle:
             raw = handle.read(_WEB_JSON_MAX_BYTES + 1)
@@ -174,6 +167,17 @@ def load_web_search_config(
         raise ValueError(f"web search configuration must be a JSON object: {source}")
     if type(data.get("version")) is not int or data["version"] != 1:
         raise ValueError(f"unsupported web search configuration version: {source}")
+    return data
+
+
+def load_web_search_config(
+    path: Path | None = None, *, environ: Mapping[str, str] | None = None
+) -> SearchProviderConfig | None:
+    """Load the search connection and apply the operator's provider override."""
+    source = path if path is not None else web_configuration_path()
+    data = _read_web_search_settings(source)
+    if data is None:
+        return None
     unknown = set(data) - _CONFIG_KEYS
     if unknown:
         raise ValueError(
@@ -197,6 +201,64 @@ def load_web_search_config(
             f"web search api_key_env must be an environment variable name in {where}"
         )
     return SearchProviderConfig(provider=provider, api_key_env=api_key_env)
+
+
+def legacy_web_search_provider() -> SearchProvider | None:
+    """Recognize the previous local format without opening its credential file."""
+    data = _read_web_search_settings(web_configuration_path())
+    if (data and not set(data) - (_CONFIG_KEYS | {"key_file"})
+            and isinstance(data.get("key_file"), str) and data.get("provider") in SEARCH_PROVIDERS
+            and "api_key_env" not in data):
+        return cast("SearchProvider", data["provider"])
+    return None
+
+
+def read_legacy_web_search_credential(provider: SearchProvider) -> str:
+    """Read a previously configured private key only on explicit import."""
+    config_path = web_configuration_path()
+    data = _read_web_search_settings(config_path)
+    if not data or data.get("provider") != provider or legacy_web_search_provider() != provider:
+        raise ValueError("No matching legacy search configuration exists.")
+    path = Path(data["key_file"]).expanduser()
+    if not path.is_absolute() or not path.resolve(strict=True).is_relative_to(config_path.parent.resolve()):
+        raise ValueError("The legacy key is outside the Praxis settings directory. Enter it in Search settings.")
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as handle:
+        info = os.fstat(handle.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+            raise ValueError("The legacy search key must be a private regular file owned by this user.")
+        raw = handle.read(4097)
+    if not 0 < len(raw) <= 4096:
+        raise ValueError("The legacy search key has an invalid size.")
+    try:
+        return raw.decode("ascii").strip()
+    except UnicodeError:
+        raise ValueError("The legacy search key has an invalid format.") from None
+
+
+def save_web_search_config(config: SearchProviderConfig) -> None:
+    """Replace one host search connection while retaining web and browser limits."""
+    path = web_configuration_path()
+    data = _read_web_search_settings(path) or {"version": 1}
+    unknown = set(data) - _CONFIG_KEYS
+    if unknown and (unknown != {"key_file"} or legacy_web_search_provider() is None):
+        raise ValueError("The current web.json contains unsupported settings.")
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if "key_file" in data:
+        with NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, prefix="web.json.legacy-",
+                                delete=False) as backup:
+            json.dump(data, backup, ensure_ascii=False, indent=2)
+            backup.write("\n")
+        del data["key_file"]
+    data.update(provider=config.provider, api_key_env=config.api_key_env)
+    with NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as output:
+        temporary = Path(output.name)
+        try:
+            json.dump(data, output, ensure_ascii=False, indent=2)
+            output.write("\n")
+            output.flush()
+            os.replace(temporary, path)
+        finally:
+            temporary.unlink(missing_ok=True)
 
 
 def _contains_credential(value: object, credential: str) -> bool:

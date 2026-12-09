@@ -408,7 +408,15 @@ def test_s8_cli_process_and_network_are_separate(
     if scoped:
         args["network_domains"] = ["example.com"]
     items = _via_cli(ws, "bash", args, policy, None, tmp_path)
-    assert _observe(items, _CALL)[0] == expected
+    observed = _observe(items, _CALL)
+    if decision == "deny" and scoped:
+        assert observed == ("denied", "rule: network denied: https://example.com")
+    elif not _AVAILABLE.available:
+        assert observed == ("denied", "sandbox_unavailable")
+        assert not any(i.kind == ItemKind.TOOL_CALL for i in items)
+        assert not any(i.kind == ItemKind.APPROVAL_REQUEST for i in items)
+    else:
+        assert observed[0] == expected
 
 
 def test_s8_network_ask_decide_never_widened(tmp_path: Path) -> None:

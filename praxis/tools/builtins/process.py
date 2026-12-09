@@ -131,7 +131,7 @@ class CommandOutcome:
     exit_code: int | None
 
 
-async def _finish_drain(task: asyncio.Task[None]) -> None:
+async def finish_drain(task: asyncio.Task[None]) -> None:
     """主进程已退出:再给 0.5s 收尾,超时即取消——后台孙进程不得绑架 EOF(B20)。"""
     if task.done():
         return
@@ -333,8 +333,8 @@ class CommandExecution:
         except TimeoutError:
             timed_out = True
             await _reap_main_exit(self.proc, self._kill_group)
-        await _finish_drain(self._out_task)
-        await _finish_drain(self._err_task)
+        await finish_drain(self._out_task)
+        await finish_drain(self._err_task)
         if not self._wait_task.done():
             await _converge_pipes(self.proc, self._wait_task, self._kill_group)
         return CommandOutcome(
@@ -574,7 +574,7 @@ async def registered_process(
         os.set_blocking(ready_r.fileno(), False)
         pass_fds = tuple(stream.fileno() for stream in (request, launch_r, retain_r, ready_w))
         proc = await asyncio.create_subprocess_exec(
-            TRUSTED_PYTHON, "-I", "-S", "-c", _GROUP_BOOTSTRAP, *map(str, pass_fds),
+            TRUSTED_PYTHON, "-I", "-S", "-B", "-c", _GROUP_BOOTSTRAP, *map(str, pass_fds),
             cwd=str(cwd), env=env, stdin=stdin, stdout=asyncio.subprocess.PIPE, stderr=stderr,
             start_new_session=True, pass_fds=pass_fds,
         )

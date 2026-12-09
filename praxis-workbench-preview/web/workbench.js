@@ -416,13 +416,27 @@ function renderComposer(thread) {
   $("scenario").disabled = pending;
   $("send").disabled = pending || !draft.value.trim();
   $("stop").hidden = thread.stage !== "running";
+  const automaticNote = LIVE
+    ? ("规则允许的操作直接执行。Flash 自动审查" +
+      (window.praxisFlashReviewEnabled ? "已开启，符合条件时才会代审。" : "已关闭，可在设置中开启。"))
+    : "规则允许的操作自动继续，其余仍可请求审批。";
   $("composer-note").textContent = ({
     running: "本轮正在执行，草稿可继续编辑。",
     waiting: "处理本轮请求后，可以发送草稿。",
     interrupted: "恢复未完成轮次后，可以发送草稿。"
-  })[thread.stage] ?? (thread.mode === "auto" ? "规则允许的操作自动继续，其余仍可请求审批。" : "修改操作会在原请求上向你确认。");
+  })[thread.stage] ?? (thread.mode === "auto" ? automaticNote : "修改操作会在原请求上向你确认。");
   if (LIVE) updateLiveComposer(thread);
 }
+window.workbenchFlashReviewChanged = enabled => {
+  window.praxisFlashReviewEnabled = enabled;
+  const control = $("flash-review");
+  if (control) {
+    control.checked = enabled;
+    void refreshFlashReviewStatus();
+  }
+  const thread = threadNow();
+  if (thread) renderComposer(thread);
+};
 function focusID(node) {
   if (!node || !node.matches("button")) return null;
   if (node.id) return "#" + CSS.escape(node.id);
@@ -604,6 +618,10 @@ document.addEventListener("click", event => {
   const button = event.target.closest("button");
   if (!button) return;
   const data = button.dataset;
+  if (LIVE && "openSearchSettings" in data) {
+    void showSettings("search");
+    return;
+  }
   if (LIVE && handleLiveAction(data, button)) return;
   if (data.thread) changeThread(data.thread);
   if (data.workspace) switchWorkspace(data.workspace);

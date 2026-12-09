@@ -349,11 +349,11 @@ def configured_approval_reviewer(
     if not model:
         return None
     try:
-        adapter, _ = _adapter_and_spec_from_registry(model, config_store)
+        adapter, spec = _adapter_and_spec_from_registry(model, config_store)
     except (KeyError, OSError, ValueError):
         # A missing review model must not disable ordinary local execution.
         return None
-    return ModelApprovalReviewer(adapter)
+    return ModelApprovalReviewer(adapter, unit_costs=spec.cost)
 
 
 def _measure_request_tokens(req: WireRequest) -> int:
@@ -982,7 +982,7 @@ def open_session_controls(
     candidate = db_path if db_path is not None else root / ".praxis" / "praxis.sqlite"
     declared = resolve_declared_policy(root, policy)
     if not read_only:
-        candidate.parent.mkdir(parents=True, exist_ok=True)
+        candidate.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     store = Store(candidate, read_only=read_only)
     try:
         checkpoints = ShadowCheckpoints(root)
@@ -1021,7 +1021,7 @@ def open_channels(
 ) -> Channels:
     root = workspace.resolve()
     db = (db_path if db_path is not None else root / ".praxis" / "praxis.sqlite").resolve()
-    db.parent.mkdir(parents=True, exist_ok=True)
+    db.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     git = GitPublication(child_env)
     native = outbox_provider if isinstance(outbox_provider, ProviderClient) else ProviderClient(git=git)
     return Channels(
@@ -1315,7 +1315,7 @@ def build_session(
         skills_catalog if skills_catalog is not None else load_skill_catalog(root)
     )
     praxis_dir = root / ".praxis"
-    praxis_dir.mkdir(parents=True, exist_ok=True)
+    praxis_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     # T5 同库纪律:db_path 缺省 = 本工作区会话库;子 Session 经父 Store.db_path
     # 注入同一库文件(独立目录 ≠ 独立库)。
     store = Store(db_path if db_path is not None else praxis_dir / "praxis.sqlite")

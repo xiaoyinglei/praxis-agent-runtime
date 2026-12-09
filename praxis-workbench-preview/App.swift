@@ -6,6 +6,7 @@ final class Workbench: NSObject, NSApplicationDelegate, WKNavigationDelegate, WK
     private var window: NSWindow?
     private var webView: WKWebView?
     private var pickedSkillDirectory: String?
+    private weak var flashReviewMenuItem: NSMenuItem?
     private let reviewPreference = "flashApprovalReview"
     private lazy var runtime = RuntimeProcess(deliver: { [weak self] line in
         self?.deliverToWeb("window.workbenchRuntimeMessage(line)", arguments: ["line": line])
@@ -13,6 +14,13 @@ final class Workbench: NSObject, NSApplicationDelegate, WKNavigationDelegate, WK
         self?.deliverToWeb("window.workbenchRuntimeStopped()")
     })
     private var liveMode: Bool { Bundle.main.object(forInfoDictionaryKey: "PraxisLiveMode") as? Bool == true }
+    private var flashReviewEnabled: Bool {
+        if let enabled = UserDefaults.standard.object(forKey: reviewPreference) as? Bool {
+            return enabled
+        }
+        return ProcessInfo.processInfo.environment["PRAXIS_APPROVAL_MODEL"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines) == "deepseek-flash"
+    }
     private var webRoot: URL { Bundle.main.resourceURL!.appendingPathComponent("web", isDirectory: true) }
     private var stateURL: URL {
         if let path = argument("--state") { return URL(fileURLWithPath: path) }
@@ -35,7 +43,7 @@ final class Workbench: NSObject, NSApplicationDelegate, WKNavigationDelegate, WK
         config.userContentController = controller
         controller.add(self, name: "workbench")
         controller.addUserScript(WKUserScript(
-            source: liveMode ? "window.praxisLiveMode = true" : "window.praxisLiveMode = false",
+            source: "window.praxisLiveMode = \(liveMode); window.praxisFlashReviewEnabled = \(flashReviewEnabled);",
             injectionTime: .atDocumentStart, forMainFrameOnly: true
         ))
         if let data = try? Data(contentsOf: stateURL),
@@ -202,16 +210,16 @@ final class Workbench: NSObject, NSApplicationDelegate, WKNavigationDelegate, WK
             } else {
                 deliverToWeb("window.workbenchBrowserMessage('请先安装 Google Chrome。')")
             }
+        case "set-flash-review":
+            guard liveMode, let enabled = payload["enabled"] as? Bool else { return }
+            setFlashReview(enabled)
         case "runtime":
             guard liveMode, var request = payload["request"] as? [String: Any] else { return }
             if ["skill-source-add", "model-dotenv-select"].contains(request["op"] as? String ?? "") {
                 guard let path = request["path"] as? String, path == pickedSkillDirectory else { return }
                 pickedSkillDirectory = nil
             }
-            request.removeValue(forKey: "review_model")
-            if let enabled = UserDefaults.standard.object(forKey: reviewPreference) as? Bool {
-                request["review_model"] = enabled ? "deepseek-flash" : ""
-            }
+            request["review_model"] = flashReviewEnabled ? "deepseek-flash" : ""
             do {
                 try runtime.send(request)
             } catch {
@@ -263,9 +271,13 @@ final class Workbench: NSObject, NSApplicationDelegate, WKNavigationDelegate, WK
     }
 
     @objc private func toggleFlashReview(_ sender: NSMenuItem) {
-        let enabled = sender.state != .on
+        setFlashReview(sender.state != .on)
+    }
+
+    private func setFlashReview(_ enabled: Bool) {
         UserDefaults.standard.set(enabled, forKey: reviewPreference)
-        sender.state = enabled ? .on : .off
+        flashReviewMenuItem?.state = enabled ? .on : .off
+        deliverToWeb("window.workbenchFlashReviewChanged?.(enabled)", arguments: ["enabled": enabled])
     }
 
     @objc private func openSettings(_ sender: Any?) {
@@ -284,10 +296,9 @@ final class Workbench: NSObject, NSApplicationDelegate, WKNavigationDelegate, WK
             app.submenu?.addItem(settings)
             let review = NSMenuItem(title: "用 Flash 自动审查", action: #selector(toggleFlashReview(_:)), keyEquivalent: "")
             review.target = self
-            let preference = UserDefaults.standard.object(forKey: reviewPreference) as? Bool
-            let configured = ProcessInfo.processInfo.environment["PRAXIS_APPROVAL_MODEL"] == "deepseek-flash"
-            review.state = (preference ?? configured) ? .on : .off
-            review.toolTip = "从下一次发起或恢复任务开始，使用现有 DeepSeek 直连审查需要批准的操作。"
+            review.state = flashReviewEnabled ? .on : .off
+            review.toolTip = "向 DeepSeek 发送任务文本和工具详情，用于审查符合条件的请求。"
+            flashReviewMenuItem = review
             app.submenu?.addItem(review)
             app.submenu?.addItem(.separator())
         }

@@ -58,12 +58,12 @@ from praxis.tools.builtins.paths import (
     FileMutationConflictError,
     atomic_write_text,
     check_preimage,
-    checked_path,
     delete_file,
     file_change,
     read_file_snapshot,
     verify_file_snapshot,
     workspace_parent_descriptor,
+    workspace_target,
 )
 
 PENDING_TOOL_CALL_ID = "pending"
@@ -309,11 +309,6 @@ def _fence_target(workspace: Path, raw: str) -> Path:
     return target
 
 
-def _path_for_use(workspace: Path, raw: str) -> Path:
-    """resolve_use 的 target:同一份词法围栏 + 共享 ``checked_path`` 的真实路径检查。"""
-    return checked_path(workspace, str(_fence_target(workspace, raw)))
-
-
 def _validate_move(workspace: Path, source: Path, move_to: str) -> Path:
     """Move 策略:目标必须不同于源、且尚不存在(否则先写后删/静默覆盖)。"""
     destination = _fence_target(workspace, move_to)
@@ -374,7 +369,7 @@ def _check_update_size(size: int) -> None:
 
 
 def _check_authorized_target(target: Path, use: ResolvedUse | None) -> None:
-    if use is not None and ToolTarget(kind="path", value=str(target)) not in use.targets:
+    if use is not None and not any(item.kind == "path" and item.value == str(target) for item in use.targets):
         raise _parse_error("patch target changed after authorization")
 
 
@@ -795,7 +790,7 @@ def create_apply_patch_tool(workspace: Path) -> Tool:
         ops = parse_patch(patch)
         effects = {ToolEffect.READ_WORKSPACE, ToolEffect.WRITE_WORKSPACE}
         targets: list[ToolTarget] = []
-        seen: set[str] = set()
+        seen: set[ToolTarget] = set()
         for op in ops:
             if isinstance(op, DeleteFile):
                 effects.add(ToolEffect.DESTRUCTIVE)
@@ -807,10 +802,10 @@ def create_apply_patch_tool(workspace: Path) -> Tool:
             for raw in paths:
                 if raw is None:
                     continue
-                value = str(_path_for_use(workspace, raw))
-                if value not in seen:
-                    seen.add(value)
-                    targets.append(ToolTarget(kind="path", value=value))
+                target = workspace_target(workspace, str(_fence_target(workspace, raw)))
+                if target not in seen:
+                    seen.add(target)
+                    targets.append(target)
         return ResolvedUse(effects=frozenset(effects), targets=tuple(targets))
 
     return Tool(

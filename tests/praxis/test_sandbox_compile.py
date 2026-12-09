@@ -19,6 +19,7 @@ import os
 import re
 import sys
 import tempfile
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -274,6 +275,7 @@ def test_trusted_local_write_combination_refused(tmp_path: Path):
         compile_sandbox(make_ctx(tmp_path, policy=PermissionPolicy(profile="trusted-local")), bash_use_of(tmp_path), tmp_path)
 
 
+@pytest.mark.skipif(not _AVAILABLE.available, reason="requires native sandbox profile compilation")
 def test_private_paths_denied_in_profile(tmp_path: Path):
     spec = compile_sandbox(make_ctx(tmp_path), bash_use_of(tmp_path), tmp_path)
     text = spec.profile_text or ""
@@ -323,6 +325,25 @@ def test_ceiling_denies_write(tmp_path: Path):
     assert f'(allow file-write* (require-all (subpath "{workspace}")' not in text
     assert f'(deny file-write* (require-all (subpath "{workspace}")' in text
     finalize_sandbox(spec, tmp_path)
+
+
+@pytest.mark.parametrize("layer", ["ceiling", "once"])
+def test_seatbelt_profile_preserves_restrictive_path_boundaries(tmp_path: Path, monkeypatch, layer: str):
+    monkeypatch.setattr(
+        "praxis.adapters.sandbox.compile.probe_backend",
+        lambda: SandboxAvailability(backend="seatbelt", available=True),
+    )
+    deny = PathRule(path="restricted", access="deny")
+    ctx = make_ctx(tmp_path, ceilings=(PermissionPolicy(filesystem=(deny,)),) if layer == "ceiling" else ())
+    if layer == "once":
+        ctx = replace(ctx, once_rules=(deny,))
+    spec = compile_sandbox(ctx, bash_use_of(tmp_path), tmp_path)
+    try:
+        boundary = tmp_path.resolve() / "restricted"
+        assert f'(deny file-read* (require-all (subpath "{boundary}")' in (spec.profile_text or "")
+        assert f'(deny file-write* (require-all (subpath "{boundary}")' in (spec.profile_text or "")
+    finally:
+        finalize_sandbox(spec, tmp_path)
 
 
 @pytest.mark.skipif(not _AVAILABLE.available, reason="no sandbox backend (bwrap deferred)")

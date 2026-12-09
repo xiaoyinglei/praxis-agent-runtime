@@ -12,6 +12,7 @@ import pytest
 from pydantic import ValidationError
 from typer.testing import CliRunner
 
+from praxis.adapters.sandbox.base import probe_backend
 from praxis.adapters.workspaces.delivery import GitDelivery
 from praxis.core import turn as turn_runtime
 from praxis.core.completion import CompletionEvidence, evaluate_completion
@@ -107,6 +108,15 @@ def test_sdk_completion_resumes_with_live_receipts_and_rejects_an_external_save(
             controls = open_session_controls(workspace, thread_id=_ROOT)
             try:
                 pending = await controls.verify_changes("smoke", current=True, source_turn_id=first.turn_id)
+                if not probe_backend().available:
+                    assert pending.status is TurnStatus.FAILED
+                    assert not pending.pending_approvals
+                    results = [item.payload for item in controls.items() if item.kind == ItemKind.TOOL_RESULT]
+                    denied = results[-1]
+                    assert (denied["tool_name"], denied["error_code"], denied["error_message"]) == (
+                        "verify_changes", "permission_denied", "sandbox_unavailable",
+                    )
+                    return
                 approval, = pending.pending_approvals
                 checked = await controls.resume(pending.turn_id, approval={approval.call_id: "allow"})
                 assert checked.status is expected, checked
@@ -125,6 +135,8 @@ def test_sdk_completion_resumes_with_live_receipts_and_rejects_an_external_save(
 
         await verify("exit 1", TurnStatus.FAILED)
         await resume(TurnStatus.PAUSED)
+        if not probe_backend().available:
+            return  # The denied check cannot satisfy the original Turn's completion policy.
         empty = workspace / "empty"
         empty.mkdir()
         await verify("test ! -d empty", TurnStatus.FAILED)

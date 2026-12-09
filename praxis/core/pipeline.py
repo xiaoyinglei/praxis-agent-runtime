@@ -586,17 +586,16 @@ def _execution_floor_reason(use: ResolvedUse) -> str:
     write = ToolEffect.WRITE_WORKSPACE in use.effects or ToolEffect.DESTRUCTIVE in use.effects
     private_paths = host_private_paths()
     for target in use.targets:
-        if target.kind != "path":
-            continue
-        candidates = [Path(target.value)]
-        try:
-            candidates.append(Path(target.value).expanduser().resolve())
-        except (OSError, RuntimeError, ValueError):
-            pass  # 词法候选仍裁决(non-strict totality,同 decide 第 4 步)
-        for candidate in candidates:
-            reason = floor_reason(candidate, write=write, private_paths=private_paths)
-            if reason:
-                return reason
+        for value in target.policy_paths():
+            candidates = [Path(value)]
+            try:
+                candidates.append(Path(value).expanduser().resolve())
+            except (OSError, RuntimeError, ValueError):
+                pass  # The lexical path still needs to be checked.
+            for candidate in candidates:
+                reason = floor_reason(candidate, write=write, private_paths=private_paths)
+                if reason:
+                    return reason
     return ""
 
 
@@ -995,7 +994,7 @@ def _workspace_writer(ctx: ExecCtx, use: ResolvedUse) -> bool:
     private = host_private_paths()
     policies = tuple(
         resolve_policy(policy, root, private_paths=private)
-        for policy in (ctx.permissions.policy, *ctx.permissions.ceilings)
+        for policy in (ctx.permissions.policy, *ctx.permissions.ceilings, *ctx.permissions.policy_overlays())
     )
     return sandbox_workspace_writable(root, policies, use)
 

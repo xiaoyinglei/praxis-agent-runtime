@@ -35,7 +35,7 @@ def hold_index_lock(index: Path) -> Iterator[IndexLock]:
     directory = os.open(index.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         guard = subprocess.Popen(
-            [sys.executable, "-I", "-S", str(Path(__file__).resolve()), str(directory), index.name + ".lock"],
+            [sys.executable, "-I", "-S", "-B", str(Path(__file__).resolve()), str(directory), index.name + ".lock"],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             pass_fds=(directory,), start_new_session=True,
         )

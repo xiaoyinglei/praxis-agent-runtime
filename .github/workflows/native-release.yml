@@ -91,7 +91,7 @@ jobs:
           Archives include standalone CPython and locked base dependencies; they do not include MLX or model weights.
           On macOS, install the optional browser capability with `agent plugin install browser`.
           The companion uses your existing Google Chrome and keeps its dependencies outside the base distribution.
-          Linux command execution requires the documented Bubblewrap/libseccomp system backend.
+          Tools that require subprocess isolation use macOS Seatbelt. On Linux these calls return sandbox_unavailable.
           These are native builds; no test suite was executed for this release.
           NOTES
           if gh release view "$tag" >/dev/null 2>&1; then

@@ -49,18 +49,33 @@ cat > "$contents/Info.plist" <<PLIST
   <key>CFBundleName</key><string>Praxis Workbench</string>
   <key>CFBundleIconFile</key><string>Praxis</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>0.6.2</string>
-  <key>CFBundleVersion</key><string>9</string>
+  <key>CFBundleShortVersionString</key><string>0.6.6</string>
+  <key>CFBundleVersion</key><string>13</string>
   <key>LSMinimumSystemVersion</key><string>13.0</string>
   <key>NSHighResolutionCapable</key><true/>
   <key>PraxisLiveMode</key><true/>
 </dict></plist>
 PLIST
 /usr/bin/codesign --force --sign - "$app"
-/usr/bin/codesign --verify "$app"
+"$resources/praxis/bin/agent" --help >/dev/null
+/usr/bin/codesign --verify --strict "$app"
 release="$here/Release/Praxis Workbench.app"
+previous="$here/.build/Previous Praxis Workbench.app"
+saved="$staging/Previous Praxis Workbench.app"
 if [[ -e "$release" ]]; then
-  mv "$release" "$(mktemp -d "$here/.build/previous.XXXXXXXX")/"
+  mv "$release" "$saved"
 fi
-mv "$app" "$release"
+if ! mv "$app" "$release"; then
+  if [[ -e "$saved" ]] && ! mv "$saved" "$release"; then
+    trap - EXIT
+    print -u2 "Could not restore the previous app. It is available at $saved."
+  fi
+  exit 1
+fi
+if [[ -e "$saved" ]]; then
+  if [[ -e "$previous" || -L "$previous" ]]; then
+    mv "$previous" "$staging/retired-backup"
+  fi
+  mv "$saved" "$previous"
+fi
 print -r -- "$release"

@@ -689,7 +689,7 @@ def test_integrate_never_mode_denied(repo: Path) -> None:
 
 def test_write_child_production_tools_edit_own_worktree(repo: Path) -> None:
     """子工具按子工作区根重构(R-T8-1(i))+ worktree 迁出地板(iii):
-    write/bash/apply_patch(Add File,非 DESTRUCTIVE)三条生产路径全通。"""
+    write/apply_patch 始终可用；bash 需要真实沙箱。"""
 
     async def scenario() -> None:
         patch_text = "*** Begin Patch\n*** Add File: patched.txt\n+patched\n*** End Patch\n"
@@ -723,15 +723,25 @@ def test_write_child_production_tools_edit_own_worktree(repo: Path) -> None:
                 for item in child.store.read_turn_items(result.turn_id)
                 if item.kind == ItemKind.TOOL_RESULT
             ]
-            assert [p["status"] for p in payloads] == ["ok", "ok", "ok"]
+            write, bash, patch = payloads
+            assert write["status"] == patch["status"] == "ok"
             assert (ws / "a.txt").read_text(encoding="utf-8") == "child-a\n"
-            assert (ws / "b.txt").read_text(encoding="utf-8") == "child-b\n"
+            expected_paths = ["a.txt", "patched.txt"]
+            if probe_backend().available:
+                assert bash["status"] == "ok"
+                assert (ws / "b.txt").read_text(encoding="utf-8") == "child-b\n"
+                expected_paths.insert(1, "b.txt")
+            else:
+                assert (bash["status"], bash["error_code"], bash["error_message"]) == (
+                    "denied", "permission_denied", "sandbox_unavailable",
+                )
+                assert (ws / "b.txt").read_text(encoding="utf-8") == "base-b\n"
             assert (ws / "patched.txt").read_text(encoding="utf-8") == "patched\n"
             # 交付:inspect preimages + diff + apply 全真实管道语义。
             inspection = provisioner.inspect(ws)
             applied = provisioner.apply(repo, provisioner.diff(ws), preimages=inspection.preimages)
             assert applied.conflicts == []
-            assert applied.applied == ["a.txt", "b.txt", "patched.txt"]
+            assert applied.applied == expected_paths
             assert (repo / "a.txt").read_text(encoding="utf-8") == "child-a\n"
             assert (repo / "patched.txt").read_text(encoding="utf-8") == "patched\n"
         finally:

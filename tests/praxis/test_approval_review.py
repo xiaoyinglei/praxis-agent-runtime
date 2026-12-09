@@ -10,8 +10,13 @@ import pytest
 from praxis.adapters.models.openai_compat import OpenAICompatAdapter
 from praxis.adapters.models.scripted import ScriptedAdapter
 from praxis.core.approval_review import ApprovalReviewRequest, ModelApprovalReviewer
-from praxis.protocol.models import ModelResponse, ModelSpec, ModelToolCall, Usage, WireRequest
+from praxis.core.budget import BudgetTracker
+from praxis.protocol.budget import Limits
+from praxis.protocol.models import CostMicros, ModelResponse, ModelSpec, ModelToolCall, Usage, WireRequest
+from praxis.protocol.retry import ModelDispatchRefusedError
 from praxis.protocol.tools import ToolTarget
+from praxis.store.log import Store
+from tests.praxis.conftest import make_turn
 
 
 def _request() -> ApprovalReviewRequest:
@@ -123,6 +128,38 @@ def test_model_review_propagates_cancel() -> None:
             await task
 
     asyncio.run(cancel_review())
+
+
+@pytest.mark.parametrize("cost_limit", [220, 300])
+def test_approval_budget_reserves_and_charges_reviewer_prices(store: Store, cost_limit: int) -> None:
+    turn = make_turn(store, status="paused")
+    model_prices = CostMicros(input_per_1m=1_000_000, output_per_1m=1_000_000)
+    review_prices = CostMicros(input_per_1m=3_000_000, output_per_1m=2_000_000, cache_read_per_1m=1_000_000)
+    budget = BudgetTracker(
+        store=store, thread_id=turn.thread_id, turn_id=turn.turn_id, root_limits=Limits(cost_micros=cost_limit, steps=0),
+        unit_costs=model_prices, approval_review=True, review_unit_costs=review_prices,
+    )
+    response = _response('{"decision":"human","reason":"Scope judgment."}')
+    adapter = ScriptedAdapter([response])
+    reviewer = ModelApprovalReviewer(adapter, unit_costs=review_prices)
+    claims: list[str | None] = []
+
+    def reserve(wire: WireRequest) -> None:
+        claims.append(budget.start_model(wire))
+
+    if cost_limit == 220:
+        with pytest.raises(ModelDispatchRefusedError, match="budget_exhausted"):
+            asyncio.run(reviewer.review(_request(), before_dispatch=reserve))
+        assert claims == []
+        assert budget.refresh().used.tokens == 0
+        return
+    result = asyncio.run(reviewer.review(_request(), before_dispatch=reserve))
+    assert result.usage == response.usage
+    claim_id, = claims
+    assert claim_id is not None
+    budget.settle_model(claim_id, response.usage, ())
+    used = budget.refresh().used
+    assert (used.tokens, used.cost_micros, used.steps) == (101, 283, 0)
 
 
 def test_direct_deepseek_adapter_preserves_review_wire_and_reports_usage() -> None:

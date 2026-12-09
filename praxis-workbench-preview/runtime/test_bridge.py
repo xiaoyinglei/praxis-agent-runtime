@@ -11,7 +11,63 @@ import threading
 import time
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock, patch
+
+import pytest
+
+from praxis.adapters.sandbox.base import probe_backend
+
+
+@pytest.mark.parametrize("op", ["resume", "decide", "mode"])
+@pytest.mark.parametrize(
+    ("initial_review", "next_review"),
+    [("deepseek-flash", ""), ("", "deepseek-flash")],
+)
+def test_paused_session_is_reopened_for_changed_review_model(tmp_path, monkeypatch, op, initial_review, next_review):
+    from bridge import Bridge
+
+    async def exercise():
+        bridge = Bridge(None)
+        first = Mock(status_seq=Mock(return_value=7), aclose=AsyncMock())
+        reopened = Mock(status_seq=Mock(return_value=7), aclose=AsyncMock())
+        bundle = Mock(statuses=(), aclose=AsyncMock())
+        reconnected = Mock(statuses=(), aclose=AsyncMock())
+        first.aclose.side_effect = bundle.aclose
+        reopened.aclose.side_effect = reconnected.aclose
+        connect = AsyncMock(side_effect=[bundle, reconnected])
+        open_model = Mock(side_effect=[first, reopened])
+        monkeypatch.setattr("bridge.resolve_mcp_config_path", lambda _: tmp_path / "mcp.yaml")
+        monkeypatch.setattr("bridge.resolve_declared_policy", lambda *_: None)
+        monkeypatch.setattr("bridge.connect_mcp_servers", connect)
+        monkeypatch.setattr(bridge, "model_session", open_model)
+        monkeypatch.setattr("bridge.send", Mock())
+        observe = AsyncMock(side_effect=[
+            SimpleNamespace(status="paused", turn_id="original-turn"),
+            SimpleNamespace(status="paused", turn_id="original-turn"),
+            SimpleNamespace(status="completed", turn_id="original-turn"),
+        ])
+        monkeypatch.setattr(bridge, "observe", observe)
+        request = {"pause": 7, "request": 3, "verdict": "deny", "review_model": initial_review}
+        try:
+            await bridge.drive("resume", request, tmp_path, "thread", "on-request", "original-turn")
+            await bridge.drive("resume", request, tmp_path, "thread", "on-request", "original-turn")
+            open_model.assert_called_once()
+            first.aclose.assert_not_awaited()
+
+            request.update(review_model=next_review)
+            await bridge.drive(op, request, tmp_path, "thread", "on-request", "original-turn")
+            assert open_model.call_count == 2
+            assert open_model.call_args.args[3] == "original-turn"
+            assert open_model.call_args.kwargs == {"bundle": reconnected, "review_model": next_review}
+            assert [call.args[1] for call in observe.await_args_list] == [first, first, reopened]
+            first.aclose.assert_awaited_once()
+            bundle.aclose.assert_awaited_once()
+            assert not bridge.paused_sessions
+        finally:
+            bridge.temporary_config.cleanup()
+
+    asyncio.run(exercise())
 
 
 class BridgeTest(unittest.TestCase):
@@ -175,6 +231,19 @@ class BridgeTest(unittest.TestCase):
         config = self.workspace / ".praxis" / "delivery_checks.json"
         config.write_text(json.dumps({"checks": {"report": {"command": "grep -qx accepted report.txt"}}}))
         self.ok("verify", thread=thread, turn=turn, check="report")
+        if not probe_backend().available:
+            failed = self.wait_for("failed")
+            self.assertNotEqual(failed["turn"]["id"], turn)
+            self.assertFalse(failed["turn"]["pending"])
+            denied, = (
+                item["payload"] for item in failed["review"]
+                if item["kind"] == "tool_result" and item["payload"]["tool_name"] == "verify_changes"
+            )
+            self.assertEqual(
+                (denied["status"], denied["error_code"], denied["error_message"]),
+                ("denied", "permission_denied", "sandbox_unavailable"),
+            )
+            return
         verifying = self.wait_for("paused")
         verification_turn = verifying["turn"]
         self.assertNotEqual(verification_turn["id"], turn)
@@ -324,7 +393,9 @@ class BridgeTest(unittest.TestCase):
                 [("deepseek-v4-pro",), ("deepseek-v4-pro",), ("deepseek-flash",)],
             )
             adapter.assert_called_once_with(store.return_value.resolve_spec.return_value, "test-key")
-            reviewer.assert_called_once_with(adapter.return_value)
+            reviewer.assert_called_once_with(
+                adapter.return_value, unit_costs=store.return_value.resolve_spec.return_value.cost,
+            )
             self.assertIs(session.call_args.kwargs["approval_reviewer"], reviewer.return_value)
 
         with (
@@ -338,7 +409,9 @@ class BridgeTest(unittest.TestCase):
                 self.workspace, "prefs", "on-request", None, "deepseek-flash", None, review_model="deepseek-flash"
             )
             adapter.assert_called_once_with(store.return_value.resolve_spec.return_value, "test-key")
-            reviewer.assert_called_once_with(adapter.return_value)
+            reviewer.assert_called_once_with(
+                adapter.return_value, unit_costs=store.return_value.resolve_spec.return_value.cost,
+            )
 
         with self.assertRaisesRegex(ValueError, "审查模型"):
             asyncio.run(bridge.handle({"op": "view", "workspace": str(self.workspace), "review_model": "other"}))
@@ -376,7 +449,7 @@ class BridgeTest(unittest.TestCase):
         )
 
         class ReviewBridge(Bridge):
-            def model_session(self, root, thread, mode, turn, model, effort):
+            def model_session(self, root, thread, mode, turn, model, effort, *, review_model=None):
                 return open_session(
                     root,
                     ScriptedAdapter(load_scripted_responses(script)),

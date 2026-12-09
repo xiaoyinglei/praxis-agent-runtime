@@ -10,7 +10,7 @@ Ubuntu 可以运行 Praxis CLI、连接模型、查看 Turn 日志和使用当�
 git clone https://github.com/xiaoyinglei/praxis-agent-runtime.git
 cd praxis-agent-runtime
 uv build --wheel
-uv tool install ./dist/praxis_agent-0.1.1-py3-none-any.whl
+uv tool install ./dist/praxis_agent-0.1.2-py3-none-any.whl
 agent --help
 ```
 

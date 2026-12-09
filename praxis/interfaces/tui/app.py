@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
+from pathlib import Path
 
 from prompt_toolkit.application import Application
 from prompt_toolkit.filters import Condition, has_focus
@@ -40,7 +41,7 @@ _ACCOUNTING_ITEMS = {
 }
 _MODES: tuple[tuple[PermissionMode, str, str], ...] = (
     ("ask", "人工审批", "写入、执行、联网前询问"),
-    ("on-request", "自动审批", "按策略自动通过；需要批准时询问"),
+    ("on-request", "自动审批", "按策略放行，符合条件时由已启用的审查模型判断"),
     ("bypass", "完全访问", "权限范围内自动通过；仍执行明确的确认规则和禁令"),
     ("never", "禁止交互", "需要人工批准的调用直接拒绝"),
 )
@@ -164,7 +165,7 @@ class TerminalChat:
                     lambda: self.classic is not None and self.transcript.latest_usage is not None
                 ),
             ),
-            Window(FormattedTextControl(self._status), height=1),
+            Window(FormattedTextControl(self._status), style="class:status" if use_classic else "", height=1),
             ConditionalContainer(
                 Window(FormattedTextControl(self._draft_status), height=1),
                 filter=in_chat & Condition(lambda: self.draft is not None),
@@ -205,7 +206,10 @@ class TerminalChat:
         label = "由后台宿主管理" if self.chat.jobs is not None else next(
             name for mode, name, _ in _MODES if mode == current
         )
-        return f" Praxis · {thread} · 审批 · {label} · F2 记录 · F3 计划 · F4 审批 · F10 能力"
+        workspace = self.session.workspace
+        project = classic.safe_terminal_text(workspace.name or str(workspace)).replace("\n", " ")
+        model = classic.safe_terminal_text(self.session.model_alias or "默认模型").replace("\n", " ")
+        return f" ✳ Praxis · {project} · 审批 · {label} · {model}"
 
     def _skill_status(self) -> str:
         name = classic.safe_terminal_text(self.selected_skill or "")
@@ -258,12 +262,24 @@ class TerminalChat:
     def _format(self, item: Item) -> str:
         if item.kind in _ACCOUNTING_ITEMS:
             return ""
-        if item.kind == ItemKind.MODEL_RESPONSE and isinstance(content := item.payload.get("content"), str) and content:
-            return f"Assistant: {content}"
+        if item.kind == ItemKind.MODEL_RESPONSE:
+            content = item.payload.get("content")
+            if isinstance(content, str) and content:
+                return f"Assistant: {content}"
+            if self.classic is not None:
+                return ""
         if item.kind == ItemKind.USER_MESSAGE and isinstance(text := item.payload.get("text"), str):
             return f"You: {text}"
         if item.kind == ItemKind.COMPLETION_FEEDBACK and isinstance(feedback := item.payload.get("text"), str):
             return feedback
+        if self.classic is not None and item.kind in (ItemKind.TOOL_CALL, ItemKind.TOOL_RESULT):
+            name = item.payload.get("tool_name")
+            if isinstance(name, str) and name:
+                if item.kind == ItemKind.TOOL_CALL:
+                    return f"{name} · 调用\n{self.format_item(item)}"
+                status = item.payload.get("status")
+                label = "已完成" if status == "ok" else f"结果 · {status}" if isinstance(status, str) else "工具结果"
+                return f"{name} · {label}\n{self.format_item(item)}"
         return self.format_item(item)
 
     def _approval_visible(self) -> bool:
@@ -303,7 +319,8 @@ class TerminalChat:
             button = next(button for button in (self.allow, self.deny, self.skip) if self.app.layout.has_focus(button))
             focus = f"Approval buttons · {button.text}"
         activity = self.chat.active.label if self.chat.active is not None else self.notice
-        shortcut = "  ·  Ctrl+J 换行 · Ctrl+O 展开记录 · F9 鼠标" if self.classic is not None and not activity else ""
+        shortcut = ("  ·  F2 记录 · F3 计划 · F4 审批 · F10 能力 · Ctrl+O 详情 · Ctrl+J 换行"
+                    if self.classic is not None and not activity else "")
         return f"Focus: {focus}" + (f"  |  {activity}" if activity else shortcut)
 
     def _focus_editor(self) -> None:
@@ -643,14 +660,20 @@ class TerminalChat:
         payload = dict(prefix[-1].payload) if prefix and prefix[-1].seq == request.request_seq else {}
         arguments = payload.get("arguments", {})
         targets = payload.get("targets", ())
+        target_labels: list[str] = []
+        if self.classic is not None and isinstance(targets, (list, tuple)):
+            for target in targets:
+                if not isinstance(target, Mapping) or not isinstance(value := target.get("value"), str):
+                    continue
+                if target.get("kind") == "path" and Path(value).is_relative_to(self.session.workspace):
+                    value = str(Path(value).relative_to(self.session.workspace))
+                target_labels.append(f"目标 {value}")
         summary = "\n".join((
             f"{request.tool_name} · request {request.request_seq} · call {request.call_id}",
-            *(
-                ("目标 " + json.dumps(targets, ensure_ascii=False, default=dict),)
-                if targets and self.classic is not None else ()
-            ),
-            f"Digest {request.args_digest}",
+            *target_labels,
+            *((f"Digest {request.args_digest}",) if self.classic is None else ()),
             f"Effects {', '.join(request.effects)}",
+            *(("原因 " + reason,) if isinstance(reason := payload.get("permission_reason"), str) else ()),
             json.dumps({"arguments": arguments, "targets": targets}, indent=2, ensure_ascii=False, default=dict),
         ))
         self.approval = PendingApproval(result.turn_id, request, summary)
@@ -665,9 +688,8 @@ class TerminalChat:
         if self.history_older:
             return
         if self.classic is not None:
-            lines = []
+            lines: list[TranscriptLine] = []
             for block in self.transcript.blocks:
-                lines.append(TranscriptLine(0, f"Turn {block.turn_id} · {block.status.value}", ""))
                 lines.extend(line for line in block.lines if line.text)
                 if delta := self.transcript.preview(block.turn_id):
                     lines.append(TranscriptLine(0, f"Assistant: {delta}", ItemKind.MODEL_RESPONSE))

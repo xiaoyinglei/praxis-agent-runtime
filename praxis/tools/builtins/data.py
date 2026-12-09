@@ -78,11 +78,10 @@ from praxis.protocol.tools import (
     ToolDefinition,
     ToolEffect,
     ToolResult,
-    ToolTarget,
     ToolValidationError,
     json_schema_input,
 )
-from praxis.tools.builtins.paths import checked_path
+from praxis.tools.builtins.paths import bound_workspace_path, workspace_target
 
 # run() 返回的占位 call id 与 filesystem.py 同一管道约定(protocol 要求非空)。
 PENDING_TOOL_CALL_ID = "pending"
@@ -245,7 +244,7 @@ def create_inspect_data_file_tool(workspace: Path) -> Tool:
         arguments: Mapping[str, JsonValue], exec_ctx: ToolExecContext  # 进程内工具:不消费沙箱
     ) -> ToolResult:
         args = validate_input(arguments)
-        target = checked_path(workspace, cast("str", args["path"]))
+        target = bound_workspace_path(workspace, cast("str", args["path"]), exec_ctx.resolved_use)
         # 解析是 CPU+IO 重活:放进线程,循环保持可调度(R-T12-1)。
         inspection = await asyncio.to_thread(_inspect_data_file, target, args)
         failed = inspection.error_code is not None
@@ -259,10 +258,9 @@ def create_inspect_data_file_tool(workspace: Path) -> Tool:
         )
 
     def resolve_use(arguments: Mapping[str, JsonValue]) -> ResolvedUse:
-        target = checked_path(workspace, cast("str", arguments["path"]))
         return ResolvedUse(
             effects=frozenset({ToolEffect.READ_WORKSPACE}),
-            targets=(ToolTarget(kind="path", value=str(target)),),
+            targets=(workspace_target(workspace, cast("str", arguments["path"])),),
         )
 
     return Tool(

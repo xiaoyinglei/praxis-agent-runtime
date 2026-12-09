@@ -1,4 +1,5 @@
 import Foundation
+import SystemConfiguration
 
 final class RuntimeProcess {
     private var running: Process?
@@ -42,6 +43,9 @@ final class RuntimeProcess {
         var environment = ProcessInfo.processInfo.environment
         environment.removeValue(forKey: "PYTHONPATH")
         environment.removeValue(forKey: "PYTHONHOME")
+        if let settings = SCDynamicStoreCopyProxies(nil) as? [String: Any] {
+            Self.applySystemWebProxy(settings, to: &environment)
+        }
         process.environment = environment
         process.standardInput = sender
         process.standardOutput = receiver
@@ -63,6 +67,27 @@ final class RuntimeProcess {
         buffer.removeAll()
         running = process
         input = sender.fileHandleForWriting
+    }
+
+    static func applySystemWebProxy(_ settings: [String: Any], to environment: inout [String: String]) {
+        let explicit = ["PRAXIS_WEB_PROXY", "https_proxy", "HTTPS_PROXY", "http_proxy", "HTTP_PROXY"]
+        guard !explicit.contains(where: { environment[$0]?.isEmpty == false }),
+              settings[kSCPropNetProxiesHTTPSEnable as String] as? Int == 1,
+              let host = (settings[kSCPropNetProxiesHTTPSProxy as String] as? String)?.lowercased(),
+              let port = settings[kSCPropNetProxiesHTTPSPort as String] as? Int,
+              ["127.0.0.1", "::1", "localhost"].contains(host),
+              (1...65535).contains(port) else { return }
+        let authority = host == "::1" ? "[::1]" : host
+        environment["PRAXIS_WEB_PROXY"] = "http://\(authority):\(port)"
+
+        // urllib's bypass list expresses a domain suffix as ".example.com".
+        if environment["no_proxy"] == nil, environment["NO_PROXY"] == nil,
+           let exceptions = settings[kSCPropNetProxiesExceptionsList as String] as? [String] {
+            environment["NO_PROXY"] = exceptions.flatMap { $0.split(separator: ",") }.map {
+                let entry = $0.trimmingCharacters(in: .whitespaces)
+                return entry.hasPrefix("*.") ? String(entry.dropFirst()) : entry
+            }.joined(separator: ",")
+        }
     }
 
     private func receive(_ data: Data) {

@@ -13,22 +13,6 @@ jobs:
       - uses: astral-sh/setup-uv@v6
         with:
           python-version: "3.12"
-      - name: Prepare Linux sandbox
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y bubblewrap apparmor libseccomp2
-          if ! /usr/bin/bwrap --unshare-user --unshare-pid --ro-bind / / /bin/true; then
-            if sudo grep -R -q '/usr/bin/bwrap' /etc/apparmor.d; then
-              echo 'Existing bwrap AppArmor policy blocks the namespace probe; refusing a second profile.' >&2
-              exit 1
-            fi
-            sudo install -m 0644 scripts/ubuntu/praxis-bwrap.apparmor /etc/apparmor.d/praxis-bwrap
-            sudo apparmor_parser -r /etc/apparmor.d/praxis-bwrap
-          fi
-      - name: Install optional patch executor
-        run: |
-          python3 scripts/ubuntu/install-codex-patch.py --destination "$RUNNER_TEMP/codex-patch"
-          echo "PRAXIS_TEST_CODEX_BINARY=$RUNNER_TEMP/codex-patch" >> "$GITHUB_ENV"
       - run: uv sync --locked --all-extras
       - run: uv run --all-extras ruff check .
       - run: uv run --all-extras ruff check praxis

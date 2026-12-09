@@ -183,11 +183,11 @@ async def _call_text(conn: McpConnection, tool: str, arguments: dict[str, Any]) 
 
 def _ps_rows() -> list[str]:
     completed = subprocess.run(
-        ["ps", "-eo", "pid=,args="],
+        ["ps", "-ww", "-e", "-o", "pid=", "-o", "args="],
         capture_output=True,
         text=True,
         timeout=20,
-        check=False,
+        check=True,
     )
     return completed.stdout.splitlines()
 

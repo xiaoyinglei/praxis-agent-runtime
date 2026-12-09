@@ -41,6 +41,10 @@ agent chat --model work --thread parser
 
 `work` 是本地别名，`--remote-model-id` 是模型服务识别的 ID。模型容量和输出上限按服务配置。环境变量优先于保存的凭据；`agent models login` 用隐藏输入保存凭据，macOS 使用 Keychain，POSIX 文件后端使用私有文件。Workbench 中也可以选择本机 `.env` 文件，运行时按连接配置中的变量名查找凭据。连接检查会发真实请求。
 
+Praxis 将 `.env` 作为凭据文件保护。代理文件工具、受限子进程和工作区快照都排除该文件。新建的会话数据库使用私有权限，已有数据库在写入入口打开时收紧权限。
+
+自动审批的模型请求计入当前轮次的 token 预算。费用预算使用审查模型自己的单价。审查模型未配置单价时，设置了费用预算的请求会转交人工审批。
+
 ### 无凭据的离线演练
 
 这个例子用一次固定模型回复验证 CLI、Turn 创建与持久回放。安装 `agent` 后，在临时工作区运行。
@@ -130,6 +134,8 @@ agent chat
 ```
 
 任务需要时启动 Chrome，公开页面可渲染读取，本地交互按当前会话的网络和工具权限执行。要共享已登录的页面，可以安装官方 Playwright 扩展，在 Chrome 的选择页中选定标签。截图的路径和摘要随工具回执保存。[Playwright 扩展说明](https://playwright.dev/mcp/configuration/browser-extension)
+
+请求和浏览器流量上限可在宿主配置目录的 `web.json` 中设置。默认目录是 `~/.config/praxis`，也可以通过 `PRAXIS_CONFIG_DIR` 指定。已有配置时合并示例中的 `limits` 和 `browser` 两块。设置了 `PRAXIS_WEB_LIMITS` 时，运行时优先读取该变量指定的扁平请求上限文件。[请求和流量上限示例](../configs/web-limits.example.json)
 
 ## 核对变更与交付
 

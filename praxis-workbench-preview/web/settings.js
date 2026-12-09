@@ -10,6 +10,11 @@ const providerDefaults = {
   compatible: ["", "", ""],
   ollama: ["http://127.0.0.1:11434", "", ""]
 };
+const searchProviders = {
+  deepseek: ["DeepSeek", "DEEPSEEK_SEARCH_KEY"],
+  brave: ["Brave", "BRAVE_SEARCH_KEY"],
+  tavily: ["Tavily", "TAVILY_API_KEY"]
+};
 
 function settingsWorkspace() {
   return state.workspaces.find(item => item.id === state.workspace);
@@ -23,6 +28,16 @@ function settingsStatus(text = "", error = false) {
 
 function settingsRequest(op, fields = {}) {
   return runtimeRequest(op, null, {workspace: settingsWorkspace()?.path, ...fields});
+}
+
+async function refreshFlashReviewStatus() {
+  const target = $("flash-review-status");
+  if (!target) return;
+  try {
+    const status = await settingsRequest("approval-review-status");
+    target.textContent = !status.enabled ? "自动审查已关闭。" : status.has_credential
+      ? "已找到 Flash 模型凭据。" : "缺少 Flash 模型凭据，请先在「模型」中配置 DeepSeek Flash。";
+  } catch (error) { target.textContent = error.message; }
 }
 
 function settingsButton(label, data, primary = false) {
@@ -108,6 +123,37 @@ function renderModelDotenv(info) {
   ].filter(Boolean).join("");
 }
 
+function renderSearchSettings(info) {
+  const provider = searchProviders[info.provider];
+  const saved = searchProviders[info.configured_provider];
+  const source = info.provider_source === "web.json" ? "供应商来自本机 web.json。" :
+    info.provider_source ? `启动环境变量 ${info.provider_source} 将供应商指定为 ${provider[0]}。` : "";
+  const displaced = saved && info.configured_provider !== info.provider
+    ? ` web.json 中仍保存着 ${saved[0]}。` : "";
+  const status = info.configured
+    ? provider[0] + (info.has_credential ? " 已有搜索凭据。" : " 缺少搜索凭据。")
+    : info.legacy ? "发现旧版搜索配置，可将原密钥导入钥匙串。" : "还没有配置网页搜索。";
+  $("settings-search").innerHTML = `<p>${html(status)}</p>
+    ${source ? `<p class="settings-hint">${html(source + displaced)}</p>` : ""}
+    <p class="settings-hint">网页工具默认连接方式为${info.uses_proxy ? "代理" : "直连"}。</p>
+    ${info.legacy ? settingsButton("导入旧配置", `data-setting-op="search-import" data-name="${html(info.legacy)}"`) : ""}
+    <form class="settings-form" id="search-form" autocomplete="off">
+      <div class="settings-fields">
+        <label>供应商<select name="provider">${Object.entries(searchProviders).map(([id, [name]]) =>
+          `<option value="${id}"${id === info.provider ? " selected" : ""}>${name}</option>`).join("")}</select></label>
+        <label>搜索 API 密钥<input name="credential" type="password" autocomplete="off" spellcheck="false"></label>
+      </div>
+      <details><summary>已有凭据变量</summary>
+        <label>环境变量名<input name="api_key_env" value="${html(info.api_key_env)}" spellcheck="false"></label>
+      </details>
+      <p class="settings-hint">测试会向所选供应商发送一次固定的公开查询。</p>
+      <div class="settings-buttons">
+        <button class="action" type="submit" value="search-check">测试搜索</button>
+        <button class="action primary" type="submit" value="search-save">保存搜索配置</button>
+      </div>
+    </form>`;
+}
+
 function renderSkillSettings(result) {
   $("settings-skill-sources").innerHTML = result.sources.map(source => settingRow(
     source.path, source.available ? "已添加" : "目录不可用",
@@ -168,6 +214,12 @@ async function showSettings(page = "models") {
       <h3 class="settings-next">连接模型</h3><p id="settings-start-model">正在检查模型…</p><div class="settings-buttons">
       ${settingsButton("配置模型", 'data-settings-page="models"')}
       ${settingsButton("进入工作台", 'id="finish-setup" disabled', true)}</div>
+      <h3 class="settings-next">联网与审批</h3>
+      <div class="settings-buttons">${settingsButton("配置网页搜索", 'data-settings-page="search"')}</div>
+      <label class="settings-check"><input type="checkbox" id="flash-review" ${window.praxisFlashReviewEnabled ? "checked" : ""}>
+      用 DeepSeek Flash 自动审查</label>
+      <p class="settings-hint">开启后，符合条件的请求会把任务文本和工具详情发送给 DeepSeek。更改将在下次发起或恢复前台任务时生效。后台任务使用宿主的审批配置。</p>
+      <p class="settings-hint" id="flash-review-status" role="status"></p>
       <div id="settings-host" hidden><h3 class="settings-next">后台任务</h3>
       <p class="settings-hint">后台宿主使用 Praxis 默认模型与工作区权限。窗口关闭后会继续执行。窗口从 SQLite 更新进度。</p>
       <div class="settings-buttons">${settingsButton("启动后台宿主", 'data-setting-op="host-start"')}
@@ -176,6 +228,8 @@ async function showSettings(page = "models") {
     content.innerHTML = `<h3>连接模型</h3>${modelForm()}<h3 class="settings-next">已有 .env 凭据</h3>
       ${settingsButton("选择 .env 文件", 'data-model-dotenv')}
       <div id="settings-model-dotenv"></div><div id="settings-models"></div>`;
+  } else if (page === "search") {
+    content.innerHTML = '<h3>网页搜索</h3><div id="settings-search"><p>正在读取搜索设置…</p></div>';
   } else if (page === "mcp") {
     content.innerHTML = workspace ? `<div class="settings-buttons">${settingsButton("重连并检查", 'data-setting-op="mcp-reconnect"')}</div>
       <div id="settings-mcp"></div>${mcpForm()}` : needsWorkspace;
@@ -204,6 +258,7 @@ async function showSettings(page = "models") {
         if (current()) renderModelDotenv(envStatus);
       }
       else {
+        void refreshFlashReviewStatus();
         const ready = rows.find(row => row.available && row.is_default) || rows.find(row => row.available);
         $("settings-start-model").textContent = ready ? ready.label + " 可使用。" : "请选择供应商并配置一个可用的模型。";
         $("finish-setup").disabled = !(workspace && ready);
@@ -219,6 +274,9 @@ async function showSettings(page = "models") {
           if (start.disabled) start.textContent = "后台宿主已运行";
         }
       }
+    } else if (page === "search") {
+      const status = await settingsRequest("search-status");
+      if (current()) renderSearchSettings(status);
     } else if (page === "mcp" && workspace) {
       const rows = await settingsRequest("mcp-list");
       if (current()) renderMcpSettings(rows);
@@ -239,6 +297,10 @@ async function settingsAction(op, fields, control) {
   try {
     const result = await settingsRequest(op, fields);
     if (generation !== settingsGeneration || !$("settings").open) return;
+    if (op === "search-check") {
+      settingsStatus(result.ok ? `搜索连接通过，返回 ${result.count} 条结果。` : result.detail, !result.ok);
+      return;
+    }
     if (op === "model-check" || op === "model-check-existing") {
       settingsStatus(result.ok ? "连接通过 · " + result.steps.join(" / ") : (result.detail || "连接失败。"), !result.ok);
       return;
@@ -255,6 +317,9 @@ async function settingsAction(op, fields, control) {
       loadModelChoices();
       await showSettings(state.onboardingComplete ? "models" : "start");
       settingsStatus("已保存 " + result.id);
+    } else if (op === "search-save" || op === "search-import") {
+      renderSearchSettings(result);
+      settingsStatus("搜索配置已保存。");
     } else if (op.startsWith("mcp-")) {
       renderMcpSettings(result);
       if (op === "mcp-add") {
@@ -380,7 +445,8 @@ function installWorkbenchSettings() {
     if (!button) return;
     const data = button.dataset;
     if (data.settingsPage) void showSettings(data.settingsPage);
-    if (data.settingOp) void settingsAction(data.settingOp, {name: data.name, model: data.name}, button);
+    if (data.settingOp === "search-import") void settingsAction(data.settingOp, {provider: data.name}, button);
+    else if (data.settingOp) void settingsAction(data.settingOp, {name: data.name, model: data.name}, button);
     if ("skillDirectory" in data) bridge.postMessage({action: "choose-skill-directory", suggested: data.skillDirectory});
     if (data.skillRemove) void changeSkillDirectory("skill-source-remove", data.skillRemove);
     if ("modelDotenv" in data) bridge.postMessage({action: "choose-model-dotenv"});
@@ -413,6 +479,11 @@ function installWorkbenchSettings() {
       $("model-secret").hidden = $("model-env").hidden = element.value === "ollama";
     }
     if (element.form?.id === "mcp-form") updateMcpForm();
+    if (element.form?.id === "search-form" && element.name === "provider") {
+      element.form.elements.api_key_env.value = searchProviders[element.value][1];
+      element.form.elements.credential.value = "";
+    }
+    if (element.id === "flash-review") bridge.postMessage({action: "set-flash-review", enabled: element.checked});
     if (element.id === "browser-share") void setDraftInputs(threadNow(), {share_browser: element.checked});
     if (element.id === "use-background") {
       settingsWorkspace().background = element.checked;
@@ -428,6 +499,8 @@ function installWorkbenchSettings() {
       values.provider = values.provider === "ollama" ? "ollama" : "openai-compatible";
       values.default = form.elements.default.checked;
       for (const name of ["context_tokens", "output_tokens"]) values[name] = Number(values[name]) || null;
+      void settingsAction(control.value, values, control);
+    } else if (form.id === "search-form") {
       void settingsAction(control.value, values, control);
     } else if (form.id === "mcp-form") {
       for (const name of ["tools", "env"]) values[name] = values[name].split(/\r?\n/u).map(line => line.trim()).filter(Boolean);

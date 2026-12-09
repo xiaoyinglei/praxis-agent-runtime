@@ -39,7 +39,6 @@ from praxis.protocol.permission import PermissionContext
 from praxis.protocol.policy import (
     PermissionPolicy,
     ResolvedPolicy,
-    overlay_policy,
     path_access,
     resolve_policy,
 )
@@ -55,11 +54,7 @@ def permission_declarations(
     """
     if permissions is None:
         return ()
-    declarations = [permissions.policy, *permissions.ceilings]
-    for rules in (permissions.session_rules, permissions.once_rules):
-        if rules:
-            declarations.append(overlay_policy(rules))
-    return tuple(declarations)
+    return (permissions.policy, *permissions.ceilings, *permissions.policy_overlays())
 
 
 def permission_sources(
