@@ -60,7 +60,7 @@ _RESP_READ = _tool_resp("read", {"path": "target.txt"})
 
 def _ps_lines(token: str) -> list[str]:
     completed = subprocess.run(
-        ["ps", "-eo", "pid=,args="], capture_output=True, text=True, timeout=20, check=False
+        ["ps", "-ww", "-e", "-o", "pid=", "-o", "args="], capture_output=True, text=True, timeout=20, check=True
     )
     return [row for row in completed.stdout.splitlines() if token in row]
 

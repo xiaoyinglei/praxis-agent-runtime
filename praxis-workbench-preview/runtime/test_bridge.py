@@ -16,6 +16,8 @@ from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 
+from praxis.adapters.sandbox.base import probe_backend
+
 
 @pytest.mark.parametrize("op", ["resume", "decide", "mode"])
 @pytest.mark.parametrize(
@@ -229,6 +231,19 @@ class BridgeTest(unittest.TestCase):
         config = self.workspace / ".praxis" / "delivery_checks.json"
         config.write_text(json.dumps({"checks": {"report": {"command": "grep -qx accepted report.txt"}}}))
         self.ok("verify", thread=thread, turn=turn, check="report")
+        if not probe_backend().available:
+            failed = self.wait_for("failed")
+            self.assertNotEqual(failed["turn"]["id"], turn)
+            self.assertFalse(failed["turn"]["pending"])
+            denied, = (
+                item["payload"] for item in failed["review"]
+                if item["kind"] == "tool_result" and item["payload"]["tool_name"] == "verify_changes"
+            )
+            self.assertEqual(
+                (denied["status"], denied["error_code"], denied["error_message"]),
+                ("denied", "permission_denied", "sandbox_unavailable"),
+            )
+            return
         verifying = self.wait_for("paused")
         verification_turn = verifying["turn"]
         self.assertNotEqual(verification_turn["id"], turn)

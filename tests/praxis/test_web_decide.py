@@ -23,6 +23,7 @@ from typing import Any
 
 import pytest
 
+from praxis.adapters.sandbox.base import probe_backend
 from praxis.adapters.web.client import PublicHttpClient, PublicWebError
 from praxis.adapters.web.limits import WebLimits
 from praxis.adapters.web.search import SearchProviderConfig
@@ -470,11 +471,12 @@ def test_network_grant_leaves_offline_bash_available(ws: Path) -> None:
     session = open_session(ws, ScriptedAdapter([]))
     try:
         tool, use = exec_tool(), exec_use()
-        assert decide(tool, use, session.permissions).reason == "sandbox"
+        expected_reason = "sandbox" if probe_backend().available else "sandbox_unavailable"
+        assert decide(tool, use, session.permissions).reason == expected_reason
         session.update_permission(PermissionUpdate(
             rule=NetworkRule(domain=HOST, decision="allow"), destination="session",
         ))
-        assert decide(tool, use, session.permissions).reason == "sandbox"
+        assert decide(tool, use, session.permissions).reason == expected_reason
     finally:
         session.close()
 

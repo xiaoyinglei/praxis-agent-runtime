@@ -13,7 +13,7 @@
    再 integrate apply 成功——崩溃现场可解释、工作区仍可交付。
 
 R-T8-1:子经**生产工具**改自身 worktree(write/bash;子工具按子工作区根
-重构 + worktree 迁出地板私有集 host_worktrees_dir)。``child_barrier`` 是
+重构 + worktree 迁出地板私有集 host_worktrees_dir)。bash 在真实沙箱平台单独验收。``child_barrier`` 是
 纯编排测试缝(只等 barrier、零写入,T6 child_hang 同先例),与 asyncio.Barrier
 一起钉双子编辑**同时在飞**;编辑字节全部来自真 write/bash 管道。
 子是同库真 Session、真终态 turn、真 git worktree diff——integrate 全程真实管道。
@@ -248,7 +248,23 @@ def _integrate_payloads(session: Any, turn_id: str) -> list[Mapping[str, JsonVal
 # ---------------------------------------------------------------------------
 
 
-def test_two_write_children_parallel_adjacent_files_both_integrate(repo: Path) -> None:
+@pytest.fixture(params=[
+    "write",
+    pytest.param(
+        "bash", marks=pytest.mark.skipif(not probe_backend().available, reason="requires native process sandbox"),
+    ),
+])
+def second_child_editor(request: pytest.FixtureRequest) -> str:
+    return str(request.param)
+
+
+def _second_child_edit(editor: str, path: str) -> ModelResponse:
+    if editor == "write":
+        return _resp("", (("e2", "write", {"path": path, "content": "child-b\n"}),))
+    return _resp("", (("e2", "bash", {"command": f"printf 'child-b\\n' > {path}"}),))
+
+
+def test_two_write_children_parallel_adjacent_files_both_integrate(repo: Path, second_child_editor: str) -> None:
     async def scenario() -> None:
         barrier = asyncio.Barrier(2)
         arrivals: list[str] = []
@@ -260,7 +276,7 @@ def test_two_write_children_parallel_adjacent_files_both_integrate(repo: Path) -
             ],
             "[child-b]": [
                 _resp("", (("b2", "child_barrier", {}),)),
-                _resp("", (("e2", "bash", {"command": "printf 'child-b\\n' > b.txt"}),)),
+                _second_child_edit(second_child_editor, "b.txt"),
                 _resp("done b"),
             ],
         }
@@ -305,7 +321,7 @@ def test_two_write_children_parallel_adjacent_files_both_integrate(repo: Path) -
 # ---------------------------------------------------------------------------
 
 
-def test_two_write_children_same_line_second_conflicts_bytes_preserved(repo: Path) -> None:
+def test_two_write_children_same_line_second_conflicts_bytes_preserved(repo: Path, second_child_editor: str) -> None:
     async def scenario() -> None:
         barrier = asyncio.Barrier(2)
         arrivals: list[str] = []
@@ -317,7 +333,7 @@ def test_two_write_children_same_line_second_conflicts_bytes_preserved(repo: Pat
             ],
             "[child-b]": [
                 _resp("", (("b2", "child_barrier", {}),)),
-                _resp("", (("e2", "bash", {"command": "printf 'child-b\\n' > a.txt"}),)),
+                _second_child_edit(second_child_editor, "a.txt"),
                 _resp("done b"),
             ],
         }

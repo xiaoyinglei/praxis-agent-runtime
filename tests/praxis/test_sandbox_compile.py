@@ -275,6 +275,7 @@ def test_trusted_local_write_combination_refused(tmp_path: Path):
         compile_sandbox(make_ctx(tmp_path, policy=PermissionPolicy(profile="trusted-local")), bash_use_of(tmp_path), tmp_path)
 
 
+@pytest.mark.skipif(not _AVAILABLE.available, reason="requires native sandbox profile compilation")
 def test_private_paths_denied_in_profile(tmp_path: Path):
     spec = compile_sandbox(make_ctx(tmp_path), bash_use_of(tmp_path), tmp_path)
     text = spec.profile_text or ""
