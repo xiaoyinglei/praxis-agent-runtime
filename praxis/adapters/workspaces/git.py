@@ -78,9 +78,20 @@ _SHA256_HEX = re.compile(r"[0-9a-f]{64}")
 _GIT_TIMEOUT_SECONDS = 60
 _MAX_ERROR_CHARS = 512
 
-# child_env 已注入 GIT_CONFIG_GLOBAL/NOSYSTEM;这里只补交互面最小键(B33:
-# 不复制宿主 env,常量白名单之外无路)。
-_GIT_ENV_OVERRIDES: Mapping[str, str] = {"GIT_TERMINAL_PROMPT": "0"}
+_GIT_ENV_OVERRIDES = {
+    "PATH": os.defpath,
+    "GIT_TERMINAL_PROMPT": "0",
+    "GIT_NO_LAZY_FETCH": "1",
+    "GIT_ALLOW_PROTOCOL": "",
+    "GIT_NO_REPLACE_OBJECTS": "1",
+}
+_GIT_OPTIONS = (
+    "-c", "core.hooksPath=/dev/null",
+    "-c", "core.fsmonitor=false",
+    "-c", "protocol.allow=never",
+    "-c", "gc.auto=0",
+    "-c", "maintenance.auto=false",
+)
 
 _OWNER_DIR = ".allocations"
 type _Inode = tuple[int, int]
@@ -984,20 +995,21 @@ class GitWorktreeProvisioner:
         stdin: bytes | None = None,
         lease: int | None = None,
         read_only: bool = False,
+        index: Path | None = None,
+        object_directory: Path | None = None,
     ) -> subprocess.CompletedProcess[bytes]:
-        """固定 argv 数组运行 git(B33:无 shell;env 只来自注入构造器)。"""
+        """Run a host Git operation with system-only executable resolution."""
+        binary = shutil.which("git", path=os.defpath)
+        if binary is None:
+            raise RuntimeError("Git is unavailable for workspace operations")
         with tempfile.TemporaryDirectory(prefix="praxis-workspaces-git-") as scratch:
             env = dict(self._env_builder(Path(scratch), workspace))
             env.update(_GIT_ENV_OVERRIDES)
-            binary = "git"
-            options: tuple[str, ...] = ()
-            if read_only:
-                trusted_git = shutil.which("git", path=os.defpath)
-                if trusted_git is None:
-                    raise RuntimeError("Git is unavailable for workspace inspection")
-                binary = trusted_git
-                options = ("--no-optional-locks", "-c", "core.fsmonitor=false")
-                env["GIT_NO_LAZY_FETCH"] = "1"
+            if index is not None:
+                env["GIT_INDEX_FILE"] = str(index)
+            if object_directory is not None:
+                env["GIT_OBJECT_DIRECTORY"] = str(object_directory)
+            options = ("--no-optional-locks", *_GIT_OPTIONS) if read_only else _GIT_OPTIONS
             return subprocess.run(
                 [binary, "-C", str(cwd), *options, *args],
                 input=stdin,
@@ -1062,10 +1074,57 @@ class GitWorktreeProvisioner:
         workspace = self._worktree_base(parent, create=True) / child_id
         if os.path.lexists(workspace):
             raise RuntimeError(f"child workspace already exists: {workspace}")
-        added = self._git(parent, parent, ("worktree", "add", "--detach", str(workspace), "HEAD"))
+        common = self._common_dir(parent)
+        self._add_worktree(parent, workspace)
+        pointer = _read_control(workspace / ".git")
+        if not pointer.startswith(b"gitdir: "):
+            raise OSError("Git did not register the child worktree")
+        admin = _git_pointer(workspace, pointer.removeprefix(b"gitdir: "))
+        self._checkout_worktree(workspace, common, admin)
+        return workspace
+
+    def _add_worktree(self, parent: Path, workspace: Path, *, lease: int | None = None) -> None:
+        added = self._git(
+            parent, parent, ("worktree", "add", "--detach", "--no-checkout", str(workspace), "HEAD"),
+            lease=lease,
+        )
         if added.returncode != 0:
             raise RuntimeError(f"git worktree add failed: {_bounded(added.stderr)}")
-        return workspace
+
+    def _checkout_worktree(
+        self, workspace: Path, common: Path, admin: Path, *, lease: int | None = None,
+    ) -> None:
+        """Populate the real worktree and index through fresh checkout configuration."""
+        if (
+            admin.parent != common / "worktrees"
+            or _inode(admin.parent, directory=True) is None or _inode(admin, directory=True) is None
+            or _git_pointer(admin, _read_control(admin / "gitdir")) != workspace / ".git"
+            or _git_pointer(admin, _read_control(admin / "commondir")) != common
+        ):
+            raise OSError("worktree Git registration ownership changed")
+        head = _read_control(admin / "HEAD").strip()
+        if re.fullmatch(rb"[0-9a-f]{40}(?:[0-9a-f]{24})?", head) is None:
+            raise OSError("child Git worktree must have a detached HEAD")
+        object_format = "sha1" if len(head) == 40 else "sha256"
+        # The registered Git directory inherits the source repository's local
+        # configuration. A fresh Git directory keeps checkout filters out of the host process.
+        with tempfile.TemporaryDirectory(prefix="praxis-worktree-checkout-") as scratch:
+            root = Path(scratch)
+            metadata = root / "checkout.git"
+            initialized = self._git(
+                root, root,
+                ("init", "--quiet", "--bare", "--template=", f"--object-format={object_format}", str(metadata)),
+                lease=lease,
+            )
+            if initialized.returncode != 0:
+                raise RuntimeError(f"git checkout configuration failed: {_bounded(initialized.stderr)}")
+            checkout = self._git(
+                root, root, (f"--git-dir={metadata}", f"--work-tree={workspace}",
+                             "read-tree", "-m", "-u", "--no-sparse-checkout", head.decode("ascii")),
+                index=admin / "index", object_directory=common / "objects", lease=lease,
+            )
+            if checkout.returncode != 0:
+                raise RuntimeError(f"git worktree checkout failed: {_bounded(checkout.stderr)}")
 
     def _check_repository_root(self, parent: Path) -> None:
         probe = self._git(parent, parent, ("rev-parse", "--show-toplevel"))
@@ -1177,24 +1236,13 @@ class GitWorktreeProvisioner:
                     raise OSError(f"child workspace appeared during allocation: {workspace}")
                 os.rename(stage, workspace)
                 _sync_directory(base)
-            added = self._git(
-                parent, parent,
-                ("-c", "core.hooksPath=/dev/null", "worktree", "add", "--detach", "--no-checkout",
-                 str(workspace), "HEAD"),
-                lease=lease,
-            )
-            if added.returncode != 0:
-                raise RuntimeError(f"git worktree add failed: {_bounded(added.stderr)}")
+            self._add_worktree(parent, workspace, lease=lease)
             registration = self._registration(owner, workspace)
             if registration is None:
                 raise OSError("Git did not register the child worktree")
             owner = replace(owner, git_admin=registration[0], git_admin_inode=registration[1])
             _write_owner(owner)
-            checkout = self._git(
-                workspace, workspace, ("-c", "core.hooksPath=/dev/null", "reset", "--hard", "HEAD"), lease=lease,
-            )
-            if checkout.returncode != 0:
-                raise RuntimeError(f"git worktree checkout failed: {_bounded(checkout.stderr)}")
+            self._checkout_worktree(workspace, common, registration[0], lease=lease)
             _write_owner(replace(owner, phase="ready"))
             yield workspace
 

@@ -81,12 +81,3 @@ def read_approval_reviews_tx(conn: Connection, turn_id: str, request_seq: int) -
         f" AND kind = 'approval_review' AND {APPROVAL_REQUEST_SEQ_SQL} = ? ORDER BY seq", (turn_id, request_seq),
     )
     return [item_from_row(row) for row in rows]
-
-
-def approval_review_limit_reached_tx(conn: Connection, turn_id: str, limit: int) -> bool:
-    row = conn.execute(
-        "SELECT 1 FROM items WHERE turn_id = ? AND kind = 'approval_review' "
-        "AND CASE WHEN json_valid(payload) THEN json_extract(payload, '$.phase') END = 'started' LIMIT 1 OFFSET ?",
-        (turn_id, limit - 1),
-    ).fetchone()
-    return row is not None

@@ -12,6 +12,8 @@ let modelMenuThread = null;
 const EFFORT_LABELS = {none: "关闭", low: "低", high: "高", max: "最高"};
 const LIVE_ACTIVITY = {reasoning: "模型正在推理", answering: "正在生成回复", tool_arguments: "正在准备工具"};
 const FINAL_TURNS = new Set(["completed", "failed", "cancelled"]);
+const HOST_NETWORK_SETTINGS = new Set(["search-status", "search-save", "search-check", "search-import",
+  "approval-review-status"]);
 
 function runtimeID() {
   return Array.from(crypto.getRandomValues(new Uint8Array(16)), value => value.toString(16).padStart(2, "0")).join("");
@@ -20,7 +22,7 @@ function runtimeID() {
 function runtimeRequest(op, thread, fields = {}) {
   const workspace = thread ? workspaceFor(thread)?.path : fields.workspace;
   if (!workspace && op !== "models" && !op.startsWith("model-") && !op.startsWith("plugin-") &&
-      !op.startsWith("skill-source")) {
+      !op.startsWith("skill-source") && !HOST_NETWORK_SETTINGS.has(op)) {
     return Promise.reject(new Error("请先打开工作区。"));
   }
   const id = ++liveRequestID;
@@ -581,16 +583,23 @@ function approvalState(item, thread) {
 function approvalRevision(item, thread) {
   const {decision, review, current, rechecked, reviewing} = approvalState(item, thread);
   return [decision?.seq, review?.seq, rechecked?.seq, current && thread.turn.status_seq, reviewing, thread.busy, thread.mode,
-    thread.approvalSubmitting === item.seq].join(":");
+    thread.approvalSubmitting === item.seq, window.praxisFlashReviewEnabled].join(":");
+}
+function stoppedByReviewLimit(review) {
+  const p = review?.payload;
+  return p?.phase === "finished" && p.verdict === "human" &&
+    p.reason === "Automatic review limit reached for this turn.";
 }
 function approvalReviewSummary({review, reviewing, current}) {
   if (!review) return "";
   const p = review.payload;
   const label = p.phase === "started" ? (reviewing ? "正在审查此请求" : current ? "审查未完成，等待人工" : "审查未完成") :
     ({allow: "建议允许", deny: "建议拒绝", human: "转人工审批", superseded: "审查已结束"})[p.verdict] || "审查完成";
+  const detail = stoppedByReviewLimit(review)
+    ? "旧版因次数上限转为人工审批。" : p.reason;
   return `<div class="approval-review"><div class="approval-review-status">${reviewing ? '<span class="approval-activity"></span>' : ''}
     <strong>${label}</strong>${p.model ? `<span class="mono">${html(p.model)}</span>` : ""}</div>
-    ${p.reason ? `<p>${html(p.reason)}</p>` : ""}</div>`;
+    ${detail ? `<p>${html(detail)}</p>` : ""}</div>`;
 }
 function evidenceTitle(raw) {
   const p = raw.payload;
@@ -618,6 +627,9 @@ function renderRuntimeItem(item, thread) {
     const canDecide = current && !decision && (!thread.busy || reviewing);
     const disabled = thread.approvalSubmitting === item.seq ? "disabled" : "";
     const switchMode = thread.turn?.host_owned ? "" : reviewing ? "manual" : thread.mode === "manual" ? "auto" : "";
+    const retryReview = canDecide && !thread.busy && thread.mode === "auto" && !thread.turn.host_owned &&
+      window.praxisFlashReviewEnabled && p.reviewable === true && stoppedByReviewLimit(state.review);
+    const retryButton = retryReview ? `<button class="action primary" data-resume ${fields}>继续自动审查</button>` : "";
     const decisionLabel = verdict ? `${source}${verdict === "allow" ? "已允许本次请求" : "已拒绝本次请求"}` : "";
     return `<div class="request"><div class="card-header">${icon("shield")} 工具执行审批 <span class="card-ref">请求 #${item.seq}</span></div>
       <p class="card-copy">${html(approvalEffects(p.effects) || p.reason || "运行权限确认")}</p>
@@ -627,11 +639,15 @@ function renderRuntimeItem(item, thread) {
         return value.startsWith(prefix) ? value.slice(prefix.length) : value;
       }).filter(Boolean).join(" · "))}</code>
       ${approvalReviewSummary(state)}
-      <div class="card-actions">${canDecide ? `<button class="action primary" data-decision="allow" ${fields} ${disabled}>${reviewing ? "人工允许本次" : "仅本次允许"}</button><button class="action" data-decision="deny" ${fields} ${disabled}>拒绝</button>${switchMode ? `<button id="approval-mode-${item.seq}" class="action soft" data-approval-mode="${switchMode}" ${fields} ${disabled}>${reviewing ? "切到人工审批" : "切换自动模式"}</button>` : ""}` :
+      <div class="card-actions">${canDecide ? `${retryButton}<button class="action${retryReview ? "" : " primary"}" data-decision="allow" ${fields} ${disabled}>${reviewing ? "人工允许本次" : "仅本次允许"}</button><button class="action" data-decision="deny" ${fields} ${disabled}>拒绝</button>${switchMode ? `<button id="approval-mode-${item.seq}" class="action soft" data-approval-mode="${switchMode}" ${fields} ${disabled}>${reviewing ? "切到人工审批" : "切到按风险审批"}</button>` : ""}` :
         verdict ? `<span class="decision">${decisionLabel}</span>` :
           rechecked ? '<span class="decision">已按新模式重新判断</span>' : ""}<button class="action soft" data-detail="runtime" data-source="${item.id}">请求详情 ${icon("arrow")}</button></div></div>`;
   }
-  if (raw.kind === "tool_result") return `<div class="panel-card live-evidence-row">${runtimeLink(raw)}</div>`;
+  if (raw.kind === "tool_result") {
+    const setup = p.error_code === "web_search_unconfigured"
+      ? '<button class="action soft" data-open-search-settings>配置网页搜索</button>' : "";
+    return `<div class="panel-card live-evidence-row">${runtimeLink(raw)}${setup}</div>`;
+  }
   if (raw.kind === "model_response") {
     const activity = [p.reasoning_present && "已完成推理", p.tool_call_count > 0 && `准备了 ${p.tool_call_count} 个工具调用`]
       .filter(Boolean).join(" · ");
@@ -999,8 +1015,11 @@ function handleLiveAction(data, button) {
     if (turn?.id === data.turn && turn.status_seq === Number(data.pause) &&
         turn.pending.some(item => item.seq === Number(data.request))) void selectLiveMode(data.approvalMode);
   } else if ("resume" in data) {
-    void liveOperation(thread, "resume", {turn: thread.turn.id, pause: thread.turn.status_seq,
-      confirm: thread.turn.status === "interrupted"});
+    const turn = thread.turn;
+    if (turn && (!data.request || (turn.id === data.turn && turn.status_seq === Number(data.pause) &&
+        turn.pending.some(item => item.seq === Number(data.request))))) {
+      void liveOperation(thread, "resume", {turn: turn.id, pause: turn.status_seq, confirm: turn.status === "interrupted"});
+    }
   } else if ("stop" in data) {
     if (thread.turn?.status === "running" || thread.turn?.reviewing) {
       void runtimeRequest("cancel", thread, {turn: thread.turn.id}).catch(error => toast(error.message));

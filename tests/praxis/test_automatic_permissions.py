@@ -63,6 +63,7 @@ def test_scoped_network_cannot_be_detached(workspace: Path):
 ])
 def test_sdk_review_is_bound_and_resumes_the_same_turn(workspace: Path, verdict, executed):
     from praxis.core.approval_review import ApprovalReviewResult
+    from praxis.core.budget import fold_turn_facts
     from praxis.interfaces.sdk import ScriptedAdapter, open_session
     from praxis.protocol.items import ItemKind
     from praxis.protocol.models import ModelResponse, ModelToolCall, Usage
@@ -150,6 +151,7 @@ def test_sdk_review_is_bound_and_resumes_the_same_turn(workspace: Path, verdict,
     ]
     if verdict in ("allow", "deny", "human"):
         assert reviews[-1].payload["usage"]["input_tokens"] == 5
+        assert fold_turn_facts(items, unit_costs=None).tokens == (10 if verdict == "human" else 12)
     decisions = [item for item in items if item.kind == ItemKind.APPROVAL_DECISION]
     if verdict in ("human", "switch", "cancel", "restart", "steer"):
         assert not decisions
@@ -167,3 +169,80 @@ def test_sdk_review_is_bound_and_resumes_the_same_turn(workspace: Path, verdict,
         assert decision.turn_id == request.turn_id == result.turn_id
         assert result.status == "completed"
     assert calls == ([url] if executed else [])
+
+
+@pytest.mark.parametrize(("web_budget", "attempts", "legacy"), [(None, 18, False), (320, 258, False), (None, 1, True)])
+def test_automatic_reviews_do_not_have_a_count_cutoff(workspace: Path, web_budget, attempts, legacy):
+    from praxis.core.approval_review import ApprovalReviewResult
+    from praxis.interfaces.sdk import ScriptedAdapter, open_session
+    from praxis.protocol.budget import Limits
+    from praxis.protocol.items import ItemKind
+    from praxis.protocol.models import ModelResponse, ModelToolCall, Usage
+    from praxis.protocol.tools import (
+        CancellationMode,
+        InterruptBehavior,
+        ResolvedUse,
+        Tool,
+        ToolDefinition,
+        ToolEffect,
+        ToolResult,
+        ToolTarget,
+    )
+    from praxis.store.log import ItemEntry
+
+    urls = [f"https://source-{number}.example.com/" for number in range(attempts)]
+    visited = []
+    checked = []
+
+    async def fetch(args, ctx):
+        visited.append(args["url"])
+        return ToolResult(tool_call_id="pending", tool_name="web_fetch")
+
+    class Reviewer:
+        async def review(self, request):
+            checked.append(request.arguments["url"])
+            return ApprovalReviewResult("allow", "Public source requested by the user.", "test-reviewer")
+
+    effects = frozenset({ToolEffect.NETWORK})
+    tool = Tool(
+        definition=ToolDefinition("web_fetch", "test transport", {"type": "object"}),
+        validate_input=lambda args: args,
+        resolve_use=lambda args: ResolvedUse(effects, (ToolTarget("url", args["url"]),)),
+        run=fetch, static_effects=effects, idempotent=True, concurrency_safe=False,
+        cancellation_mode=CancellationMode.COOPERATIVE, interrupt_behavior=InterruptBehavior.CANCEL,
+        timeout_seconds=2, max_model_output_bytes=1000,
+    )
+
+    async def scenario():
+        calls = [ModelToolCall(f"fetch-{index}", "web_fetch", {"url": url}) for index, url in enumerate(urls)]
+        batch = 8 if attempts > 100 else 1
+        responses = [ModelResponse("", tuple(calls[index:index + batch]), Usage(1, 1), "tool_calls")
+                     for index in range(0, len(calls), batch)]
+        responses.append(ModelResponse("done", (), Usage(1, 1), "stop"))
+        adapter = ScriptedAdapter(responses)
+        session = open_session(workspace, adapter, tools=(tool,), budget=Limits(web_requests=web_budget),
+                               approval_reviewer=None if legacy else Reviewer())
+        try:
+            result = await session.submit("Read the public sources.")
+            if legacy:
+                old, = result.pending_approvals
+                session.store.append_items(session.thread_id, result.turn_id, [
+                    ItemEntry(ItemKind.APPROVAL_REVIEW, {
+                        "phase": "finished", "verdict": "human", "request_seq": old.request_seq,
+                        "reason": "Automatic review limit reached for this turn.", "review_limit": 8,
+                    }),
+                ])
+                thread_id = session.thread_id
+                await session.aclose()
+                session = open_session(workspace, adapter, thread_id=thread_id, tools=(tool,),
+                                       resume_turn_id=result.turn_id, approval_reviewer=Reviewer())
+                result = await session.resume(result.turn_id)
+            return result, session.items()
+        finally:
+            await session.aclose()
+
+    result, items = asyncio.run(scenario())
+    assert result.status == "completed", (result.reason, len(checked), len(visited))
+    assert checked == visited == urls
+    approvals = [item for item in items if item.kind == ItemKind.APPROVAL_DECISION]
+    assert [item.payload["source"] for item in approvals] == ["model"] * attempts

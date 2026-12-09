@@ -3,8 +3,8 @@
 # Default: all servers are disabled.
 
 servers:
-  # Preferred setup: agent mcp add github (personal connection + Keychain).
-  # This disabled example shows the generic HTTP configuration with env auth.
+  # Use agent mcp add http --help to see the available credential options.
+  # This disabled example uses an environment variable for the token.
   - name: github
     transport: http
     url: https://api.githubcopilot.com/mcp/readonly

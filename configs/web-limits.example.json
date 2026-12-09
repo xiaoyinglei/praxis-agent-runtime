@@ -1,5 +1,9 @@
 {
-  "turn_requests": 64,
-  "browser_requests": 96,
-  "browser_network_bytes": 16000000
+  "limits": {
+    "turn_requests": 64
+  },
+  "browser": {
+    "browser_requests": 96,
+    "browser_network_bytes": 16000000
+  }
 }

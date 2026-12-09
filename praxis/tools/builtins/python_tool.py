@@ -58,7 +58,7 @@ from praxis.tools.builtins.child_env import child_env, scratch_dir_for
 from praxis.tools.builtins.command import CommandSessionError, isolated_process_workspace, start_isolated_command
 from praxis.tools.builtins.filesystem import PENDING_TOOL_CALL_ID
 from praxis.tools.builtins.paths import checked_path
-from praxis.tools.builtins.process import await_main_exit, signal_group
+from praxis.tools.builtins.process import await_main_exit, finish_drain, signal_group
 
 if TYPE_CHECKING:
     from contextlib import AbstractAsyncContextManager
@@ -76,7 +76,6 @@ _MAX_STREAM_BUFFER_BYTES = 16_000
 _TRUNCATION_MARKER = b"\n... output truncated; preserved head and tail ...\n"
 _TERM_GRACE_SECONDS = 5.0
 _POST_KILL_WAIT_SECONDS = 2.0
-_DRAIN_DEADLINE_SECONDS = 0.5
 _READ_CHUNK_BYTES = 65_536
 
 
@@ -127,21 +126,6 @@ async def _read_stream(stream: asyncio.StreamReader, buffer: _HeadTailBuffer) ->
         if not chunk:
             return
         buffer.append(chunk)
-
-
-async def _finish_drain(task: asyncio.Task[None]) -> None:
-    """主进程已退出:再给 0.5s 收尾,超时即取消——后台孙进程不得绑架 EOF(B20)。"""
-    if task.done():
-        return
-    try:
-        await asyncio.wait_for(asyncio.shield(task), _DRAIN_DEADLINE_SECONDS)
-    except TimeoutError:
-        task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await task
-    except asyncio.CancelledError:
-        task.cancel()
-        raise
 
 
 async def _terminate_group(proc: asyncio.subprocess.Process, kill_group: ProcessSignaler) -> None:
@@ -241,8 +225,8 @@ async def _collect(
         except TimeoutError:
             timed_out = True
             await _terminate_group(proc, kill_group)
-        await _finish_drain(tasks[0])
-        await _finish_drain(tasks[1])
+        await finish_drain(tasks[0])
+        await finish_drain(tasks[1])
     except asyncio.CancelledError:
         await _cancel_execution(proc, tuple(tasks), kill_group)
         raise

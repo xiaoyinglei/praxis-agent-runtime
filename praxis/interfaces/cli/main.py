@@ -207,7 +207,7 @@ app = typer.Typer(
     cls=_UsageExit3Group,
     name="agent",
     help=(
-        "Praxis workspace agent — minimal console "
+        "Praxis workspace agent "
         "(run/chat/resume/host/cancel/status/log/steer/verify/models/web/mcp/memory/agent)."
     ),
     add_completion=False,
@@ -1146,8 +1146,9 @@ async def _serve_chat(
         session, background=background, db_path=db_path, open_resume=open_resume, mcp_bundle=mcp_bundle, policy=policy,
     )
     if sys.stdin.isatty() and sys.stdout.isatty():
+        classic_ui = ui != "panes"
         await run_terminal(
-            conversation, partial(render_item, tool_details=ui == "classic"), use_classic=ui == "classic",
+            conversation, partial(render_item, tool_details=classic_ui), use_classic=classic_ui,
         )
         return
     typer.echo(f"praxis chat — thread {session.thread_id} — /help for commands, /exit to leave")
@@ -1221,8 +1222,8 @@ def chat(
     background: bool = _BACKGROUND_OPT,
     db_path: Path | None = _DB_PATH_OPT,
     ui: str = typer.Option(
-        "classic", "--ui", click_type=click.Choice(["classic", "panes"]),
-        help="Terminal presentation (both use the Praxis runtime).",
+        "classic", "--ui", click_type=click.Choice(["classic", "fullscreen", "panes"]),
+        help="Terminal presentation. fullscreen is an alias for classic.",
     ),
 ) -> None:
     """交互式 REPL:每 turn 错误边界(C1);/help /status /exit 查表分派。"""

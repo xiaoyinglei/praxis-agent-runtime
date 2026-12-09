@@ -46,7 +46,7 @@
             <button class="utility" id="choose-skill" type="button" hidden>Skill</button>
             <label class="mode-control" title="选择下一轮的审批模式">
               <span id="mode-icon"></span><span class="visually-hidden">审批模式</span>
-              <select id="mode"><option value="manual">人工审批</option><option value="auto">自动模式</option></select>
+              <select id="mode"><option value="manual">人工审批</option><option value="auto">按风险审批</option></select>
             </label>
             <span class="model-label" id="preview-model-label">deepseek-flash</span>
             <div class="turn-settings" id="turn-settings" hidden>
@@ -87,6 +87,7 @@
   <nav class="settings-nav" aria-label="设置分类">
     <button type="button" data-settings-page="start">开始使用</button>
     <button type="button" data-settings-page="models">模型</button>
+    <button type="button" data-settings-page="search">网页搜索</button>
     <button type="button" data-settings-page="browser">浏览器</button>
     <button type="button" data-settings-page="mcp">MCP</button>
     <button type="button" data-settings-page="skills">Skills</button>

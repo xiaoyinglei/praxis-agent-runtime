@@ -45,20 +45,20 @@ from praxis.protocol.tools import (
     ToolDefinition,
     ToolEffect,
     ToolResult,
-    ToolTarget,
     ToolValidationError,
     json_schema_input,
 )
 from praxis.tools.builtins.paths import (
     FileMutationConflictError,
     atomic_write_text,
+    bound_workspace_path,
     check_preimage,
-    checked_path,
     file_change,
     file_version,
     parent_descriptor,
     read_file_snapshot,
     workspace_parent_descriptor,
+    workspace_target,
 )
 from praxis.tools.builtins.read_access import is_read_denied, permission_sources
 
@@ -368,8 +368,7 @@ def create_read_tool(workspace: Path) -> Tool:
     ) -> ToolResult:
         args = validate_input(arguments)
         path_value = cast("str", args["path"])
-        authorized = exec_ctx.resolved_use
-        target = Path(authorized.targets[0].value) if authorized is not None else checked_path(workspace, path_value)
+        target = bound_workspace_path(workspace, path_value, exec_ctx.resolved_use)
         capture_preimage = exec_ctx.workspace_preimages is not None
         try:
             if args.get("start_line") is not None or args.get("max_lines") is not None:
@@ -411,10 +410,9 @@ def create_read_tool(workspace: Path) -> Tool:
         )
 
     def resolve_use(arguments: Mapping[str, JsonValue]) -> ResolvedUse:
-        target = checked_path(workspace, cast("str", arguments["path"]))
         return ResolvedUse(
             effects=frozenset({ToolEffect.READ_WORKSPACE}),
-            targets=(ToolTarget(kind="path", value=str(target)),),
+            targets=(workspace_target(workspace, cast("str", arguments["path"])),),
         )
 
     return Tool(
@@ -492,12 +490,7 @@ def create_write_tool(workspace: Path) -> Tool:
     ) -> ToolResult:
         args = validate_input(arguments)
         content = cast("str", args["content"])
-        authorized = exec_ctx.resolved_use
-        target = (
-            Path(authorized.targets[0].value)
-            if authorized is not None
-            else checked_path(workspace, cast("str", args["path"]), write=True)
-        )
+        target = bound_workspace_path(workspace, cast("str", args["path"]), exec_ctx.resolved_use)
         trusted = exec_ctx.workspace_preimages
         required_existing = trusted is not None and str(target) in trusted
         try:
@@ -524,10 +517,9 @@ def create_write_tool(workspace: Path) -> Tool:
         )
 
     def resolve_use(arguments: Mapping[str, JsonValue]) -> ResolvedUse:
-        target = checked_path(workspace, cast("str", arguments["path"]), write=True)
         return ResolvedUse(
             effects=frozenset({ToolEffect.WRITE_WORKSPACE}),
-            targets=(ToolTarget(kind="path", value=str(target)),),
+            targets=(workspace_target(workspace, cast("str", arguments["path"])),),
         )
 
     return Tool(
@@ -634,7 +626,7 @@ def create_list_files_tool(workspace: Path) -> Tool:
         path_value = cast("str", args.get("path", "."))
         max_entries = cast("int", args.get("max_entries", _LIST_DEFAULT_MAX_ENTRIES))
         include_hidden = cast("bool", args.get("include_hidden", False))
-        target = checked_path(workspace, path_value, allow_root=True)
+        target = bound_workspace_path(workspace, path_value, exec_ctx.resolved_use, allow_root=True)
         if not target.is_dir():
             return _result(
                 "list_files",
@@ -685,10 +677,9 @@ def create_list_files_tool(workspace: Path) -> Tool:
     def resolve_use(arguments: Mapping[str, JsonValue]) -> ResolvedUse:
         value = arguments.get("path", ".")
         path_value = value if isinstance(value, str) and value else "."
-        target = checked_path(workspace, path_value, allow_root=True)
         return ResolvedUse(
             effects=frozenset({ToolEffect.READ_WORKSPACE}),
-            targets=(ToolTarget(kind="path", value=str(target)),),
+            targets=(workspace_target(workspace, path_value, allow_root=True),),
         )
 
     return Tool(

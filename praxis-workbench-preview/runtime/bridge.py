@@ -25,6 +25,7 @@ from settings import (
     model_dotenv_setting,
     model_setting,
     project_path,
+    search_setting,
     skill_setting,
     skills,
 )
@@ -42,6 +43,7 @@ from praxis.interfaces.sdk import (
     ModelOutputPreview,
     ModelSpec,
     ScriptedAdapter,
+    Session,
     connect_mcp_servers,
     latest_plan,
     load_scripted_responses,
@@ -64,6 +66,19 @@ MODES = {"ask", "on-request"}
 RESUME_PAUSES = {"completion_waiting", "completion_blocked", "budget_contention"}
 DIRECT_CREDENTIAL = "DEEPSEEK_API_KEY"
 MAX_DOTENV_BYTES = 1024 * 1024
+
+
+@dataclass(frozen=True)
+class PausedSession:
+    turn_id: str
+    review_model: str
+    session: Session
+
+
+def effective_review_model(selection):
+    if selection is None:
+        selection = os.environ.get("PRAXIS_APPROVAL_MODEL", "").strip()
+    return MODEL if selection == MODEL else ""
 
 
 @dataclass(frozen=True)
@@ -642,10 +657,7 @@ class Bridge:
             if credential:
                 self.secrets.add(credential)
             reviewer = None
-            selected_review = (
-                os.environ.get("PRAXIS_APPROVAL_MODEL", "").strip() if review_model is None else review_model
-            )
-            if selected_review == MODEL:
+            if effective_review_model(review_model) == MODEL:
                 try:
                     if model == MODEL and choice.is_direct:
                         review_store, review_credential = store, credential
@@ -655,7 +667,9 @@ class Bridge:
                     if review_credential:
                         self.secrets.add(review_credential)
                         review_spec = review_store.resolve_spec(MODEL)
-                        reviewer = ModelApprovalReviewer(model_adapter_for(review_spec, review_credential))
+                        reviewer = ModelApprovalReviewer(
+                            model_adapter_for(review_spec, review_credential), unit_costs=review_spec.cost,
+                        )
                 except (ValueError, OSError, subprocess.SubprocessError):
                     # A missing optional review credential leaves human approval available.
                     pass
@@ -736,20 +750,17 @@ class Bridge:
         key = (root, thread)
         try:
             background = req.get("background") is True and op not in {"verify", "mode"}
+            review_model = effective_review_model((req["review_model"] or "") if "review_model" in req else None)
             cached = self.paused_sessions.pop(key, None) if op != "verify" else None
             if cached is not None:
-                cached_turn, previous = cached
-                if not background and cached_turn == turn:
-                    session = previous
+                if not background and cached.turn_id == turn and cached.review_model == review_model:
+                    session = cached.session
                     session.set_permission_mode(mode)
                 else:
-                    await previous.aclose()
-            if session is not None:
-                pass
-            elif op == "verify" or background:
+                    await cached.session.aclose()
+            if session is None and (op == "verify" or background):
                 session = await asyncio.to_thread(open_session_controls, root, thread_id=thread, mode=mode)
-            else:
-                review_option = {"review_model": req["review_model"] or ""} if "review_model" in req else {}
+            elif session is None:
                 mcp_options = {}
                 if resolve_mcp_config_path(root) is not None:
                     policy = resolve_declared_policy(root, None)
@@ -764,8 +775,8 @@ class Bridge:
                     turn,
                     req.get("model"),
                     req.get("effort"),
+                    review_model=review_model,
                     **mcp_options,
-                    **review_option,
                 )
             self.running_sessions[(root, thread)] = session
             starting_mode = self.starting_modes.pop((root, thread), None)
@@ -804,7 +815,7 @@ class Bridge:
                 operation = partial(session.verify_changes, req["check"], current=True, source_turn_id=turn)
             result = await self.observe(operation, session, root, thread)
             if not background and op != "verify" and getattr(result, "status", None) == "paused":
-                self.paused_sessions[key] = (result.turn_id, session)
+                self.paused_sessions[key] = PausedSession(result.turn_id, review_model, session)
                 session = None
                 bundle = None  # The paused Session still owns its MCP connections.
         except Exception as exc:
@@ -834,6 +845,18 @@ class Bridge:
             return await asyncio.to_thread(browser_setting, op)
         if op in {"model-check", "model-check-existing", "model-save", "model-default"}:
             return await model_setting(self, req, project_path(req["workspace"]) if req.get("workspace") else None)
+        if op == "approval-review-status":
+            enabled = req.get("review_model") == MODEL
+            if not enabled:
+                return {"enabled": False, "has_credential": False}
+            root = project_path(req["workspace"]) if req.get("workspace") else None
+            try:
+                _, credential = await asyncio.to_thread(self.select_model, root, MODEL, require_direct=True)
+            except (ValueError, OSError, subprocess.SubprocessError):
+                credential = None
+            return {"enabled": True, "has_credential": bool(credential)}
+        if op in {"search-status", "search-check", "search-save", "search-import"}:
+            return await search_setting(self, req)
         if op in {"model-dotenv-status", "model-dotenv-select", "model-dotenv-clear"}:
             root = project_path(req["workspace"]) if req.get("workspace") else None
             return await asyncio.to_thread(model_dotenv_setting, req, root)
@@ -958,9 +981,9 @@ class Bridge:
             with self.controls(root, thread, mode) as session:
                 outcome = session.request_cancel(req["turn"])
             cached = self.paused_sessions.get((root, thread))
-            if cached is not None and cached[0] == req["turn"]:
+            if cached is not None and cached.turn_id == req["turn"]:
                 self.paused_sessions.pop((root, thread))
-                await cached[1].aclose()
+                await cached.session.aclose()
             return {"outcome": outcome}
         if op == "mode":
             if not req.get("pause"):
@@ -1069,6 +1092,7 @@ class Bridge:
                 continue
             if req.get("op") in {
                 "mcp-login", "mcp-reconnect", "model-check", "model-check-existing", "plugin-install", "host-start",
+                "search-check",
             }:
                 task = asyncio.create_task(self.respond(req))
                 self.settings_tasks.add(task)
@@ -1081,7 +1105,7 @@ class Bridge:
         if self.tasks:
             await asyncio.gather(*self.tasks.values(), return_exceptions=True)
         await asyncio.gather(
-            *(session.aclose() for _, session in self.paused_sessions.values()), return_exceptions=True
+            *(paused.session.aclose() for paused in self.paused_sessions.values()), return_exceptions=True
         )
 
 

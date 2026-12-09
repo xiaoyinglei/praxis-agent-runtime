@@ -3,16 +3,31 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import re
 import subprocess
-from contextlib import closing
+from contextlib import aclosing, closing
 from dataclasses import asdict, replace
 from hashlib import sha256
 from pathlib import Path
 from urllib.parse import urlsplit
 
 from praxis.adapters.browser_plugin.install import browser_asset_name
+from praxis.adapters.config.credentials import resolve_web_search_credential, save_web_search_credential
 from praxis.adapters.config.skill_sources import change_skill_source, skill_sources
+from praxis.adapters.web.client import PublicHttpClient, web_proxy_configuration
+from praxis.adapters.web.limits import load_web_limits
+from praxis.adapters.web.search import (
+    SEARCH_ENDPOINTS,
+    WEB_SEARCH_PROVIDER_ENV,
+    SearchProviderConfig,
+    WebSearchError,
+    legacy_web_search_provider,
+    load_web_search_config,
+    read_legacy_web_search_credential,
+    run_web_search,
+    save_web_search_config,
+)
 from praxis.interfaces import mcp_configuration as mcp
 from praxis.interfaces.capabilities import Capabilities
 from praxis.interfaces.sdk import (
@@ -34,6 +49,104 @@ from praxis.interfaces.sdk import (
     validate_model_spec,
 )
 from praxis.protocol.floor import host_config_dir
+
+SEARCH_KEY_NAMES = {
+    "deepseek": "DEEPSEEK_SEARCH_KEY",
+    "brave": "BRAVE_SEARCH_KEY",
+    "tavily": "TAVILY_API_KEY",
+}
+SEARCH_TEST_QUERY = "IANA example.com reserved domains"
+
+
+def search_provider_override():
+    provider = os.environ.get(WEB_SEARCH_PROVIDER_ENV) or None
+    if provider is not None and provider not in SEARCH_ENDPOINTS:
+        raise ValueError(f"{WEB_SEARCH_PROVIDER_ENV} 必须指定 deepseek、brave 或 tavily。")
+    return provider
+
+
+def search_status():
+    override = search_provider_override()
+    try:
+        file_config = load_web_search_config(environ={})
+    except ValueError:
+        file_config = None
+        legacy = legacy_web_search_provider()
+        if legacy is None and override is None:
+            raise ValueError("搜索配置无效。请检查本机 Praxis 设置目录里的 web.json。") from None
+        config = None if legacy else load_web_search_config(environ={WEB_SEARCH_PROVIDER_ENV: override})
+    else:
+        config, legacy = file_config, None
+    configured_provider = file_config.provider if file_config else None
+    provider = override or configured_provider or legacy or "deepseek"
+    name = config.api_key_env if config else SEARCH_KEY_NAMES[provider]
+    if config:
+        credential = resolve_web_search_credential(name, SEARCH_ENDPOINTS[provider])
+    else:
+        credential = None
+    proxy, _ = web_proxy_configuration(None, os.environ)
+    return {
+        "provider": provider, "api_key_env": name, "configured": config is not None,
+        "has_credential": bool(credential), "legacy": legacy, "uses_proxy": proxy is not None,
+        "provider_source": WEB_SEARCH_PROVIDER_ENV if override else "web.json" if config else None,
+        "configured_provider": configured_provider,
+    }
+
+
+async def search_setting(bridge, req):
+    op = req["op"]
+    if op == "search-status":
+        return await asyncio.to_thread(search_status)
+    provider = req.get("provider")
+    if provider not in SEARCH_ENDPOINTS:
+        raise ValueError("请选择搜索供应商。")
+    if op != "search-check":
+        override = search_provider_override()
+        if override is not None and override != provider:
+            raise ValueError(f"{WEB_SEARCH_PROVIDER_ENV} 将供应商指定为 {override}。请选择该供应商后保存。")
+    name = req.get("api_key_env", "").strip() or SEARCH_KEY_NAMES[provider]
+    config = SearchProviderConfig(provider, name)
+    destination = SEARCH_ENDPOINTS[provider]
+    key = req.get("credential", "").strip()
+    if key:
+        bridge.secrets.add(key)
+    if op == "search-import":
+        key = await asyncio.to_thread(read_legacy_web_search_credential, provider)
+        if key:
+            bridge.secrets.add(key)
+        existing = await asyncio.to_thread(resolve_web_search_credential, name, destination)
+        if existing and existing != key:
+            raise ValueError("同一供应商已有另一份凭据。请使用表单中明确选择的密钥保存。")
+    elif not key:
+        key = await asyncio.to_thread(resolve_web_search_credential, name, destination)
+    if not key:
+        raise ValueError("请输入搜索供应商的 API 密钥，或填写已经设置的凭据变量名。")
+
+    if op != "search-check":
+        if req.get("credential") or op == "search-import":
+            await asyncio.to_thread(save_web_search_credential, name, destination, key)
+        await asyncio.to_thread(save_web_search_config, config)
+        return await asyncio.to_thread(search_status)
+
+    def authorize(target):
+        if target != destination:
+            raise ValueError("搜索测试只能访问所选供应商。")
+
+    try:
+        limits = await asyncio.to_thread(load_web_limits)
+        async with aclosing(PublicHttpClient(authorize=authorize, limits=limits)) as client:
+            results = await asyncio.wait_for(run_web_search(client, config, key, SEARCH_TEST_QUERY, 2), timeout=20)
+    except TimeoutError:
+        return {"ok": False, "detail": "搜索供应商响应超时。请检查互联网或系统代理。"}
+    except WebSearchError as exc:
+        detail = {
+            "nonpublic_address": "DNS 返回了非公网地址。请检查 macOS 系统代理是否已开启，再重开 Praxis。",
+            "connect_failed": "无法连接搜索供应商。请检查系统代理或互联网连接。",
+            "unauthorized": "供应商拒绝了密钥。请检查搜索 API 密钥和账户权限。",
+            "rate_limited": "供应商限制了请求频率。请稍后重试或检查账户额度。",
+        }.get(exc.code.rsplit(":", 1)[-1], "搜索供应商返回错误。")
+        return {"ok": False, "detail": detail}
+    return {"ok": True, "count": len(results)}
 
 
 def project_path(value):

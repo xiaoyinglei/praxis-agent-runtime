@@ -21,8 +21,10 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import os
+import shutil
 import stat
 import subprocess
+from contextlib import nullcontext
 from pathlib import Path
 
 import pytest
@@ -104,6 +106,26 @@ def test_prepare_detached_snapshot_hides_parent_dirty_bytes(
     )
     assert detached.returncode != 0
     assert str(ws) in _git(repo, "worktree", "list").stdout.decode()
+
+
+@pytest.mark.parametrize("managed", [False, True])
+def test_child_checkout_uses_an_independent_git_configuration(
+    repo: Path, provisioner: GitWorktreeProvisioner, managed: bool,
+) -> None:
+    # Use a built-in conversion to observe checkout configuration without running any helper.
+    _git(repo, "config", "--local", "core.autocrlf", "true")
+    db = repo.parent / "allocation.sqlite"
+    db.touch()
+    child = (
+        provisioner.prepare_for_allocation(
+            repo, "child-no-config", parent_db=db, child_root_turn_id="turn", allocation_id="allocation",
+        )
+        if managed else nullcontext(provisioner.prepare(repo, "child-no-config", "write"))
+    )
+    with child as workspace:
+        assert (workspace / "a.txt").read_bytes() == b"base\n"
+        assert _git(workspace, "diff", "--cached", "--name-only").stdout == b""
+    assert _git(repo, "config", "--local", "core.autocrlf").stdout == b"true\n"
 
 
 # ---------------------------------------------------------------------------
@@ -685,11 +707,16 @@ def test_git_subprocess_uses_argv_array_and_isolated_env(
         "GIT_TERMINAL_PROMPT",
         "GIT_CONFIG_GLOBAL",
         "GIT_CONFIG_NOSYSTEM",
+        "GIT_NO_LAZY_FETCH",
+        "GIT_ALLOW_PROTOCOL",
+        "GIT_NO_REPLACE_OBJECTS",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
     }
     for argv, kwargs in records:
-        # 固定 argv 数组:list[str],首项 git,任何元素都不是 shell 命令行。
+        # The host resolves Git using a system-only PATH.
         assert isinstance(argv, list)
-        assert argv and argv[0] == "git"
+        assert argv and argv[0] == shutil.which("git", path=os.defpath)
         assert all(isinstance(part, str) for part in argv)
         assert all(" " not in part for part in argv)
         assert kwargs.get("shell") is not True
@@ -697,8 +724,11 @@ def test_git_subprocess_uses_argv_array_and_isolated_env(
         assert isinstance(env, dict)
         assert set(env) <= allowed
         assert "PRAXIS_HOST_SECRET_PROBE" not in env
+        assert env["PATH"] == os.defpath
         assert env["GIT_CONFIG_GLOBAL"] == "/dev/null"
         assert env["GIT_CONFIG_NOSYSTEM"] == "1"
+        assert env["GIT_NO_LAZY_FETCH"] == "1"
+        assert env["GIT_ALLOW_PROTOCOL"] == ""
         assert env["HOME"] != str(Path.home())
 
 

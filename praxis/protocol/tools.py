@@ -171,10 +171,22 @@ _ERROR_IMPLYING_STATUSES = frozenset(
 class ToolTarget:
     kind: str
     value: str
+    lexical_path: str | None = None
 
     def __post_init__(self) -> None:
         _require_non_empty_string(self.kind, field_name="target kind")
         _require_non_empty_string(self.value, field_name="target value")
+        if self.lexical_path is not None:
+            if self.kind != "path":
+                raise ValueError("only a path target can carry a lexical path")
+            _require_non_empty_string(self.lexical_path, field_name="target lexical path")
+
+    def policy_paths(self) -> tuple[str, ...]:
+        if self.kind != "path":
+            return ()
+        if self.lexical_path is not None and self.lexical_path != self.value:
+            return self.lexical_path, self.value
+        return (self.value,)
 
 
 def normalize_process_network_domain(value: str) -> str:

@@ -159,18 +159,6 @@ def matches_window(item: Item, call_id: str, window_seq: int | None) -> bool:
     )
 
 
-def stale_decision(items: Sequence[Item], call_id: str, window_seq: int | None) -> bool:
-    """An invalidation clears the bound decision for this window until a fresh approval."""
-    for item in reversed(items):
-        if not matches_window(item, call_id, window_seq):
-            continue
-        if item.kind == ItemKind.APPROVAL_CONSUMED:
-            return item.payload.get("outcome") == "stale_revision"
-        if item.kind == ItemKind.APPROVAL_DECISION:
-            return False
-    return False
-
-
 def pending_approval_summaries(
     items: Sequence[Item], *, policy_revision: str
 ) -> tuple[ApprovalSummary, ...]:

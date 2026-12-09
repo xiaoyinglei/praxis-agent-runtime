@@ -27,6 +27,8 @@ from praxis.adapters.sandbox.seatbelt import compile_seatbelt
 from praxis.protocol.floor import floor_reason, host_private_paths
 from praxis.protocol.permission import PermissionContext
 from praxis.protocol.policy import (
+    Access,
+    PathRule,
     ResolvedPolicy,
     network_decision,
     path_access,
@@ -50,19 +52,19 @@ def compile_sandbox(permissions: PermissionContext, use: ResolvedUse, workspace:
     # allow_write 误判为 False(workspace 写授权被影子化)。
     root = workspace.expanduser().resolve()
     private_paths = host_private_paths()
-    resolved = resolve_policy(permissions.policy, root, private_paths=private_paths)
-    ceilings = tuple(
-        resolve_policy(ceiling, root, private_paths=private_paths) for ceiling in permissions.ceilings
+    policies = tuple(
+        resolve_policy(policy, root, private_paths=private_paths)
+        for policy in (permissions.policy, *permissions.ceilings, *permissions.policy_overlays())
     )
-    allow_write = sandbox_workspace_writable(root, (resolved, *ceilings), use)
-    for policy in (resolved, *ceilings):
+    allow_write = sandbox_workspace_writable(root, policies, use)
+    for policy in policies:
         validate_aliases(policy, root, allow_write=allow_write)
     domains = use.network_domains
     if domains and use.process_isolated:
         raise SandboxRefusal("network scope requires a foreground subprocess")
     if any(
         network_decision(policy, f"https://{domain}") == "deny"
-        for domain in domains for policy in (resolved, *ceilings)
+        for domain in domains for policy in policies
     ):
         raise SandboxRefusal("subprocess network scope is denied by policy")
     availability = probe_backend()
@@ -79,7 +81,7 @@ def compile_sandbox(permissions: PermissionContext, use: ResolvedUse, workspace:
             except (OSError, RuntimeError, ValueError) as error:
                 raise SandboxRefusal("could not start the subprocess network proxy") from error
         spec = compile_seatbelt(
-            resolved,
+            _intersect_filesystem(policies),
             workspace=root,
             scratch=scratch,
             allow_write=allow_write,
@@ -102,6 +104,22 @@ def compile_sandbox(permissions: PermissionContext, use: ResolvedUse, workspace:
             proxy.close()
         shutil.rmtree(scratch, ignore_errors=True)
         raise
+
+
+def _intersect_filesystem(policies: tuple[ResolvedPolicy, ...]) -> ResolvedPolicy:
+    """Project the common access at each boundary into disjoint Seatbelt regions."""
+    boundaries = sorted({rule.path for policy in policies for rule in policy.filesystem})
+    rules = []
+    for boundary in boundaries:
+        access: Access
+        if all(path_access(policy, boundary, write=True, resolve_links=False) for policy in policies):
+            access = "write"
+        elif all(path_access(policy, boundary, resolve_links=False) for policy in policies):
+            access = "read"
+        else:
+            access = "deny"
+        rules.append(PathRule(path=boundary, access=access))
+    return replace(policies[0], filesystem=tuple(rules))
 
 
 def finalize_sandbox(spec: SandboxSpec, workspace: Path) -> None:
@@ -129,9 +147,8 @@ def validate_aliases(resolved: ResolvedPolicy, workspace: Path, *, allow_write: 
     2. 硬链接授权文件:st_nlink>1 的授权文件,inode 共享使词法限制不可强制;
     3. 授权根 symlink 逃逸:alias 无权限但 target 有权限 → 词法限制被擦除;
     4. 扫描失败，或受词法权限限制的链接无法解析:无法验证即拒绝;
-    5. 跨地板硬链接(R8,仅 allow_write):同一 inode 同时出现在保护域
-       (地板目录/宿主私有目录)与非保护工作区路径 → 预存别名可绕过地板写,
-       SBPL 无 inode 规则,编译期拒绝(见 _scan_cross_floor_hardlinks)。
+    5. 跨地板硬链接(R8):保护域与非保护路径共用 inode 时拒绝执行。
+       只读沙箱检查读取地板，可写沙箱同时检查写入地板。
 
     根选择逻辑忠实移植旧实现:broad-root-read 时选 deny 根,否则选授权根
     (含被授权父覆盖的 deny 根);去掉 symlink/非目录根与嵌套根。
@@ -195,19 +212,17 @@ def validate_aliases(resolved: ResolvedPolicy, workspace: Path, *, allow_write: 
                     raise SandboxRefusal(
                         f"sandbox cannot enforce lexical permission restriction on symlink: {alias}"
                     )
-    if allow_write:
-        # R8:只读沙箱无法经别名写,扫描按旧门控关闭(allow_workspace_write gate)
-        _scan_cross_floor_hardlinks(workspace, private_paths=resolved.private_paths)
+    _scan_cross_floor_hardlinks(workspace, private_paths=resolved.private_paths, write=allow_write)
 
 
-def _scan_cross_floor_hardlinks(workspace: Path, *, private_paths: tuple[str, ...]) -> None:
+def _scan_cross_floor_hardlinks(workspace: Path, *, private_paths: tuple[str, ...], write: bool) -> None:
     """跨地板硬链接 inode 检测(R8;移植旧 inode 跨域检查核心,S9 预存别名闭合)。
 
     扫描工作区树(含根级与嵌套地板目录,以及落在工作区内的私有目录),对
     st_nlink>1 的常规文件按 (st_dev, st_ino) 记录保护/非保护两域:protected =
-    floor_reason(write=True)命中(地板成分 casefold 匹配或私有目录——直接消费
+    floor_reason(write=write)命中(地板成分 casefold 匹配或私有目录——直接消费
     单一来源,与 decide 第 4 步同语义);unprotected = 其余工作区路径。同一
-    inode 跨两域即存在可绕过地板写的硬链接别名(SBPL 无法表达 inode 规则)
+    inode 跨两域即存在可绕过地板的硬链接别名(SBPL 无法表达 inode 规则)
     → 拒绝。不跟随 symlink(os.walk followlinks=False + lstat 跳过);扫描失败
     拒绝(fail-closed)。
 
@@ -237,7 +252,7 @@ def _scan_cross_floor_hardlinks(workspace: Path, *, private_paths: tuple[str, ..
             if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink <= 1:
                 continue  # nlink==1 不可能有别名;非常规文件不在范围(同旧代码)
             key = (metadata.st_dev, metadata.st_ino)
-            if floor_reason(path, write=True, private_paths=private_paths):
+            if floor_reason(path, write=write, private_paths=private_paths):
                 protected_inodes.add(key)
             else:
                 unprotected_aliases.setdefault(key, os.path.relpath(path, workspace))

@@ -32,7 +32,7 @@ from praxis.protocol.floor import (
 # ── FLOOR_ENTRIES 常量检查 ────────────────────────────────────────────
 
 def test_floor_entries_count() -> None:
-    assert len(FLOOR_ENTRIES) == 5
+    assert len(FLOOR_ENTRIES) == 6
 
 
 def test_floor_entries_values() -> None:
@@ -40,6 +40,7 @@ def test_floor_entries_values() -> None:
         FloorEntry(".git", "read"),
         FloorEntry(".praxis", "deny"),
         FloorEntry(".agent_memory", "deny"),
+        FloorEntry(".env", "deny"),
         FloorEntry(".venv", "read"),
         FloorEntry("node_modules", "read"),
     )
@@ -70,7 +71,7 @@ def test_floor_entry_invalid_access_none_raises() -> None:
 
 # ── 矩阵穷举测试 ───────────────────────────────────────────────────────
 
-@pytest.mark.parametrize("name", [".git", ".praxis", ".agent_memory", ".GIT", ".Git"])
+@pytest.mark.parametrize("name", [".git", ".praxis", ".agent_memory", ".env", ".ENV", ".GIT", ".Git"])
 @pytest.mark.parametrize("write", [False, True])
 def test_floor_matrix(tmp_path: Path, name: str, write: bool) -> None:
     target = tmp_path / name / "config"

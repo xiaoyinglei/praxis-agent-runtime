@@ -52,6 +52,7 @@ FLOOR_ENTRIES: tuple[FloorEntry, ...] = (
     FloorEntry(".git", "read"),
     FloorEntry(".praxis", "deny"),
     FloorEntry(".agent_memory", "deny"),
+    FloorEntry(".env", "deny"),
     FloorEntry(".venv", "read"),
     FloorEntry("node_modules", "read"),
 )

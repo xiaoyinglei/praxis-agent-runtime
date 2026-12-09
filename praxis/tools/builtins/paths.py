@@ -23,7 +23,7 @@ from pathlib import Path
 
 from praxis.atomic_fs import rename_noreplace
 from praxis.protocol.json import JsonValue
-from praxis.protocol.tools import ToolValidationError
+from praxis.protocol.tools import ResolvedUse, ToolTarget, ToolValidationError
 
 
 def checked_path(
@@ -51,6 +51,21 @@ def checked_path(
             message=f"path is outside the workspace: {value!r}",
         )
     return target
+
+
+def workspace_target(workspace: Path, value: str, *, allow_root: bool = False) -> ToolTarget:
+    """Bind execution to the real path while retaining the path supplied for authorization."""
+    target = checked_path(workspace, value, allow_root=allow_root)
+    lexical = Path(os.path.abspath(workspace.resolve() / value))
+    return ToolTarget("path", str(target), str(lexical) if lexical != target else None)
+
+
+def bound_workspace_path(
+    workspace: Path, value: str, use: ResolvedUse | None, *, allow_root: bool = False,
+) -> Path:
+    if use is not None:
+        return Path(use.targets[0].value)
+    return checked_path(workspace, value, allow_root=allow_root)
 
 
 @contextmanager

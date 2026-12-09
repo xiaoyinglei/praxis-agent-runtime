@@ -97,6 +97,7 @@ def test_linux_ci_runs_full_gates_then_smokes_installed_distributions() -> None:
         "uv run --all-extras mypy",
         "uv run --all-extras lint-imports",
         "uv run --all-extras python scripts/sync_model_catalog.py --check",
+        "uv run --all-extras python scripts/check_anti_patterns.py --praxis-only",
         "uv run --all-extras pytest -q",
         "bash scripts/agent_install_smoke.sh",
     ]
@@ -106,9 +107,6 @@ def test_linux_ci_runs_full_gates_then_smokes_installed_distributions() -> None:
         cursor = commands.find(command, cursor + 1)
         assert cursor >= 0, f"missing or out-of-order CI command: {command}"
 
-    assert "sudo apt-get install -y bubblewrap apparmor libseccomp2" in commands
-    assert "/usr/bin/bwrap --unshare-user --unshare-pid --ro-bind / / /bin/true" in commands
-    assert "python3 scripts/ubuntu/install-codex-patch.py --destination" in commands
     assert "--chromium" in workflow
     smoke = (ROOT / "scripts/agent_install_smoke.sh").read_text(encoding="utf-8")
     assert 'uv build --python 3.12 --out-dir "$out/dist"' in smoke

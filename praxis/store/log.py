@@ -17,18 +17,21 @@
 from __future__ import annotations
 
 import json
+import os
 import queue
 import sqlite3
+import stat
 import threading
 import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import Future
-from contextlib import closing
+from contextlib import closing, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, TypeVar, cast
 
+from praxis.atomic_fs import rename_noreplace
 from praxis.protocol.agents import CHILD_ASSEMBLY_KEY, ROOT_WORKSPACE_KEY
 from praxis.protocol.items import Item, ItemKind
 from praxis.protocol.json import JsonValue, freeze_json, thaw_json
@@ -450,6 +453,68 @@ def read_committed_command_result(
     return None
 
 
+def _create_private_database(path: Path) -> bool:
+    """Publish the empty inode only after its creation descriptor has closed."""
+    directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        temporary = f".praxis-db-{uuid.uuid4().hex}"
+        descriptor = os.open(temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600, dir_fd=directory)
+        try:
+            try:
+                os.fchmod(descriptor, 0o600)
+            finally:
+                os.close(descriptor)
+            try:
+                rename_noreplace(directory, temporary, directory, path.name)
+            except FileExistsError:
+                return False
+            return True
+        finally:
+            with suppress(FileNotFoundError):
+                os.unlink(temporary, dir_fd=directory)
+    finally:
+        os.close(directory)
+
+
+def _private_database_file(path: Path, *, create: bool = False) -> None:
+    # Closing a separately opened descriptor for an existing SQLite inode can
+    # release locks already held on that inode by this process.
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        if not create:
+            return
+        if _create_private_database(path):
+            return
+        info = path.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1:
+        raise PermissionError(f"unsafe Praxis database file: {path}")
+    if stat.S_IMODE(info.st_mode) == 0o600:
+        return
+    try:
+        os.chmod(path, 0o600, follow_symlinks=False)
+    except FileNotFoundError:
+        if create:
+            raise
+
+
+def _enable_wal(conn: sqlite3.Connection) -> None:
+    """Retry a competing journal-mode transition while both connections open."""
+    deadline = time.monotonic() + 5
+    while True:
+        try:
+            row = conn.execute("PRAGMA journal_mode=WAL").fetchone()
+        except sqlite3.OperationalError as exc:
+            code = getattr(exc, "sqlite_errorcode", 0) & 0xFF
+            if code not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED) or time.monotonic() >= deadline:
+                raise
+            time.sleep(0.025)
+        else:
+            if row is None or str(row[0]).lower() != "wal":
+                raise sqlite3.OperationalError("Praxis session database could not enable WAL")
+            return
+
+
 class Store:
     """append-only 事件日志的持久化门面;单写者线程持有唯一连接。"""
 
@@ -484,18 +549,25 @@ class Store:
             conn.row_factory = sqlite3.Row
             conn.execute("PRAGMA busy_timeout=5000")
             return conn
+        _private_database_file(self._db_path, create=True)
+        for suffix in ("-wal", "-shm", "-journal"):
+            _private_database_file(self._db_path.with_name(self._db_path.name + suffix))
         conn = sqlite3.connect(self._db_path, isolation_level=None)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("PRAGMA busy_timeout=5000")
-        conn.execute("PRAGMA synchronous=FULL")
-        conn.executescript(_SCHEMA_SQL)
-        initialize_tool_state(conn, item_from_row)
-        conn.execute(
-            "INSERT OR IGNORE INTO store_metadata(key, value) VALUES ('schema_version', ?)",
-            (SCHEMA_VERSION,),
-        )
-        return conn
+        try:
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA busy_timeout=5000")
+            _enable_wal(conn)
+            conn.execute("PRAGMA synchronous=FULL")
+            conn.executescript(_SCHEMA_SQL)
+            initialize_tool_state(conn, item_from_row)
+            conn.execute(
+                "INSERT OR IGNORE INTO store_metadata(key, value) VALUES ('schema_version', ?)",
+                (SCHEMA_VERSION,),
+            )
+            return conn
+        except BaseException:
+            conn.close()
+            raise
 
     def _writer_loop(self, ready: Future[None]) -> None:
         try:

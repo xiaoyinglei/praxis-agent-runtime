@@ -9,7 +9,10 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import stat
 import threading
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -19,6 +22,32 @@ from hypothesis import strategies as st
 from praxis.protocol.items import ItemKind
 from praxis.protocol.json import JsonValue, thaw_json
 from praxis.store.log import ItemEntry, Store
+
+
+def test_runtime_database_and_sqlite_sidecars_are_private(tmp_path: Path) -> None:
+    path = tmp_path / "praxis.sqlite"
+    with closing(Store(path)):
+        pass
+    path.chmod(0o644)
+    with closing(Store(path)):
+        for file in tmp_path.glob("praxis.sqlite*"):
+            assert stat.S_IMODE(file.stat().st_mode) == 0o600
+
+
+def test_store_opens_one_new_database_concurrently(tmp_path: Path) -> None:
+    path = tmp_path / "praxis.sqlite"
+    barrier = threading.Barrier(2)
+
+    def append(label: str) -> None:
+        barrier.wait(timeout=3)
+        with closing(Store(path)) as store:
+            store.append_items("thread", None, [ItemEntry(ItemKind.USER_MESSAGE, {"text": label})])
+
+    with ThreadPoolExecutor(2) as pool:
+        list(pool.map(append, ("first", "second")))
+    with closing(Store(path, read_only=True)) as store:
+        assert {item.payload["text"] for item in store.read_items("thread")} == {"first", "second"}
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
 
 # ---------------------------------------------------------------------------
 # brief Step 1 用例

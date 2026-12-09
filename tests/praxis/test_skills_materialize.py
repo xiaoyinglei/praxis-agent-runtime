@@ -20,7 +20,7 @@
 5. Q8 落点 ``<workspace>/.scratch/skills/<safe_id>/<rel>``(不是 ``.praxis``
    ——那是地板),``.scratch`` 不是 FLOOR_ENTRIES 成员且 read 工具可读;
    工具描述明确 gitignore 负担;
-6. ``latest_active_skill_ids`` 只收集成功 ``invoke_skill`` 的字符串
+6. SQLite 激活投影只收集成功 ``invoke_skill`` 的字符串
    ``metadata["skill_id"]``,畸形输入 fail-open;item 是 turn 局部的,新 turn
    从空集开始(旧 ``_context_for_turn`` 语义)。
 
@@ -39,9 +39,9 @@ import pytest
 
 from praxis.core.events import EventBus
 from praxis.core.pipeline import ExecCtx, execute
-from praxis.core.skill_state import latest_active_skill_ids
 from praxis.protocol.floor import FLOOR_ENTRIES, floor_reason
-from praxis.protocol.items import Item, ItemKind
+from praxis.protocol.items import ItemKind
+from praxis.protocol.json import JsonValue
 from praxis.protocol.permission import PermissionContext
 from praxis.protocol.policy import PermissionPolicy
 from praxis.protocol.sandbox import ToolExecContext
@@ -60,7 +60,8 @@ from praxis.protocol.tools import (
     ToolTarget,
     ToolValidationError,
 )
-from praxis.store.log import Store
+from praxis.store.log import ItemEntry, Store
+from praxis.store.tool_state import read_active_skills_tx
 from praxis.store.turns import create_turn
 from praxis.tools.builtins.filesystem import PENDING_TOOL_CALL_ID, create_read_tool
 from praxis.tools.builtins.skills import (
@@ -679,54 +680,37 @@ def test_source_symlink_inside_skill_root_is_still_rejected(workspace: Path) -> 
 # ---------------------------------------------------------------------------
 
 
-def _result_item(
-    seq: int,
+def _result_entry(
     *,
     tool_name: str = "invoke_skill",
     status: str = "ok",
     is_error: bool = False,
-    metadata: object = None,
-) -> Item:
-    payload: dict[str, Any] = {
+    metadata: JsonValue = None,
+) -> ItemEntry:
+    payload: dict[str, JsonValue] = {
         "tool_name": tool_name,
         "status": status,
         "is_error": is_error,
     }
     if metadata is not None:
         payload["metadata"] = metadata
-    return Item(
-        item_id=f"item-{seq}",
-        thread_id="thread",
-        turn_id="turn",
-        seq=seq,
-        kind="tool_result",
-        payload=payload,
-        created_at=0.0,
-    )
+    return ItemEntry(ItemKind.TOOL_RESULT, payload)
 
 
-def test_latest_active_skill_ids_only_collects_successful_invoke_metadata() -> None:
-    items = [
-        _result_item(1, metadata={"skill_id": "alpha"}),
-        _result_item(2, status="error", is_error=True, metadata={"skill_id": "beta"}),
-        _result_item(3, metadata={"skill_id": 7}),  # 非字符串
-        _result_item(4, metadata="not-a-mapping"),  # 畸形 fail-open
-        _result_item(5, tool_name=_MATERIALIZE, metadata={"skill_id": "gamma"}),
-        _result_item(6),  # 无 metadata
-        _result_item(7, metadata={"skill_id": ""}),  # 空串
-        Item(
-            item_id="item-8",
-            thread_id="thread",
-            turn_id="turn",
-            seq=8,
-            kind="model_response",
-            payload={"metadata": {"skill_id": "delta"}},
-            created_at=0.0,
-        ),
-    ]
-
-    assert latest_active_skill_ids(items) == frozenset({"alpha"})
-    assert latest_active_skill_ids([]) == frozenset()
+def test_active_skills_only_collects_successful_invoke_metadata(workspace: Path, store: Store) -> None:
+    ctx = _exec_ctx(store, workspace, ())
+    assert store.snapshot(lambda conn: read_active_skills_tx(conn, ctx.turn_id)) == {}
+    store.append_items(ctx.thread_id, ctx.turn_id, [
+        _result_entry(metadata={"skill_id": "alpha", "fingerprint": "current"}),
+        _result_entry(status="error", is_error=True, metadata={"skill_id": "beta"}),
+        _result_entry(metadata={"skill_id": 7}),
+        _result_entry(metadata="not-a-mapping"),
+        _result_entry(tool_name=_MATERIALIZE, metadata={"skill_id": "gamma"}),
+        _result_entry(),
+        _result_entry(metadata={"skill_id": ""}),
+        ItemEntry(ItemKind.MODEL_RESPONSE, {"metadata": {"skill_id": "delta"}}),
+    ])
+    assert store.snapshot(lambda conn: read_active_skills_tx(conn, ctx.turn_id)) == {"alpha": "current"}
 
 
 def test_activation_does_not_leak_across_turns(workspace: Path, store: Store) -> None:
@@ -736,13 +720,14 @@ def test_activation_does_not_leak_across_turns(workspace: Path, store: Store) ->
     invoke, materialize = _skill_tools(workspace)
 
     ctx_a = _exec_ctx(store, workspace, (invoke, materialize), turn_id="turn-a")
-    assert _run(ctx_a, "invoke_skill", {"name": "leaky"}).status is ResultStatus.OK
-    assert latest_active_skill_ids(store.read_turn_items(ctx_a.turn_id)) == frozenset(
-        {"leaky"}
-    )
+    activated = _run(ctx_a, "invoke_skill", {"name": "leaky"})
+    assert activated.status is ResultStatus.OK
+    assert store.snapshot(lambda conn: read_active_skills_tx(conn, ctx_a.turn_id)) == {
+        "leaky": activated.metadata["fingerprint"],
+    }
 
     ctx_b = _exec_ctx(store, workspace, (invoke, materialize), turn_id="turn-b")
-    assert latest_active_skill_ids(store.read_turn_items(ctx_b.turn_id)) == frozenset()
+    assert store.snapshot(lambda conn: read_active_skills_tx(conn, ctx_b.turn_id)) == {}
 
     result = _run(
         ctx_b,

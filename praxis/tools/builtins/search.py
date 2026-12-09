@@ -53,12 +53,11 @@ from praxis.protocol.tools import (
     ToolDefinition,
     ToolEffect,
     ToolResult,
-    ToolTarget,
     json_schema_input,
 )
 from praxis.tools.builtins.child_env import child_env, scratch_dir_for
 from praxis.tools.builtins.filesystem import PENDING_TOOL_CALL_ID
-from praxis.tools.builtins.paths import checked_path
+from praxis.tools.builtins.paths import bound_workspace_path, workspace_target
 from praxis.tools.builtins.process import await_main_exit, signal_group
 from praxis.tools.builtins.read_access import permission_declarations
 from praxis.tools.builtins.search_worker import LIMITS
@@ -226,7 +225,7 @@ def create_search_text_tool(workspace: Path) -> Tool:
         requested_regex = cast("bool | None", args.get("regex"))
         context_lines = cast("int", args.get("context_lines", _DEFAULT_CONTEXT_LINES))
         max_results = cast("int", args.get("max_results", _DEFAULT_MAX_RESULTS))
-        target = checked_path(workspace, path_value, allow_root=True)
+        target = bound_workspace_path(workspace, path_value, exec_ctx.resolved_use, allow_root=True)
 
         # S-1:worker 一律在管道编译出的沙箱内运行。没有沙箱后端 = 结果
         # (search_backend_unavailable),绝不退化成宿主内裸跑——否则代理可写的
@@ -359,10 +358,9 @@ def create_search_text_tool(workspace: Path) -> Tool:
     def resolve_use(arguments: Mapping[str, JsonValue]) -> ResolvedUse:
         value = arguments.get("path", ".")
         path_value = value if isinstance(value, str) and value else "."
-        target = checked_path(workspace, path_value, allow_root=True)
         return ResolvedUse(
             effects=frozenset({ToolEffect.READ_WORKSPACE, ToolEffect.EXECUTE_PROCESS}),
-            targets=(ToolTarget(kind="path", value=str(target)),),
+            targets=(workspace_target(workspace, path_value, allow_root=True),),
             process_read_only=True,
         )
 

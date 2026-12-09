@@ -5,12 +5,12 @@ from __future__ import annotations
 import asyncio
 import json
 import math
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Literal, Protocol
 
 from praxis.protocol.json import JsonValue, canonical_json, freeze_json
-from praxis.protocol.models import ModelAdapter, ModelMessage, ModelSettings, Usage
+from praxis.protocol.models import CostMicros, ModelAdapter, ModelMessage, ModelSettings, Usage, WireRequest
 from praxis.protocol.tools import ToolTarget
 
 ReviewDecision = Literal["allow", "deny", "human"]
@@ -96,13 +96,18 @@ def _parse_decision(content: str) -> tuple[ReviewDecision, str] | None:
 class ModelApprovalReviewer:
     """One independent model completion. Execution remains with the kernel."""
 
-    def __init__(self, adapter: ModelAdapter, *, timeout_seconds: float = 12.0) -> None:
+    def __init__(
+        self, adapter: ModelAdapter, *, timeout_seconds: float = 12.0, unit_costs: CostMicros | None = None,
+    ) -> None:
         if not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
             raise ValueError("review timeout must be finite and positive")
         self._adapter = adapter
         self._timeout_seconds = timeout_seconds
+        self.unit_costs = unit_costs
 
-    async def review(self, request: ApprovalReviewRequest) -> ApprovalReviewResult:
+    async def review(
+        self, request: ApprovalReviewRequest, *, before_dispatch: Callable[[WireRequest], None] | None = None,
+    ) -> ApprovalReviewResult:
         if not request.user_request.strip():
             return ApprovalReviewResult("human", "User authorization is unavailable for review.")
         try:
@@ -133,6 +138,8 @@ class ModelApprovalReviewer:
         if wire.prompt_tokens is not None and wire.prompt_tokens > _MAX_PROMPT_TOKENS:
             return ApprovalReviewResult("human", "Approval details exceed the review input budget.", wire.model)
 
+        if before_dispatch is not None:
+            before_dispatch(wire)
         try:
             async with asyncio.timeout(self._timeout_seconds):
                 response = await self._adapter.complete(wire)

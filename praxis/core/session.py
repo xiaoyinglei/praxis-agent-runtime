@@ -22,7 +22,12 @@ from typing import Any, Literal, Protocol, cast
 from uuid import uuid4
 
 from praxis.core.agents import ChildSessionFactory, cascade_for_tx, children_summary
-from praxis.core.approval_review import ApprovalReviewer, ApprovalReviewRequest, ApprovalReviewResult
+from praxis.core.approval_review import (
+    ApprovalReviewer,
+    ApprovalReviewRequest,
+    ApprovalReviewResult,
+    ModelApprovalReviewer,
+)
 from praxis.core.approvals import (
     consume_decision,
     current_pause,
@@ -135,7 +140,7 @@ from praxis.protocol.permission import (
     ReadyApproval,
 )
 from praxis.protocol.policy import PermissionPolicy
-from praxis.protocol.retry import ModelFailure, RetryingStream
+from praxis.protocol.retry import ModelDispatchRefusedError, ModelFailure, RetryingStream
 from praxis.protocol.skills import MAX_SKILL_NAME_CHARS, SkillCatalog
 from praxis.protocol.tools import ResultStatus, Tool, ToolCall, ToolTarget
 from praxis.protocol.workspaces import (
@@ -147,7 +152,6 @@ from praxis.protocol.workspaces import (
     WorkspaceMode,
 )
 from praxis.store.approval_state import (
-    approval_review_limit_reached_tx,
     first_approval_decision_tx,
     has_approval_steering_tx,
     read_approval_pause_tx,
@@ -476,6 +480,11 @@ class Session:
     def tools(self) -> Mapping[str, Tool]:
         """工具表只读视图(子工具表 = 父表减 agent 五件,manager 据此派生)。"""
         return MappingProxyType(self._tools)
+
+    @property
+    def model_alias(self) -> str | None:
+        """The configured model name for new turns in this session."""
+        return self._model_alias
 
     @property
     def skills(self) -> SkillCatalog:
@@ -1937,10 +1946,6 @@ class Session:
             )
         return UNLIMITED
 
-    @property
-    def approval_review_enabled(self) -> bool:
-        return self._approval_reviewer is not None
-
     def _review_candidate(self, turn_id: str) -> tuple[int, Item] | None:
         pause = self._store.snapshot(lambda conn: current_pause(read_approval_pause_tx(conn, turn_id)))
         if pause is None or self._permissions.mode != "on-request":
@@ -2002,17 +2007,23 @@ class Session:
         reviewer = self._approval_reviewer
         assert reviewer is not None
 
-        def review_snapshot(conn: Connection) -> tuple[Item | None, list[Item], bool, list[Item]]:
+        def review_snapshot(conn: Connection) -> tuple[Item | None, list[Item], list[Item]]:
             return (
                 first_approval_decision_tx(conn, turn_id, request.seq),
                 read_approval_reviews_tx(conn, turn_id, request.seq),
-                approval_review_limit_reached_tx(conn, turn_id, 8),
                 read_thread_items_tx(conn, self._thread_id, turn_id=turn_id, kinds=(ItemKind.USER_MESSAGE,), limit=1),
             )
 
-        existing, prior, limit_reached, users = self._store.snapshot(review_snapshot)
+        existing, prior, users = self._store.snapshot(review_snapshot)
         if existing is not None:
             return True
+        # Old builds recorded an immediate handoff when they ran out of reviews.
+        # That event alone is not a model review of this request.
+        if prior:
+            first = prior[0].payload
+            if (first.get("phase") == "finished" and first.get("verdict") == "human"
+                    and first.get("reason") == "Automatic review limit reached for this turn."):
+                prior = prior[1:]
         if any(item.payload.get("phase") == "finished" for item in prior):
             return False
 
@@ -2066,8 +2077,6 @@ class Session:
 
         if prior:
             return finish(ApprovalReviewResult("human", "Automatic review was interrupted."))
-        if limit_reached:
-            return finish(ApprovalReviewResult("human", "Automatic review limit reached for this turn."))
 
         user = users[0] if users else None
         user_text = user.payload.get("text") if user is not None else None
@@ -2136,7 +2145,51 @@ class Session:
                 return False
             return decided
 
-        task = asyncio.create_task(reviewer.review(scope))
+        budget = BudgetTracker(
+            store=self._store, thread_id=self._thread_id, turn_id=turn_id,
+            root_limits=self.turn_budget_limits(turn_id), unit_costs=self._unit_costs,
+            measure_input=self._measure_budget_input, approval_review=True,
+            review_unit_costs=reviewer.unit_costs if isinstance(reviewer, ModelApprovalReviewer) else None,
+        )
+
+        def authorize_dispatch(conn: Connection) -> None:
+            current = read_approval_pause_tx(conn, turn_id)
+            if (
+                current_pause(current) != (pause_seq, (request,))
+                or decision_for_request(current, request.seq) is not None
+                or self._permission_mode_epoch != mode_epoch
+                or request.payload.get("policy_revision") != self._permissions.policy.revision
+                or has_approval_steering_tx(conn, self._thread_id, turn_id, authorization_seq)
+            ):
+                raise PermissionError("Automatic approval conditions changed before review.")
+
+        async def run_review() -> ApprovalReviewResult:
+            claim_id: str | None = None
+
+            def reserve(wire: WireRequest | None) -> None:
+                nonlocal claim_id
+                self._refresh_permissions(preserve_ceilings=True)
+                claim_id = budget.start_model(wire, authorize_dispatch=authorize_dispatch)
+
+            try:
+                if isinstance(reviewer, ModelApprovalReviewer):
+                    reviewed = await reviewer.review(scope, before_dispatch=reserve)
+                else:
+                    reserve(None)
+                    reviewed = await reviewer.review(scope)
+                if claim_id is not None and reviewed.usage is not None:
+                    budget.settle_model(claim_id, reviewed.usage, ())
+                    claim_id = None
+                return reviewed
+            except ModelDispatchRefusedError as exc:
+                return ApprovalReviewResult("human", f"Automatic review budget denied: {exc.dimension or exc.reason}.")
+            except PermissionError:
+                return ApprovalReviewResult("human", "Automatic approval conditions changed before review.")
+            finally:
+                if claim_id is not None:
+                    budget.fail_model(claim_id)
+
+        task = asyncio.create_task(run_review())
         try:
             while not task.done():
                 await asyncio.wait((task,), timeout=0.1)

@@ -133,8 +133,17 @@ case ":$PATH:" in
         fi
         ;;
 esac
-printf '\n在你的项目目录中执行：\n  %s setup\n  %s chat\n' "$command_name" "$command_name"
-printf '\n默认连接 DeepSeek，首次配置时输入你自己的 API Key。\n'
-if [ "$system" = linux ] && { [ ! -x /usr/bin/bwrap ] || ! ldconfig -p 2>/dev/null | grep -q libseccomp.so.2; }; then
-    printf '\nLinux 命令沙箱需要 Bubblewrap 和 libseccomp；请按项目 Ubuntu 部署说明准备系统后端。\n'
+printf '\n此发行版的配置说明：%s/blob/%s/README.md\n' "$repository" "$tag"
+if "$launcher" models set-default --help >/dev/null 2>&1; then
+    printf '\n将示例 URL、模型 ID 和容量替换为服务商的配置，在项目目录中执行：\n'
+    printf '  %s models add work --provider openai-compatible \\\n' "$command_name"
+    printf '    --base-url https://your-provider.example/v1 --remote-model-id YOUR_MODEL \\\n'
+    printf '    --api-key-env WORK_MODEL_API_KEY --context-window 65536 --max-output 4096\n'
+    printf '  %s models login work\n  %s models set-default work\n  %s chat\n' \
+        "$command_name" "$command_name" "$command_name"
+    if [ "$system" = linux ]; then
+        printf '\n需要子进程沙箱的调用在 Linux 上返回 sandbox_unavailable。当前沙箱后端为 macOS Seatbelt。\n'
+    fi
+else
+    printf '\n查看已安装版本支持的命令：\n  %s --help\n' "$command_name"
 fi

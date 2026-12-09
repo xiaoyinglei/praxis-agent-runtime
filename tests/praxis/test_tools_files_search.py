@@ -495,6 +495,17 @@ def test_list_files_rejects_escape_paths(tmp_path: Path) -> None:
         tool.resolve_use({"path": "../outside"})
 
 
+def test_read_target_retains_requested_path_and_canonical_target(workspace: Path) -> None:
+    canonical = workspace / "document.txt"
+    canonical.write_text("fixture", encoding="utf-8")
+    alias = workspace / "alias.txt"
+    alias.symlink_to(canonical)
+
+    target, = create_read_tool(workspace).resolve_use({"path": alias.name}).targets
+    assert target.value == str(canonical.resolve())
+    assert target.policy_paths() == (str(workspace.resolve() / alias.name), str(canonical.resolve()))
+
+
 def test_list_files_policy_and_resolve_use(tmp_path: Path) -> None:
     workspace = tmp_path / "ws"
     workspace.mkdir()

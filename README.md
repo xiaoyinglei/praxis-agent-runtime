@@ -10,7 +10,7 @@
 
 ```bash
 uv build --wheel
-uv tool install ./dist/praxis_agent-0.1.1-py3-none-any.whl
+uv tool install ./dist/praxis_agent-0.1.2-py3-none-any.whl
 
 cd /path/to/project
 agent models add work --provider openai-compatible \
