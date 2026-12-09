@@ -57,7 +57,8 @@ cat > "$contents/Info.plist" <<PLIST
 </dict></plist>
 PLIST
 /usr/bin/codesign --force --sign - "$app"
-/usr/bin/codesign --verify "$app"
+"$resources/praxis/bin/agent" --help >/dev/null
+/usr/bin/codesign --verify --strict "$app"
 release="$here/Release/Praxis Workbench.app"
 previous="$here/.build/Previous Praxis Workbench.app"
 saved="$staging/Previous Praxis Workbench.app"

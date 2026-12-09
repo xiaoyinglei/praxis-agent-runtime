@@ -685,7 +685,7 @@ def test_worker_isolated_env_and_flags(tmp_path: Path, monkeypatch: pytest.Monke
     # S-1:已编译沙箱前缀在真实命令之前(fake spec 用 identity `env` 前缀)。
     assert args[0] == "/usr/bin/env"
     assert args[1] == sys.executable
-    assert args[2:4] == ("-I", "-c")
+    assert args[2:5] == ("-I", "-B", "-c")
     env = captured["kwargs"]["env"]
     # child_env 唯一构造:固定 PATH、HOME/TMPDIR 指向 scratch,不继承宿主 env。
     assert "PYTHONPATH" not in env

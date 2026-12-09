@@ -245,7 +245,7 @@ class GitPublication:
     @staticmethod
     async def _git(cwd: Path, env: dict[str, str], *args: str) -> bool:
         process = await asyncio.create_subprocess_exec(
-            sys.executable, "-I", "-S", str(_GIT_OWNER), env["HOME"], "git", *args,
+            sys.executable, "-I", "-S", "-B", str(_GIT_OWNER), env["HOME"], "git", *args,
             cwd=cwd, env=env, start_new_session=True,
             stdin=asyncio.subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )

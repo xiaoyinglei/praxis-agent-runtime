@@ -12,7 +12,7 @@
 - rg 只从 ``ripgrep-bin`` 发行包里定位(``importlib.metadata``),绝不 PATH 查找;
   拿不到 → ``search_backend_unavailable``(结果,不是异常);
 - S-1:``search_text`` 声明 ``EXECUTE_PROCESS``,worker 与 bash 同一姿态走管道
-  编译出的沙箱:``[*sandbox.argv_prefix, sys.executable, -I, -c <bootstrap>]``,
+  编译出的沙箱:``[*sandbox.argv_prefix, sys.executable, -I, -B, -c <bootstrap>]``,
   环境由 ``child_env`` 唯一构造(HOME/TMPDIR 指向 scratch)、``cwd="/"``、
   ``start_new_session=True``;取消/超时走 ``process`` 原语的整组
   SIGTERM → 有界宽限 → SIGKILL(与 bash 同一份纪律)。**没有可用沙箱后端时
@@ -275,6 +275,7 @@ def create_search_text_tool(workspace: Path) -> Tool:
             *spec.argv_prefix,
             sys.executable,
             "-I",
+            "-B",
             "-c",
             _bootstrap(),
             stdin=asyncio.subprocess.PIPE,

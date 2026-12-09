@@ -136,7 +136,7 @@ def launch_host(
     paths: HostPaths, workspace: Path, *, model: str | None, scripted: Path | None, scripted_delay: float,
     enable_memory: bool = False,
 ) -> dict[str, object]:
-    args = [sys.executable, "-m", "praxis.interfaces.host", "--workspace", str(workspace.resolve()),
+    args = [sys.executable, "-B", "-m", "praxis.interfaces.host", "--workspace", str(workspace.resolve()),
             "--db-path", str(paths.db), "--generation", uuid4().hex]
     if model is not None:
         args.extend(("--model", model))

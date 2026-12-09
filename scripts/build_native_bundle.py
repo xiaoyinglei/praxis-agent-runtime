@@ -79,7 +79,7 @@ def main() -> None:
         print("Installing locked dependencies into the bundled interpreter", flush=True)
         run("uv", "pip", "install", "--quiet", "--python", bundled_python, "--system", "--link-mode", "copy",
             "--only-binary", ":all:", "--require-hashes", "--requirements", str(requirements), cwd=root, env=env)
-        # Generated Python console scripts must survive moving the whole bundle.
+        # Console scripts must be relocatable and leave signed bundle resources intact.
         for entry in (runtime / "bin").iterdir():
             if entry.is_symlink() or not entry.is_file():
                 continue
@@ -95,14 +95,14 @@ def main() -> None:
                 if str(runtime) in "".join(lines[:5]):
                     raise ValueError(f"Unrecognized non-relocatable entrypoint: {entry.name}")
                 continue
-            entry.write_text('#!/bin/sh\n\'\'\'exec\' "$(dirname -- "$0")/python3" "$0" "$@"\n\' \'\'\'\n' + body)
+            entry.write_text('#!/bin/sh\n\'\'\'exec\' "$(dirname -- "$0")/python3" -B "$0" "$@"\n\' \'\'\'\n' + body)
         bin_dir = bundle / "bin"
         bin_dir.mkdir()
         launcher = bin_dir / "agent"
         launcher.write_text(
             '#!/bin/sh\nset -eu\n'
             'root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)\n'
-            'exec "$root/python/bin/python3" -I -m praxis.interfaces.cli "$@"\n'
+            'exec "$root/python/bin/python3" -I -B -m praxis.interfaces.cli "$@"\n'
         )
         launcher.chmod(0o755)
         (bundle / "VERSION").write_text(version + "\n")

@@ -1,6 +1,6 @@
 """search_text 的可取消 worker:授权范围内的有界读取 + ripgrep 匹配(Task 11)。
 
-由 ``search.py`` 用 ``[*sandbox.argv_prefix, sys.executable, -I, -c <code-string>]``
+由 ``search.py`` 用 ``[*sandbox.argv_prefix, sys.executable, -I, -B, -c <code-string>]``
 启动(``start_new_session=True``、``child_env`` 最小环境、``cwd="/"``)。
 只有不可变权限快照、私有目录列表与请求跨进程边界;不使用 shell、不做 PATH
 查找、不读用户 ripgrep 配置、不用 Python 正则求值(rg 的正则是公开契约)。

@@ -574,7 +574,7 @@ async def registered_process(
         os.set_blocking(ready_r.fileno(), False)
         pass_fds = tuple(stream.fileno() for stream in (request, launch_r, retain_r, ready_w))
         proc = await asyncio.create_subprocess_exec(
-            TRUSTED_PYTHON, "-I", "-S", "-c", _GROUP_BOOTSTRAP, *map(str, pass_fds),
+            TRUSTED_PYTHON, "-I", "-S", "-B", "-c", _GROUP_BOOTSTRAP, *map(str, pass_fds),
             cwd=str(cwd), env=env, stdin=stdin, stdout=asyncio.subprocess.PIPE, stderr=stderr,
             start_new_session=True, pass_fds=pass_fds,
         )

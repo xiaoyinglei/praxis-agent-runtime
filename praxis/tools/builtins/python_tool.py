@@ -4,7 +4,7 @@
 - 输入 ``code``(1..100_000) XOR ``script_path``(1..4096),二选一;
   ``working_dir`` 默认 "."、必须工作区内已存在目录;``timeout_seconds``
   默认 120、0 < x <= 600(**不接受 null**);
-- 执行 ``[*spec.argv_prefix, sys.executable, "-I", <脚本路径>]``:``-I``
+- 执行 ``[*spec.argv_prefix, sys.executable, "-I", "-B", <脚本路径>]``:``-I``
   隔离宿主 ``PYTHONPATH``/sitecustomize(与 search worker 同纪律);
   ``cwd=working_dir``、``start_new_session=True``;超时/取消对整组
   SIGTERM → 宽限 → SIGKILL(只组合 ``process.py`` 公开原语);
@@ -434,7 +434,7 @@ def create_run_python_tool(
                     message=f"script_path is not a file inside the workspace: {script}",
                 )
         prefix = spec.argv_prefix if spec is not None else ()
-        argv = (*prefix, sys.executable, "-I", str(script))
+        argv = (*prefix, sys.executable, "-I", "-B", str(script))
         env = child_env(scratch, execution_workspace)
         scratch_handed_off = False
 
