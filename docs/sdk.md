@@ -5,9 +5,11 @@ SDK 的公开入口位于 `praxis`。带执行能力的 Session 需要异步生�
 | 操作 | CLI | Python |
 | --- | --- | --- |
 | 提交新请求 | `agent run "任务" --thread csv` | `await session.submit("任务")` |
-| 查看 Turn | `agent status TURN_ID` | `controls.result(turn_id)` |
+| 查看 Turn 并比较已验收版本 | `agent status TURN_ID` | `controls.result(turn_id, compare_workspace=True)` |
 | 回放条目 | `agent log --thread csv --after-seq 0` | `controls.items(after_seq=0)` |
 | 恢复中断 | `agent resume TURN_ID --confirm` | `await session.resume(turn_id, confirm=True)` |
+| 解决一次文件冲突 | `agent resume TURN_ID --resolve ID=keep_current` | `await session.resume(turn_id, resolutions={key: "keep_current"})` |
+| 只读检查执行日志 | `agent verify --db-path DB` | `with open_reader(db_path=path) as reader: report = reader.verify()` |
 | 写入取消请求 | `agent cancel TURN_ID` | `controls.request_cancel(turn_id)` |
 
 ## 提交任务
@@ -35,7 +37,30 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
-`open_session` 可显式传入 `model`、`policy` 或自定义 `db_path`。同一 Thread 的多次 `submit` 生成不同 Turn；Session 退出时会收尾当前进程的模型、MCP 和命令资源。
+`open_session` 可显式传入 `model`、`policy` 或自定义 `db_path`。同一 Thread 的多次 `submit` 生成不同 Turn。Session 退出时会收尾当前进程的模型、MCP 和命令资源。
+
+默认没有固定步数上限。创建会话时可用 `SessionOptions(budget=Limits(tokens=500000))` 单独限制模型用量。若指定 `Limits(steps=20)`，步数耗尽时 Turn 暂停，可用 `await session.resume(turn_id, extend={"steps": 10})` 追加预算。重开后继续使用同一份预算。
+
+下面的例子还要求工作区已在 `.praxis/delivery_checks.json` 登记名为 `test` 的检查。完成策略自动启用交付工具。[检查配置示例](guide.md#核对变更与交付)
+
+```python
+from pathlib import Path
+from praxis import CompletionPolicy, Limits, SessionOptions, open_session
+
+
+async def repair(workspace: Path) -> None:
+    options = SessionOptions(
+        budget=Limits(steps=20),
+        completion_policy=CompletionPolicy(local_checks=("test",)),
+        defer_extensions=True,
+    )
+    async with open_session(workspace, options=options) as session:
+        result = await session.submit("修复 CSV 解析并运行 test 检查")
+        print(result.turn_id, result.status, result.reason, result.verification)
+        print(result.verification_checks, result.verification_version, result.verification_proof_ids)
+```
+
+前台 `agent run --defer-extensions` 对应 `SessionOptions(defer_extensions=True)`。开启后，模型可先通过 `discover_tools` 列出获准的 MCP 名称，再按名称取得说明，下一次请求携带对应的完整定义。每次发现都要消耗工具步骤。默认直接展示可用扩展。
 
 ## 恢复与异常
 
@@ -54,13 +79,13 @@ async def recover(workspace: Path, turn_id: str) -> None:
 | 情况 | 调用方处理 |
 | --- | --- |
 | 等待审批 | 根据 `pending_approvals` 核对调用后传 `approval={"CALL_ID": "allow"}` 或 `"deny"` |
-| 等待对账 | 根据 `unknown_calls` 核对真实结果后传 `reconcile={"CALL_ID": "ok"}` 或 `"failed"` |
-| 预算耗尽 | 按 `budget_dimension` 增加对应预算 |
+| 等待对账 | 查看 `pending_resolutions` 中每项的 `resolution_id`、`path`、`state` 与 `actions`，核实后用 `resolutions` 提交对应动作 |
+| 预算耗尽 | 按 `budget_dimension` 指明的维度增加预算，例如 `await session.resume(turn_id, extend={"steps": 5})` |
 | 执行争用 | 捕获 `ConversationBusy`，读取当前 Turn 状态 |
 | 中断待确认 | 捕获 `ResumeNotConfirmed`，经操作者确认后续跑 |
 | 无效 Turn、决策或模型选择 | 处理 `ValueError` 或 `KeyError` 并在应用中显示具体错误 |
 
-恢复使用原 Turn 所在的工作区和数据库。若创建时用了独立 `db_path`，恢复和读取时也传相同路径。[Turn 结果定义](../praxis/core/turn.py)
+恢复使用原 Turn 的配置、工作区和数据库。传入 `resume_turn_id` 时省略 `options`。若创建时用了独立 `db_path`，恢复和读取时也传相同路径。票据过期时重新读取 `result` 核对当前动作。[Turn 结果定义](../praxis/core/results.py) · [对账动作](guide.md#执行查看和恢复)
 
 ## 回放和实时事件
 
@@ -78,4 +103,17 @@ def inspect(workspace: Path, turn_id: str, after_seq: int = 0) -> None:
             print(item.seq, item.turn_id, item.kind)
 ```
 
-`open_controls` 可用于独立进程读取已提交状态或发取消请求，无需初始化模型或 MCP。上例回放该 Thread 的条目，消费方可保存最后一次读取的序号。执行 Session 的 `subscribe()` 返回带 `asyncio.Queue` 的订阅对象，用于本进程界面刷新。队列满时会丢提示事件，重新连接时从 SQLite 序号补读。[订阅实现](../praxis/core/events.py)
+`open_controls` 打开时会尝试回收已中断的执行，可用于独立进程发取消请求。默认 `result` 只投影历史验收结论。传入 `compare_workspace=True` 会额外读取文件。此时 `workspace_matches_verification` 为 `True` 表示一致，`False` 表示有差异，`None` 表示尚未比较或缺少可比较的本地版本。
+
+只需查已有库时，使用 `open_reader`。它以只读方式打开现有 SQLite 库，找不到库会抛出 `FileNotFoundError`。
+
+```python
+from praxis import open_reader
+
+with open_reader(".") as reader:
+    print(reader.verify())
+    for item in reader.items("csv", after_seq=0):
+        print(item.seq, item.turn_id, item.kind)
+```
+
+执行 Session 的 `subscribe()` 返回带 `asyncio.Queue` 的订阅对象，用于本进程界面刷新。队列满时会丢提示事件，重新连接时从 SQLite 序号补读。[订阅实现](../praxis/core/events.py)

@@ -42,14 +42,15 @@ def read_checkpoint(value: JsonValue) -> WorkspaceCheckpoint | None:
     if (
         not isinstance(checkpoint_id, str)
         or not isinstance(tree, str)
-        or trigger not in ("pre_write", "rewind_anchor", "verification")
+        or trigger not in ("pre_write", "rewind_anchor", "verification", "turn_review")
         or not isinstance(origin_id, str)
         or not isinstance(protected, tuple)
         or not isinstance(unsupported, tuple)
     ):
         return None
     return WorkspaceCheckpoint(
-        checkpoint_id, tree, cast("Literal['pre_write', 'rewind_anchor', 'verification']", trigger), origin_id,
+        checkpoint_id, tree, cast("Literal['pre_write', 'rewind_anchor', 'verification', 'turn_review']", trigger),
+        origin_id,
         tuple(path for path in protected if isinstance(path, str)),
         tuple(path for path in unsupported if isinstance(path, str)),
     )
@@ -139,7 +140,7 @@ class RewindJournal:
 
     def owned_checkpoint(self, checkpoint_id: str) -> WorkspaceCheckpoint:
         for item in self.store.read_items(self.thread_id):
-            if item.kind in (ItemKind.TOOL_CALL, ItemKind.REWIND_INTENT):
+            if item.kind in (ItemKind.TOOL_CALL, ItemKind.REWIND_INTENT, ItemKind.TURN_REVIEW):
                 checkpoint = read_checkpoint(item.payload.get("checkpoint"))
                 if checkpoint is not None and checkpoint.checkpoint_id == checkpoint_id:
                     return self.checkpoints.get(checkpoint_id)

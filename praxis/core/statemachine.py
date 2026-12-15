@@ -98,6 +98,7 @@ def transition(
     reason: str,
     prepare: Callable[[Connection, Turn], None] | None = None,
     approval_request_seq: int | Callable[[Connection, Turn], int] | None = None,
+    budget_dimension: str | None = None,
 ) -> Turn:
     """Commit a legal transition with optional evidence, then publish its event.
 
@@ -114,7 +115,9 @@ def transition(
         if prepare is not None:
             prepare(conn, old)
         request_seq = approval_request_seq(conn, old) if callable(approval_request_seq) else approval_request_seq
-        updated = write_status_tx(conn, old, to.value, reason=reason, approval_request_seq=request_seq)
+        updated = write_status_tx(
+            conn, old, to.value, reason=reason, approval_request_seq=request_seq, budget_dimension=budget_dimension,
+        )
         return old, updated
 
     old, updated = store.transact(_commit)

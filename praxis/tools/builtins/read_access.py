@@ -62,15 +62,25 @@ def permission_sources(
     workspace: Path,
     *,
     private_paths: tuple[str, ...] = (),
+    use_external_dirs: bool = False,
 ) -> tuple[ResolvedPolicy, ...]:
     """把权限快照解析为路径裁决来源(policy + ceilings + session/once 覆盖层)。
 
     ``private_paths`` 由调用方传 ``host_private_paths()``:与 ``decide`` 的
     path 裁决同一来源集合,私有目录在工作区内时也能被逐条目过滤(S-2)。
     """
-    return tuple(
-        resolve_policy(policy, workspace, private_paths=private_paths)
-        for policy in permission_declarations(permissions)
+    declarations = permission_declarations(permissions)
+    if not declarations:
+        return ()
+    return (
+        resolve_policy(
+            declarations[0], workspace, private_paths=private_paths,
+            external_read_dirs=permissions.external_read_dirs if permissions and use_external_dirs else (),
+        ),
+        *(
+            resolve_policy(policy, workspace, private_paths=private_paths)
+            for policy in declarations[1:]
+        ),
     )
 
 

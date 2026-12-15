@@ -162,10 +162,12 @@ class ResolvedPolicy:
     tools: tuple[ToolRule, ...] = ()
     network: NetworkPolicy = field(default_factory=NetworkPolicy)
     private_paths: tuple[str, ...] = ()
+    external_read_dirs: tuple[str, ...] = ()
 
 
 def resolve_policy(
     policy: PermissionPolicy, workspace: Path, *, private_paths: tuple[str, ...] = (),
+    external_read_dirs: tuple[str, ...] = (),
 ) -> ResolvedPolicy:
     """把声明策略落到具体工作区:workspace 本体授权 + 声明规则绝对化。
 
@@ -185,6 +187,7 @@ def resolve_policy(
         tools=policy.tools,
         network=policy.network,
         private_paths=tuple(private_paths),
+        external_read_dirs=external_read_dirs,
     )
 
 
@@ -216,6 +219,7 @@ def overlay_policy(rules: Iterable[PolicyRule]) -> PermissionPolicy:
 
 def path_reason(
     policy: ResolvedPolicy, path: str | Path, *, write: bool = False, resolve_links: bool = True,
+    allow_external_write: bool = False,
 ) -> str:
     """可执行的拒绝理由;""=已授权。移植旧的双候选语义。
 
@@ -235,6 +239,10 @@ def path_reason(
             return "path is under a private path"
         matching = [rule for rule in policy.filesystem if _under_path(candidate, Path(rule.path))]
         if not matching:
+            if write and allow_external_write:
+                continue
+            if not write and any(_under_path(candidate, Path(root)) for root in policy.external_read_dirs):
+                continue
             prefix = "symlink target" if candidate != lexical else "path"
             return f"{prefix} is outside permitted paths"
         # 最具体(parts 数)优先;同一路径同时被 read 与 write 规则覆盖时按 access 序取严。

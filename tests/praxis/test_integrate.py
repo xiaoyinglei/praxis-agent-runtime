@@ -398,6 +398,7 @@ def test_inspect_end_to_end_then_apply_with_explicit_approval(repo: Path) -> Non
         # R-T8-1:子经**生产 write 工具**改自身 worktree(子工具按子根重构)。
         marked = {
             "[edit-child]": [
+                _resp("", (("base", "read", {"path": "a.txt"}),)),
                 _resp("", (("ew1", "write", {"path": "a.txt", "content": "child-a\n"}),)),
                 _resp("", (("ew2", "write", {"path": "new.txt", "content": "new\n"}),)),
                 _resp("child done"),
@@ -421,7 +422,8 @@ def test_inspect_end_to_end_then_apply_with_explicit_approval(repo: Path) -> Non
                 for item in session.store.read_turn_items(str(allocation["child_root_turn_id"]))
                 if item.kind == ItemKind.TOOL_RESULT
             ]
-            assert [p["status"] for p in child_results] == ["ok", "ok"]
+            assert [p["tool_name"] for p in child_results] == ["read", "write", "write"]
+            assert [p["status"] for p in child_results] == ["ok", "ok", "ok"]
             assert (child_ws / "a.txt").read_text(encoding="utf-8") == "child-a\n"
             assert (child_ws / "new.txt").read_text(encoding="utf-8") == "new\n"
             _rescript(session, [_integrate_frame("inspect"), _integrate_frame("apply"), _resp("parent done")])
@@ -696,6 +698,7 @@ def test_write_child_production_tools_edit_own_worktree(repo: Path) -> None:
         # 父不 submit;剧本只被子 Session 消费(适配器继承父,公开构造)。
         adapter = ScriptedAdapter(
             [
+                _resp("", (("base", "read", {"path": "a.txt"}),)),
                 _resp("", (("cw1", "write", {"path": "a.txt", "content": "child-a\n"}),)),
                 _resp("", (("cb1", "bash", {"command": "printf 'child-b\\n' > b.txt"}),)),
                 _resp("", (("cp1", "apply_patch", {"patch": patch_text}),)),
@@ -723,7 +726,8 @@ def test_write_child_production_tools_edit_own_worktree(repo: Path) -> None:
                 for item in child.store.read_turn_items(result.turn_id)
                 if item.kind == ItemKind.TOOL_RESULT
             ]
-            write, bash, patch = payloads
+            baseline, write, bash, patch = payloads
+            assert (baseline["tool_name"], baseline["status"]) == ("read", "ok")
             assert write["status"] == patch["status"] == "ok"
             assert (ws / "a.txt").read_text(encoding="utf-8") == "child-a\n"
             expected_paths = ["a.txt", "patched.txt"]

@@ -211,11 +211,8 @@ def _attempt_charge(items: Sequence[Item]) -> tuple[UsageFacts, frozenset[str]]:
 def fold_turn_facts(items: Sequence[Item], *, unit_costs: CostMicros | None) -> UsageFacts:
     """把一个 turn 的 items 折叠成五维已用事实。
 
-    **steps 口径(控制器裁决 R-PF-4)**:``tool_calls`` 非空的 ``model_response``
-    条数(声明轮口径)。旧 ``core/turn.py`` 在"一轮请求+全部工具完成后"
-    ``state.steps += 1``;resume 重放轮没有新的 ``model_response`` 事实,由
-    ``run_turn`` 进程内自增补计——两者相加与旧"每次运行总自增量"逐值一致(T3
-    消费面)。
+    **steps 口径** 由持久化声明、已结算模型额度及完成反馈计算。
+    恢复已有调用不创建新声明，不会因重开重复计步。
 
     **web 保守面**:web ``tool_call`` 已落库(= reserve-before-IO:dispatch 前
     写入),但其声明窗口没有配对 ``tool_result`` ⇒ dispatch 后中断,保守记 1
@@ -1051,15 +1048,22 @@ class BudgetTracker:
                 ),
             )
 
-    def _commit_model_receipt(self, claim_id: str, batch: Sequence[ItemEntry]) -> list[AppendedItem]:
+    def _commit_model_receipt(
+        self, claim_id: str, batch: Sequence[ItemEntry], accept: Callable[[Connection], bool] | None = None,
+    ) -> list[AppendedItem]:
         def write(conn: Connection) -> list[AppendedItem]:
             settled = read_model_settlement_tx(conn, self._turn_id, claim_id)
-            return settled or append_items_tx(conn, self._thread_id, self._turn_id, batch)
+            if settled:
+                return settled
+            # Even a discarded summary consumed provider usage. Keep its final settlement.
+            selected = batch if accept is None or accept(conn) else batch[-1:]
+            return append_items_tx(conn, self._thread_id, self._turn_id, selected)
 
         return self._store.transact(write)
 
     def settle_model(
-        self, claim_id: str | None, usage: Usage, entries: Sequence[ItemEntry],
+        self, claim_id: str | None, usage: Usage, entries: Sequence[ItemEntry], *,
+        accept: Callable[[Connection], bool] | None = None,
     ) -> list[AppendedItem]:
         """Append the result and settlement atomically; keep a cap for missing usage."""
         batch = list(entries)
@@ -1071,15 +1075,18 @@ class BudgetTracker:
                                cost_micros=estimate_cost(usage, self._request_unit_costs)
                                if self._request_unit_costs else 0)
             batch.append(ItemEntry(ItemKind.MODEL_BUDGET_SETTLED, receipt))
-            return self._commit_model_receipt(claim_id, batch)
+            return self._commit_model_receipt(claim_id, batch, accept)
         if not batch:
             return []
-        if self._unit_costs is None or self._unit_costs.is_zero:
-            return self._store.append_items(self._thread_id, self._turn_id, batch)
         unit_costs = self._unit_costs
+        if accept is None and (unit_costs is None or unit_costs.is_zero):
+            return self._store.append_items(self._thread_id, self._turn_id, batch)
 
         def write(conn: Connection) -> list[AppendedItem]:
-            register_budget_tariff_tx(conn, self._thread_id, self._turn_id, unit_costs)
+            if accept is not None and not accept(conn):
+                return []
+            if unit_costs is not None and not unit_costs.is_zero:
+                register_budget_tariff_tx(conn, self._thread_id, self._turn_id, unit_costs)
             return append_items_tx(conn, self._thread_id, self._turn_id, batch)
 
         return self._store.transact(write)

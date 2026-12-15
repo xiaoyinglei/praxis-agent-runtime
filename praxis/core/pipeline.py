@@ -78,7 +78,9 @@ from praxis.core.budget import WEB_DISPATCH_ACCOUNTING, WEB_REQUEST_BUDGET_EXCEE
 from praxis.core.checkpoints import checkpoint_payload
 from praxis.core.compensation import settlement_outcome
 from praxis.core.events import EventBus
+from praxis.core.instructions import instruction_scopes, project_instructions
 from praxis.core.locks import WorkspaceWriteLock
+from praxis.core.request import same_tool
 from praxis.core.statemachine import TurnStatus, transition
 from praxis.protocol.budget_facts import BROWSER_TOOL_NAMES
 from praxis.protocol.events import ApprovalRequested, ToolFinished, ToolStarted
@@ -828,6 +830,35 @@ async def execute_batch(
                 await _drain_task(monitor)
 
 
+def _request_changed(
+    ctx: ExecCtx, call: ToolCall, tool: Tool, use: ResolvedUse,
+) -> ToolResult | None:
+    basis = call.request_basis
+    if basis is None:
+        return None
+    scopes = instruction_scopes(ctx.workspace, use)
+    _, current = project_instructions(ctx.workspace, ctx.tools.get("read"), ctx.permissions, scopes)
+    published = basis.get("instructions")
+    seen = basis.get("through_seq")
+    if (same_tool(basis, tool) and isinstance(published, Mapping)
+            and {key: value for key, value in published.items() if key in scopes} == current
+            and type(seen) is int and not ctx.store.snapshot(
+                lambda conn: has_approval_steering_tx(conn, ctx.thread_id, ctx.turn_id, seen),
+            )):
+        return None
+    status, _ = settlement_outcome(call.retry_of is not None, text_for="interrupted")
+    result = ToolResult(
+        call.tool_call_id, call.tool_name,
+        (_text_block("Request changed. Review current instructions, input and tool definitions before retrying."),),
+        status=status, metadata={"reason": "request_changed", "instruction_scopes": tuple(current)},
+    )
+    _append_result_item(
+        ctx, result, window_seq=call.window_seq,
+        dispatch_item_id=call.retry_of.item_id if call.retry_of else None,
+    )
+    return result
+
+
 async def execute(
     call: ToolCall, ctx: ExecCtx, *, admission: _BatchAdmission | None = None,
 ) -> ToolResult:
@@ -838,7 +869,7 @@ async def execute(
             call, status=ResultStatus.ERROR, error_code="unknown_tool",
             message=f"unknown tool: {call.tool_name}",
         )
-        _append_result_item(ctx, result)
+        _append_result_item(ctx, result, window_seq=call.window_seq)
         return result
 
     try:
@@ -859,7 +890,7 @@ async def execute(
             call, status=ResultStatus.ERROR, error_code="invalid_input",
             message=message,
         )
-        _append_result_item(ctx, result)
+        _append_result_item(ctx, result, window_seq=call.window_seq)
         return result
 
     shared = admission if admission is not None and _supports_shared_execution(ctx, tool, use) else None
@@ -884,6 +915,9 @@ async def execute(
         ctx = _refresh_permissions(ctx)
     except (OSError, ValueError) as exc:
         return _record_error(ctx, call, "permission_denied", str(exc), status=ResultStatus.DENIED)
+    if call.request_basis and permission.tool_visible(tool, ctx.permissions):
+        if stale := _request_changed(ctx, call, tool, use):
+            return stale
     bound, invalidation = _approval_state(ctx, call, tool, use, state)
     decisions: tuple[HookDecision, ...] | None = None
     if ctx.hooks is not None and invalidation is None:
@@ -1082,7 +1116,7 @@ def _record_error(
     ctx: ExecCtx, call: ToolCall, code: str, message: str, *, status: ResultStatus = ResultStatus.ERROR,
 ) -> ToolResult:
     result = _error_result(call, status=status, error_code=code, message=message)
-    _append_result_item(ctx, result)
+    _append_result_item(ctx, result, window_seq=call.window_seq)
     return result
 
 
@@ -1109,7 +1143,7 @@ async def _dispatch(
             call, status=ResultStatus.DENIED, error_code="permission_denied",
             message=f"floor: {floor_hit}",
         )
-        _append_result_item(ctx, result)
+        _append_result_item(ctx, result, window_seq=call.window_seq)
         return result
 
     # 沙箱编译先于 tool_call item:拒绝即结果(ERROR/sandbox_refused),未 dispatch。
@@ -1125,7 +1159,7 @@ async def _dispatch(
             result = _error_result(
                 call, status=ResultStatus.ERROR, error_code="sandbox_refused", message=exc.reason,
             )
-            _append_result_item(ctx, result)
+            _append_result_item(ctx, result, window_seq=call.window_seq)
             return result
 
     finalize_failure: str | None = None
@@ -1137,12 +1171,43 @@ async def _dispatch(
 
     try:
         entry = _call_entry(call, tool, use, args, digest)
+        intent = None
+        if tool.prepare_write is not None and write_fd is not None:
+            try:
+                intent = tool.prepare_write(args, use, write_fd)
+            except (OSError, ValueError) as exc:
+                return _record_error(ctx, call, "write_conflict", str(exc))
+        prior = call.retry_of
+        if prior is not None:
+            if (
+                intent is None or intent != prior.payload.get("recovery")
+                or digest != prior.payload.get("args_digest") or prior.turn_id != ctx.turn_id
+                or prior.payload.get("source") != tool.source.value
+                or prior.payload.get("tool_name") != call.tool_name
+                or prior.payload.get("window_seq") != call.window_seq
+                or prior.payload.get("call_id") != call.tool_call_id
+                or state.declaration is None or state.declaration.dispatch_item_id != prior.item_id
+            ):
+                result = _error_result(
+                    call, status=ResultStatus.OUTCOME_UNKNOWN, error_code="write_conflict",
+                    message="original write conditions changed, verify the current file before continuing",
+                )
+                _append_result_item(ctx, result, window_seq=call.window_seq, dispatch_item_id=prior.item_id)
+                return result
+            entry = replace(entry, payload={**entry.payload, "retry_of": prior.item_id})
+        if intent is not None:
+            entry = replace(entry, payload={**entry.payload, "recovery": intent})
+        entry = replace(entry, payload={**entry.payload, "workspace_writable": write_fd is not None})
         if checkpoint is not None:
             entry = replace(entry, payload={**entry.payload, "checkpoint": checkpoint_payload(checkpoint)})
         if ctx.refresh_permissions is not None and _refresh_permissions(ctx).permissions != ctx.permissions:
             return _record_error(
                 ctx, call, "permission_denied", "permissions changed before dispatch", status=ResultStatus.DENIED,
             )
+        # A hook, writer lease or checkpoint may have yielded since the initial check.
+        if write_fd is not None or ctx.hooks is not None:
+            if stale := _request_changed(ctx, call, tool, use):
+                return stale
         active_skills: dict[str, str | None] = {}
         preimages: dict[str, tuple[str, int]] | None = None
         bound = state.approval
@@ -1154,6 +1219,10 @@ async def _dispatch(
             current = tool_state_tx(conn, ctx.turn_id, ctx.thread_id, call)
             if refusal := _cancelled_call(current, call):
                 raise _ToolDispatchCancelledError(refusal)
+            if call.request_basis is not None:
+                seen = call.request_basis.get("through_seq")
+                if type(seen) is not int or has_approval_steering_tx(conn, ctx.thread_id, ctx.turn_id, seen):
+                    raise _ApprovalAuthorizationChangedError
             if current.approval != bound or current.approval_stale != state.approval_stale:
                 raise _ApprovalAuthorizationChangedError
             if bound is not None and bound.payload.get("source") == "model":
@@ -1161,7 +1230,9 @@ async def _dispatch(
                 if type(cursor) is not int or has_approval_steering_tx(conn, ctx.thread_id, ctx.turn_id, cursor):
                     raise _ApprovalAuthorizationChangedError
             active_skills = read_active_skills_tx(conn, ctx.turn_id)
-            if ctx.delivery_enabled:
+            if ctx.delivery_enabled or (
+                tool.source == "builtin" and (tool.definition.name == "read" or intent is not None)
+            ):
                 preimages = read_preimages_tx(
                     conn, ctx.turn_id, tuple(target.value for target in use.targets if target.kind == "path"),
                 )
@@ -1187,7 +1258,7 @@ async def _dispatch(
                     message=(f"this turn's {web_admission.dimension} budget is exhausted"
                              if web_admission.dimension is not None else "web budget changed during admission"),
                 )
-                _append_result_item(ctx, result)
+                _append_result_item(ctx, result, window_seq=call.window_seq)
                 return result
         else:
             def commit(conn: Connection) -> str:
@@ -1198,7 +1269,23 @@ async def _dispatch(
         ctx.bus.emit(
             ToolStarted(turn_id=ctx.turn_id, call_id=call.tool_call_id, tool_name=tool.definition.name)
         )
+        def begin_write() -> None:
+            # This commit precedes any filesystem effect of a conditional dispatch.
+            if dispatch_item_id is None:
+                raise RuntimeError("missing write dispatch")
+            ctx.store.append_items(ctx.thread_id, ctx.turn_id, [
+                ItemEntry(ItemKind.WRITE_STARTED, {"dispatch_item_id": dispatch_item_id}),
+            ])
+
+        def record_staged(version: tuple[int, ...]) -> None:
+            ctx.store.append_items(ctx.thread_id, ctx.turn_id, [
+                ItemEntry(ItemKind.WRITE_PREPARED, {"dispatch_item_id": dispatch_item_id, "version": version}),
+            ])
+
         exec_context = ToolExecContext(
+                write_intent=intent,
+                record_staged=record_staged if intent is not None else None,
+                begin_write=begin_write if intent is not None else None,
                 sandbox=spec,
                 permissions=ctx.permissions,
                 active_skill_ids=frozenset(active_skills),
@@ -1226,6 +1313,8 @@ async def _dispatch(
         refusal = _cancel_refusal(ctx, current, call)
         if refusal is not None:
             return refusal
+        if stale := _request_changed(ctx, call, tool, use):
+            return stale
         return _record_refusal(
             ctx, call, tool, use, args, digest,
             Decision.ask("approval invalidated because user instructions changed"), True,

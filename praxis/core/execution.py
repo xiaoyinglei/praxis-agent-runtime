@@ -41,6 +41,17 @@ def _directory(value: JsonValue, field: str) -> Path:
     return path.resolve(strict=True)
 
 
+def workspace_identity(path: Path) -> dict[str, JsonValue]:
+    """Pin new turns to a directory, including those backed by an external database."""
+    info = path.stat(follow_symlinks=False)
+    return {"device": info.st_dev, "inode": info.st_ino}
+
+
+def _check_identity(binding: Mapping[str, JsonValue], path: Path) -> None:
+    if "workspace_identity" in binding and binding["workspace_identity"] != workspace_identity(path):
+        raise ValueError("execution workspace has been replaced")
+
+
 def standard_database_workspace(db_path: Path) -> Path | None:
     if db_path.name == "praxis.sqlite" and db_path.parent.name == ".praxis":
         return db_path.parent.parent
@@ -87,6 +98,7 @@ def _resolve(conn: Connection, turn: Turn, db_path: Path, ancestors: frozenset[s
             root = _directory(str(db_workspace), "legacy root workspace")
         else:
             raise ValueError(f"legacy custom database {db_path} has no verified root workspace")
+        _check_identity(binding, root)
         operator = binding.get("operator_tool")
         if operator is not None and not isinstance(operator, str):
             raise ValueError("malformed operator turn binding")
@@ -140,6 +152,7 @@ def _resolve(conn: Connection, turn: Turn, db_path: Path, ancestors: frozenset[s
         ):
             raise ValueError("child assembly disagrees with the allocation workspace")
 
+    _check_identity(binding, child_workspace)
     parent_location = _resolve(conn, parent, db_path, ancestors | {turn.turn_id})
     if assembly is not None and parent_location.workspace != Path(assembly.parent_workspace):
         raise ValueError("child assembly disagrees with the parent execution workspace")

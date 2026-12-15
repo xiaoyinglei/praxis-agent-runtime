@@ -90,7 +90,15 @@ def test_distinct_threads_serialize_real_writes_by_workspace(tmp_path: Path) -> 
         _finish(first)
         _finish(contenders[0])
         assert _tool_result(store.read_items("first"), "write")["status"] == "ok"
-        assert _tool_result(store.read_items("second"), "write")["status"] == "ok"
+        # A lease serializes writers. It does not authorize replacing another thread's new file.
+        refusal = _tool_result(store.read_items("second"), "write")
+        assert refusal["status"] == "error" and refusal["error_code"] == "baseline_required"
+        assert (workspace / "same.txt").read_text() == "first"
+        fresh = _tool_resp("read", "read", {"path": "same.txt"})
+        retry = _start_child(tmp_path, workspace, [fresh, *_write_reply("same.txt", "second")], "retry", "retry")
+        contenders.append(retry)
+        _finish(retry)
+        assert _tool_result(store.read_items("retry"), "write")["status"] == "ok"
         assert (workspace / "same.txt").read_text() == "second"
     finally:
         _cleanup(first, store)

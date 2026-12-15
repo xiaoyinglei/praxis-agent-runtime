@@ -5,9 +5,11 @@ from __future__ import annotations
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import asdict
 from pathlib import Path
-from typing import cast
+from typing import Literal, cast
 
+from praxis.core.checkpoints import read_checkpoint
 from praxis.protocol.agents import ROOT_WORKSPACE_KEY
+from praxis.protocol.call_history import call_history
 from praxis.protocol.delivery import (
     APPLY_BUNDLE_TOOL,
     COMMIT_CHANGES_TOOL,
@@ -35,11 +37,15 @@ _FILE_MUTATORS = ("write", "apply_patch", APPLY_BUNDLE_TOOL, "integrate_child_wo
 
 
 def dispatch_results(items: Sequence[Item]) -> Iterator[tuple[Item, Item, Mapping[str, JsonValue]]]:
+    history = call_history(items)
+    effective = {seq for seq, _ in history.results.values()}
     dispatched: dict[str, Item] = {}
     for item in items:
         if item.kind == ItemKind.TOOL_CALL and item.payload.get("source") == ToolSource.BUILTIN.value:
             dispatched[item.item_id] = item
         elif item.kind == ItemKind.TOOL_RESULT:
+            if (item.seq in history.owners or item.payload.get("window_seq") is not None) and item.seq not in effective:
+                continue
             dispatch_id = item.payload.get("dispatch_item_id")
             dispatch = dispatched.get(dispatch_id) if isinstance(dispatch_id, str) else None
             metadata = item.payload.get("metadata")
@@ -49,6 +55,79 @@ def dispatch_results(items: Sequence[Item]) -> Iterator[tuple[Item, Item, Mappin
             if any(item.payload.get(key) != dispatch.payload.get(key) for key in keys):
                 continue
             yield dispatch, item, metadata
+
+
+def _empty_command_bundle(
+    dispatch: Item, result: Item, metadata: Mapping[str, JsonValue], receipt: Item | None,
+) -> bool:
+    """A finished scratch checkout with an empty diff cannot own live files."""
+    if receipt is None or receipt.turn_id != dispatch.turn_id or not dispatch.seq < receipt.seq < result.seq:
+        return False
+    checkpoint = read_checkpoint(dispatch.payload.get("checkpoint"))
+    bundle = receipt.payload
+    digest = bundle.get("bundle_id")
+    return (
+        checkpoint is not None and checkpoint.trigger == "pre_write"
+        and bundle.get("checkpoint_id") == checkpoint.checkpoint_id
+        and bundle.get("session_id") == "cmd_" + dispatch.item_id
+        and bundle.get("source_bundle") is None
+        and isinstance(digest, str) and len(digest) == 64 and bundle.get("bundle_artifact") == f"artifact://{digest}"
+        and bundle.get("bundle_paths") == () and bundle.get("preimages") == {} and bundle.get("postimages") == {}
+        and bundle.get("diff_preview") == "" and bundle.get("diff_truncated") is False
+        and all(metadata.get(key) == value for key, value in bundle.items())
+        and result.payload.get("status") in (ResultStatus.OK, ResultStatus.ERROR)
+        and metadata.get("state") == "completed" and type(metadata.get("exit_code")) is int
+        and metadata.get("timed_out") is False and not metadata.get("bundle_collection_pending")
+    )
+
+
+def review_coverage(items: Sequence[Item]) -> Literal["exact", "partial", "unknown"]:
+    """Only verified, attributed receipts cover a write-capable dispatch."""
+    covered: set[str] = set()
+    receipts = {
+        session: item for item in items if item.kind == ItemKind.WORKSPACE_BUNDLE
+        and isinstance(session := item.payload.get("session_id"), str)
+    }
+    started = {i.payload.get("dispatch_item_id") for i in items if i.kind == ItemKind.WRITE_STARTED
+               and isinstance(i.payload.get("dispatch_item_id"), str)}
+    has_evidence = False
+    for dispatch, result, metadata in dispatch_results(items):
+        if dispatch.payload.get("tool_name") in ("bash", "run_python"):
+            if _empty_command_bundle(dispatch, result, metadata, receipts.get("cmd_" + dispatch.item_id)):
+                covered.add(dispatch.item_id)
+            continue
+        if dispatch.payload.get("tool_name") not in _FILE_MUTATORS:
+            continue
+        raw = metadata.get("file_changes")
+        edits = tuple(file_changes(metadata))
+        has_evidence |= bool(edits)
+        if (
+            result.payload.get("status") == ResultStatus.OK and isinstance(raw, tuple)
+            and metadata.get("coverage") in (None, "exact")
+            and len(raw) == len(edits) and (edits or metadata.get("coverage") == "exact")
+        ):
+            covered.add(dispatch.item_id)
+    for item in reversed(items):
+        if item.kind == ItemKind.TOOL_CALL and item.item_id in covered:
+            # Conditional retries supersede only dispatches that never began writing.
+            prior = item.payload.get("retry_of") if item.payload.get("tool_name") in _FILE_MUTATORS else None
+            if isinstance(prior, str) and prior not in started:
+                covered.add(prior)
+            continue
+        if item.kind != ItemKind.TOOL_CALL:
+            continue
+        if item.payload.get("source") == ToolSource.BUILTIN and item.payload.get("tool_name") == COMMIT_CHANGES_TOOL:
+            # The managed Git operation changes a ref, never the source files or index.
+            continue
+        effects = item.payload.get("effects")
+        effects = effects if isinstance(effects, tuple) else ()
+        writable = item.payload.get("workspace_writable")
+        if (
+            writable is True or "write_workspace" in effects or item.payload.get("source") == ToolSource.MCP
+            or (writable is not False and ("execute_process" in effects or "checkpoint" in item.payload))
+        ):
+            return "partial" if has_evidence else "unknown"
+    return "exact"
 
 
 def workspace_preimages(items: Sequence[Item]) -> dict[str, FileImage]:
@@ -75,8 +154,10 @@ def _git_image(image: FileImage | None) -> DeliveryFileVersion | None:
     return DeliveryFileVersion(image[0], "100755" if image[1] & 0o111 else "100644")
 
 
-def _attributed_changes(items: Sequence[Item], workspace: Path) -> tuple[DeliveryChange, ...]:
-    changes: dict[str, tuple[FileImage | None, FileImage | None]] = {}
+def attributed_file_edits(
+    items: Sequence[Item], workspace: Path,
+) -> dict[str, tuple[Item, FileImage | None, FileImage | None]]:
+    changes: dict[str, tuple[Item, FileImage | None, FileImage | None]] = {}
     for dispatch, _result, metadata in dispatch_results(items):
         if dispatch.payload.get("tool_name") not in _FILE_MUTATORS:
             continue
@@ -88,13 +169,18 @@ def _attributed_changes(items: Sequence[Item], workspace: Path) -> tuple[Deliver
             if not relative.parts or ".." in relative.parts:
                 raise DeliveryConflictError("invalid path in file evidence")
             name = relative.as_posix()
-            first_before, prior_after = changes.get(name, (before, before))
+            first_dispatch, first_before, prior_after = changes.get(name, (dispatch, before, before))
             if prior_after != before:
                 raise DeliveryConflictError(f"file changed between attributed edits: {name}")
-            changes[name] = first_before, after
+            changes[name] = first_dispatch, first_before, after
+    return changes
+
+
+def _attributed_changes(items: Sequence[Item], workspace: Path) -> tuple[DeliveryChange, ...]:
+    changes = attributed_file_edits(items, workspace)
     return tuple(
         DeliveryChange(path, _git_image(before), _git_image(after))
-        for path, (before, after) in sorted(changes.items())
+        for path, (_, before, after) in sorted(changes.items())
         if _git_image(before) != _git_image(after)
     )
 
@@ -139,7 +225,12 @@ class DeliveryJournal:
             )
         ):
             raise DeliveryConflictError("delivery source must be an attributed turn in this workspace and thread")
-        changes = _attributed_changes(self.store.read_turn_items(source_turn_id), self.workspace)
+        items = self.store.read_turn_items(source_turn_id)
+        if review_coverage(items) != "exact":
+            raise DeliveryConflictError(
+                "workspace write attribution is incomplete, review the source Turn before delivery",
+            )
+        changes = _attributed_changes(items, self.workspace)
         if not changes:
             raise DeliveryConflictError("the source turn has no attributable file changes")
         owned_tip = None

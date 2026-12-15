@@ -9,18 +9,16 @@ A durable cancellation request and a terminal outcome settle open windows.
 from __future__ import annotations
 
 import asyncio
-import math
 import time
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from dataclasses import dataclass
-from enum import StrEnum
 from pathlib import Path
 from sqlite3 import Connection
-from typing import Literal, cast
+from typing import Literal
 from uuid import uuid4
 
 from praxis.core.approvals import pending_approval_summaries
-from praxis.core.budget import Admission, BudgetTracker, close_model_claims, fold_turn_facts
+from praxis.core.budget import Admission, BudgetTracker, close_model_claims
 from praxis.core.compaction import (
     SUMMARY_MAX_OUTPUT_TOKENS,
     SUMMARY_PROMPT_MAX_CHARS,
@@ -30,51 +28,51 @@ from praxis.core.compaction import (
 from praxis.core.compensation import close_unresolved, unclosed_windows, unknown_tool_results
 from praxis.core.completion import CompletionEvidence, evaluate_completion
 from praxis.core.context import (
-    append_memory_navigation,
-    append_skill_catalog,
-    build_context,
-    elide_old_tool_outputs,
     operator_tool_result,
-    to_messages,
     tool_result_text,
 )
 from praxis.core.context_window import ContextWindow
 from praxis.core.events import EventBus
 from praxis.core.memory import MemorySnapshot
+from praxis.core.observations import ReadObservations
 from praxis.core.pipeline import ExecCtx, SandboxCompiler, SandboxFinalizer, execute_batch, settle_hook
-from praxis.core.planning import retained_plan_message
 from praxis.core.recovery import mark_interrupted
+from praxis.core.request import request_inputs
+from praxis.core.results import ResumeAction as ResumeAction
+from praxis.core.results import TurnResult as TurnResult
+from praxis.core.results import pending_stop_hooks as pending_stop_hooks
+from praxis.core.sampling import (
+    attempt_records_from_items,
+    emit_output_deltas,
+    model_response_entry,
+    persist_attempts,
+    preview_stream,
+)
 from praxis.core.statemachine import TurnStatus, transition
-from praxis.protocol.agents import ChildSummary
 from praxis.protocol.attachments import AttachmentRef
 from praxis.protocol.channels import ChannelForbiddenError
-from praxis.protocol.events import ModelOutputDelta, ModelOutputPreview, ModelResponseReceived, ModelRetried
-from praxis.protocol.hooks import HookSetup, HookSpec, fold_hook_items, hook_invocation_id, stop_hook_request
+from praxis.protocol.events import ModelOutputPreview, ModelResponseReceived
+from praxis.protocol.hooks import HookSetup, HookSpec, hook_invocation_id, stop_hook_request
 from praxis.protocol.items import Item, ItemKind
 from praxis.protocol.json import JsonValue
 from praxis.protocol.models import (
     ModelAdapter,
     ModelEvent,
-    ModelMessage,
     ModelReasoningDelta,
-    ModelResponse,
     ModelSettings,
     ModelTextDelta,
     ModelToolCall,
     ModelToolCallDelta,
-    Usage,
     WireRequest,
     assemble_model_events,
     collect_events,
-    usage_payload,
+    response_termination,
 )
-from praxis.protocol.permission import ApprovalSummary, PermissionContext, PermissionNotice
+from praxis.protocol.permission import ApprovalSummary, PermissionContext
 from praxis.protocol.retry import (
-    AttemptOutcome,
     AttemptRecord,
     ModelDispatchRefusedError,
     ModelUnavailableError,
-    RetryAtSource,
     RetryingStream,
     clock_floor,
     proven_not_sent,
@@ -121,7 +119,6 @@ class TurnDeps:
     permissions: PermissionContext
     workspace: Path
     system_prompt: str
-    max_steps: int = 50
     compile_sandbox: SandboxCompiler | None = None
     finalize_sandbox: SandboxFinalizer | None = None
     # None = 工具结果不外部化(单测路径);生产 composition 注入 ArtifactStore。
@@ -162,74 +159,21 @@ class TurnDeps:
     cancel_children_tx: Callable[[Connection, str, str], int] | None = None
     completion_evidence: Callable[[Sequence[str]], CompletionEvidence] | None = None
     model_settings: ModelSettings = ModelSettings()
+    defer_extensions: bool = False
 
 
 @dataclass
 class TurnState:
-    """显式可变循环状态:steps 跨 pause/resume 累计(R-PF-4,阶段4 T3)。
-
-    run_turn 入口把 steps 置为 ``fold_turn_facts`` 的声明轮数(tool_calls 非空
-    的 model_response 条数);每完成一轮"请求+全部工具"再 +1。重放轮没有新的
-    model_response 事实,由进程内自增补计——两者相加与旧"每次运行总自增量"
-    逐值一致,但基数不再每次 run_turn 从 0 计。
-    """
+    """Identity of the running Turn. Usage comes from the persisted budget ledger."""
 
     turn_id: str
     thread_id: str
-    steps: int = 0
 
 
 # ---------------------------------------------------------------------------
 # 结果形状(无映射层,B15)
 # ---------------------------------------------------------------------------
 
-
-class ResumeAction(StrEnum):
-    CONFIRM = "confirm"
-    APPROVE = "approve"
-    RECONCILE = "reconcile"
-    EXTEND_BUDGET = "extend_budget"
-    RETRY = "retry"
-
-
-@dataclass(frozen=True)
-class TurnResult:
-    """run_turn 的终结结果:status 即 TurnStatus,reason 即状态机的 reason。
-
-    ``notices`` 是本次续跑**落地权限更新**时的如实披露(如 NetworkRule 授权
-    使 bash 命令网络 fail-closed 的 D9 提示);空元组 = 无披露,既有构造零改动。
-    ``budget_dimension``(R-T3-6,尾部默认零破坏)只在 reason=="budget_exhausted"
-    时填耗尽维名,供 CLI 点名对应补预算出路;其余结局恒 None。
-    ``children_summary``(阶段4 T5,尾部默认零破坏)是 Session._execute 完成后
-    并入的本 turn 子代理状态注记(children 注册表 = child_allocation items
-    折叠);无子代理恒空元组。
-    """
-
-    turn_id: str
-    status: TurnStatus
-    output: str
-    reason: str | None
-    pending_approvals: tuple[ApprovalSummary, ...] = ()
-    unknown_calls: tuple[str, ...] = ()
-    notices: tuple[PermissionNotice, ...] = ()
-    budget_dimension: str | None = None
-    children_summary: tuple[ChildSummary, ...] = ()
-
-
-    @property
-    def resume_actions(self) -> tuple[ResumeAction, ...]:
-        """Return the controls applicable to this result, independently of its cause."""
-        if self.status is TurnStatus.INTERRUPTED:
-            return (ResumeAction.CONFIRM,)
-        if self.status is not TurnStatus.PAUSED:
-            return ()
-        if self.reason == "approval_required":
-            return (ResumeAction.APPROVE,)
-        if self.reason in ("outcome_unknown", "stop_hook_unresolved"):
-            return (ResumeAction.RECONCILE,)
-        if self.reason == "budget_exhausted":
-            return (ResumeAction.EXTEND_BUDGET,)
-        return (ResumeAction.RETRY,)
 
 # ---------------------------------------------------------------------------
 # 内部件:item 写入、摘要收集、未知工具登记
@@ -261,151 +205,12 @@ def _exec_ctx(
     )
 
 
-def _model_call(call: ModelToolCall, window_seq: int | None = None) -> ToolCall:
+def _model_call(call: ModelToolCall, window_seq: int, basis: Mapping[str, JsonValue]) -> ToolCall:
     """模型路径调用一律携带声明窗口(审批绑定键,Task 14);None 仅限直调域。"""
     return ToolCall(
-        tool_call_id=call.call_id, tool_name=call.name, arguments=call.arguments, window_seq=window_seq
+        tool_call_id=call.call_id, tool_name=call.name, arguments=call.arguments, window_seq=window_seq,
+        request_basis=basis,
     )
-
-
-def _model_response_entry(
-    resp: ModelResponse, *, reject_calls: bool = False, completion_input_seq: int | None = None,
-    reasoning_scope: str | None = None,
-) -> ItemEntry:
-    """payload 约定(Task 14/recovery 消费,勿漂移):tool_calls 条目为
-    {call_id, name, arguments},arguments 缺席即 {}——to_messages 按同一形状重建。
-    reasoning 是独立键，可按来源回传给要求此字段的提供商。"""
-    calls: tuple[JsonValue, ...] = tuple(
-        {"call_id": c.call_id, "name": c.name, "arguments": c.arguments} for c in resp.tool_calls
-    )
-    payload: dict[str, JsonValue] = {
-        "content": resp.content,
-        "tool_calls": () if reject_calls else calls,
-        # H-1:D2 契约的完整 usage(source/cached/reasoning 不再丢)。
-        "usage": usage_payload(resp.usage),
-        "finish_reason": resp.finish_reason,
-        "reasoning": resp.reasoning,
-    }
-    if reject_calls:
-        payload["rejected_tool_calls"] = calls
-    if reasoning_scope is not None:
-        payload["reasoning_scope"] = reasoning_scope
-    if completion_input_seq is not None:
-        payload["completion_input_seq"] = completion_input_seq
-    return ItemEntry(kind=ItemKind.MODEL_RESPONSE, payload=payload)
-
-
-def _epoch_value(value: object) -> float | None:
-    """JSON 数字 → 有限 epoch;bool 不算数字(JSON true/false 常被误读)。"""
-    if type(value) is int:
-        return float(value)
-    if type(value) is float and math.isfinite(value):
-        return value
-    return None
-
-
-def _attempt_records_from_items(items: Sequence[Item]) -> list[AttemptRecord]:
-    """从本 turn 的 item 重建尝试记录(畸形 payload fail-open 跳过)。
-
-    调用方传入本 turn 的 item 序列(``item.turn_id == turn_id``);本函数只
-    认识 kind,对未知/畸形 payload 一律跳过——读路径不因一条坏记录炸 turn。
-    ``model_attempt`` 是 append-only 事实,重试机制与 clock floor 都只读它,
-    因此跨进程重启无需第二本调度账(B27 在结构上消亡)。
-    """
-    records: list[AttemptRecord] = []
-    for item in items:
-        if item.kind != ItemKind.MODEL_ATTEMPT:
-            continue
-        payload = item.payload
-        attempt = payload.get("attempt")
-        kind = payload.get("kind")
-        retry_at = payload.get("retry_at")
-        dispatched_at = _epoch_value(payload.get("dispatched_at"))
-        output_started = payload.get("output_started")
-        outcome = payload.get("outcome")
-        source = payload.get("retry_at_source")
-        if type(attempt) is not int or attempt < 0:
-            continue
-        if not isinstance(kind, str) or not kind:
-            continue
-        if not isinstance(outcome, str) or outcome not in ("ok", "failed"):
-            continue
-        if type(output_started) is not bool or dispatched_at is None:
-            continue
-        retry_value = None if retry_at is None else _epoch_value(retry_at)
-        if retry_at is not None and retry_value is None:
-            continue
-        if source not in (None, "retry_after", "backoff"):
-            continue
-        records.append(
-            AttemptRecord(
-                attempt=attempt,
-                kind=kind,
-                retry_at=retry_value,
-                dispatched_at=dispatched_at,
-                output_started=output_started,
-                outcome=cast(AttemptOutcome, outcome),
-                retry_at_source=cast(RetryAtSource | None, source),
-            )
-        )
-    return records
-
-
-def _model_attempt_entry(record: AttemptRecord) -> ItemEntry:
-    """一条尝试事实的 item 形状(与 _attempt_records_from_items 严格互为逆)。"""
-    payload: dict[str, JsonValue] = {
-        "attempt": record.attempt,
-        "kind": record.kind,
-        "retry_at": record.retry_at,
-        "dispatched_at": record.dispatched_at,
-        "output_started": record.output_started,
-        "outcome": record.outcome,
-        "retry_at_source": record.retry_at_source,
-    }
-    return ItemEntry(kind=ItemKind.MODEL_ATTEMPT, payload=payload)
-
-
-def _persist_attempts(
-    deps: TurnDeps, state: TurnState, attempts: Sequence[AttemptRecord], start_index: int
-) -> None:
-    """把机制新追加的尝试记录写成 model_attempt item,并 emit 重试提示。
-
-    只写 ``start_index`` 之后的新记录:历史记录来自本 turn 已落库的 item,
-    重写会产生重复账。写入是纯 INSERT(store 不变量),事件永不阻塞。
-    """
-    new_records = list(attempts[start_index:])
-    if not new_records:
-        return
-    deps.store.append_items(
-        state.thread_id, state.turn_id, [_model_attempt_entry(record) for record in new_records]
-    )
-    for record in new_records:
-        if record.outcome == "failed" and record.retry_at is not None:
-            deps.bus.emit(
-                ModelRetried(
-                    turn_id=state.turn_id,
-                    attempt=record.attempt,
-                    kind=record.kind,
-                    retry_at=record.retry_at,
-                )
-            )
-
-
-def _emit_output_deltas(deps: TurnDeps, state: TurnState, events: Sequence[ModelEvent]) -> None:
-    """最终成功那次尝试的增量按序 emit 一次;失败尝试的帧从不出现。"""
-    for event in events:
-        if isinstance(event, ModelTextDelta) and event.text:
-            deps.bus.emit(ModelOutputDelta(turn_id=state.turn_id, kind="text", text=event.text))
-        elif isinstance(event, ModelReasoningDelta) and event.text:
-            deps.bus.emit(
-                ModelOutputDelta(turn_id=state.turn_id, kind="reasoning", text=event.text)
-            )
-        elif isinstance(event, ModelToolCallDelta) and event.arguments_fragment:
-            deps.bus.emit(
-                ModelOutputDelta(
-                    turn_id=state.turn_id, kind="tool_arguments", text=event.arguments_fragment
-                )
-            )
 
 
 def _note_unknown(result: ToolResult, unknown_calls: list[str]) -> None:
@@ -535,7 +340,8 @@ def _budget_paused(
     status = TurnStatus.FAILED if maintenance else TurnStatus.PAUSED
     if status is TurnStatus.FAILED:
         return _finish_turn(deps, state, status, admission.reason, output, unknown_calls)
-    transition(deps.store, deps.bus, state.turn_id, status, reason=admission.reason)
+    dimension = admission.dimension if admission.reason == "budget_exhausted" else None
+    transition(deps.store, deps.bus, state.turn_id, status, reason=admission.reason, budget_dimension=dimension)
     return TurnResult(
         turn_id=state.turn_id,
         status=status,
@@ -543,7 +349,7 @@ def _budget_paused(
         reason=admission.reason,
         pending_approvals=(),
         unknown_calls=tuple(unknown_calls),
-        budget_dimension=admission.dimension if admission.reason == "budget_exhausted" else None,
+        budget_dimension=dimension,
     )
 
 
@@ -560,21 +366,6 @@ def _paused_result(
     )
 
 
-def pending_stop_hooks(items: Sequence[Item]) -> dict[str, str]:
-    """Return native Stop invocations that require a human outcome receipt."""
-    pending: dict[str, str] = {}
-    for item in reversed(items):
-        if item.kind != ItemKind.HOOK_INVOCATION or item.payload.get("event") != "Stop":
-            continue
-        invocation_id, name = item.payload.get("invocation_id"), item.payload.get("hook")
-        if not isinstance(invocation_id, str) or not isinstance(name, str) or invocation_id in pending:
-            continue
-        receipt = fold_hook_items(items, invocation_id)
-        if receipt is not None and receipt.status not in ("allowed", "blocked"):
-            pending[invocation_id] = name
-    return pending
-
-
 def _pending_response(items: Sequence[Item]) -> tuple[int, int, str] | None:
     """Read the last complete model candidate that has not been continued."""
     for item in reversed(items):
@@ -582,7 +373,15 @@ def _pending_response(items: Sequence[Item]) -> tuple[int, int, str] | None:
             return None
         if item.kind == ItemKind.MODEL_RESPONSE:
             seen, answer = item.payload.get("completion_input_seq"), item.payload.get("content")
-            if type(seen) is int and isinstance(answer, str):
+            reason = item.payload.get("finish_reason")
+            invalid = item.payload.get("invalid_calls", 0)
+            if (
+                type(seen) is int and isinstance(answer, str) and isinstance(reason, str)
+                and type(invalid) is int and item.payload.get("tool_calls") == ()
+                and not item.payload.get("rejected_tool_calls")
+                and item.payload.get("termination", "answer") == "answer"
+                and response_termination(reason, answer, (), invalid) == "answer"
+            ):
                 return item.seq, seen, answer
             return None
     return None
@@ -628,9 +427,6 @@ def _continue_candidate(
             return _budget_paused(deps, state, admission, answer, ())
     else:
         deps.store.append_items(state.thread_id, state.turn_id, [feedback])
-    state.steps += 1
-    if state.steps >= deps.max_steps:
-        return _finish_turn(deps, state, TurnStatus.FAILED, "step_limit_exceeded", answer, ())
     return None
 
 
@@ -683,20 +479,20 @@ async def _complete_candidate(
         if item.kind == ItemKind.COMPLETION_CANDIDATE and item.payload.get("response_seq") == response_seq
     ]
     prior = candidates[0] if candidates else None
-    recorded = (prior.payload.get("digest"), prior.payload.get("hooks")) if prior is not None else None
+    recorded = prior.payload if prior is not None else None
 
     def candidate_version(observed: CompletionEvidence) -> str:
         return observed.version or args_digest({"response_seq": response_seq, "evidence": observed.digest})
 
     def record(observed: CompletionEvidence, planned: tuple[str, ...]) -> None:
         nonlocal recorded
-        if recorded == (observed.digest, planned):
-            return
-        deps.store.append_items(state.thread_id, state.turn_id, [ItemEntry(ItemKind.COMPLETION_CANDIDATE, {
+        payload: dict[str, JsonValue] = {
             "response_seq": response_seq, "seen_input": seen_input, "hooks": planned, **observed.payload(),
             "version": candidate_version(observed),
-        })])
-        recorded = observed.digest, planned
+        }
+        if recorded != payload:
+            deps.store.append_items(state.thread_id, state.turn_id, [ItemEntry(ItemKind.COMPLETION_CANDIDATE, payload)])
+            recorded = payload
 
     def handle_blockers(observed: CompletionEvidence) -> TurnResult | None:
         record(observed, ())
@@ -807,11 +603,9 @@ async def run_turn(
 
     结局诸途,全部经状态机唯一入口写入且 reason 真实:
     model_finished / approval_required / budget_exhausted / pricing_unavailable /
-    step_limit_exceeded / cancelled_by_user / ``<异常类型>: <消息>``。
+    cancelled_by_user / ``<异常类型>: <消息>``。
 
-    预算双闸(R-T3-1):``deps.budget`` 的树维度耗尽 → PAUSED(约定预算,
-    可 resume+extend 续跑);``max_steps`` 硬护栏 → FAILED(失控防御)。
-    护栏基数 = fold 声明轮数 + 本次重放轮自增(R-PF-4),跨 pause/resume 累计。
+    显式预算由 BudgetTracker 统一结算，额度耗尽时可追加后续跑。
     """
     unknown_calls: list[str] = []
     last_content = ""
@@ -849,12 +643,9 @@ async def run_turn(
             if channel_bound:
                 deps.store.snapshot(authorize_channel)
 
-        # R-PF-4:steps 初值 = fold 声明轮数(重放轮无新 model_response 事实,
-        # 由步序 6 的进程内自增补计)——跨 pause/resume 累计自此成立。
         turn_items = deps.store.read_turn_items(state.turn_id)
         if _cancel_requested(turn_items, state.turn_id):
             return _converge_cancelled(deps, state, "", unknown_calls)
-        state.steps = fold_turn_facts(turn_items, unit_costs=None).steps
         for prior in reversed(turn_items):
             if prior.kind == ItemKind.MODEL_RESPONSE and isinstance(text := prior.payload.get("content"), str):
                 last_content = text
@@ -912,38 +703,17 @@ async def run_turn(
             )
             if resumed is not None:
                 return resumed
-        attempts = _attempt_records_from_items(turn_items)
+        attempts = attempt_records_from_items(turn_items)
+        reads = ReadObservations(state.turn_id, turn_items)
         while True:
             raw_window, items, observed_seq, cancelled, plan_item = deps.store.snapshot(live_context)
             # T4:cancel_request 与 steering 同缝——步边界读到取消事实即收敛
             # (全组清算 + CANCELLED),不再请求模型。跨进程取消在此生效。
             if cancelled:
                 return _converge_cancelled(deps, state, last_content, unknown_calls)
-            if state.steps >= deps.max_steps:
-                return _finish_turn(deps, state, TurnStatus.FAILED, "step_limit_exceeded", last_content, unknown_calls)
-            visible = elide_old_tool_outputs(build_context(items, active_turn_id=state.turn_id))
-            messages = [
-                ModelMessage(role="system", content=deps.system_prompt),
-                # D11 读侧固定链:先按 boundary 折叠,再省略旧工具输出,最后投影。
-                *to_messages(
-                    visible,
-                    attachment_content=deps.attachment_content,
-                ),
-            ]
-            if saved_plan := retained_plan_message(plan_item, visible):
-                messages.append(saved_plan)
-            # R-T7-1:skill 目录注入是本轮消息组装的**唯一** application point。
-            # 同一份 enriched messages 既进 build_request,也进下面的压缩判定
-            # (measure_request 测的就是真实出站体,不存在阈值盲区)。
-            if deps.skills_catalog is not None:
-                messages = list(append_skill_catalog(messages, deps.skills_catalog))
-            # T12:memory 导航同纪律——append_skill_catalog 之后的唯一注入点。
-            navigation = deps.memory_navigation
-            if callable(navigation):
-                navigation = navigation()
-            if navigation is not None:
-                messages = list(append_memory_navigation(messages, navigation))
-            definitions = [tool.definition for tool in deps.tools.values()]
+            reads.observe(items)
+            messages, definitions, basis = request_inputs(deps, state.turn_id, items, plan_item, reads)
+            basis["through_seq"] = observed_seq
             # 步序 3:构建请求 → 补全 → 落 model_response item → emit 预览事件。
             req = adapter.build_request(messages, definitions, deps.model_settings)
             # Compact again as the Turn grows. Before a single dispatch, retry
@@ -1005,52 +775,6 @@ async def run_turn(
             claim_id: str | None = None
             preview_attempt = ""
 
-            async def preview_stream(request: WireRequest, attempt: str) -> AsyncIterator[ModelEvent]:
-                live = deps.bus.previews_requested
-                prompt_tokens = (
-                    deps.measure_tokens(request) if live and deps.measure_tokens is not None
-                    else request.prompt_tokens
-                )
-                initial = Usage(prompt_tokens, 0, source="estimated") if prompt_tokens is not None else None
-                deps.bus.emit(ModelOutputPreview(state.turn_id, attempt, "start", usage=initial))
-                completed = False
-                output_bytes = reasoning_bytes = 0
-                last_activity: Literal["reasoning", "tool_arguments", "answering"] | None = None
-                next_update = 0.0
-                try:
-                    async for frame in adapter.stream(request):
-                        if live and isinstance(frame, (ModelTextDelta, ModelReasoningDelta, ModelToolCallDelta)):
-                            activity: Literal["reasoning", "tool_arguments", "answering"]
-                            if isinstance(frame, ModelReasoningDelta):
-                                activity = "reasoning"
-                                size = len(frame.text.encode("utf-8"))
-                                reasoning_bytes += size
-                            elif isinstance(frame, ModelToolCallDelta):
-                                activity = "tool_arguments"
-                                size = len((frame.name_fragment + frame.arguments_fragment).encode("utf-8"))
-                            else:
-                                activity = "answering"
-                                size = len(frame.text.encode("utf-8"))
-                            output_bytes += size
-                            now = time.monotonic()
-                            if size and (activity != last_activity or now >= next_update):
-                                estimated = Usage(
-                                    prompt_tokens or 0, (output_bytes + 3) // 4,
-                                    reasoning_tokens=(reasoning_bytes + 3) // 4, source="estimated",
-                                ) if prompt_tokens is not None else None
-                                deps.bus.emit(ModelOutputPreview(
-                                    state.turn_id, attempt, "progress", activity=activity, usage=estimated,
-                                ))
-                                last_activity = activity
-                                next_update = now + 0.2
-                        if isinstance(frame, ModelTextDelta) and frame.text:
-                            deps.bus.emit(ModelOutputPreview(state.turn_id, attempt, "text", frame.text))
-                        yield frame
-                    completed = True
-                finally:
-                    if not completed:
-                        deps.bus.emit(ModelOutputPreview(state.turn_id, attempt, "discard"))
-
             start_index = len(attempts)
 
             def settle_failure(previous: AttemptRecord) -> None:
@@ -1058,7 +782,7 @@ async def run_turn(
                 if claim_id is not None and deps.budget is not None:
                     deps.budget.fail_model(claim_id, not_sent=proven_not_sent(previous))
                     claim_id = None
-                _persist_attempts(deps, state, attempts, start_index)
+                persist_attempts(deps, state, attempts, start_index)
                 start_index = len(attempts)
 
             def stream_factory(
@@ -1075,7 +799,7 @@ async def run_turn(
                     verify_channel()
                 dispatched_at = time.time()
                 preview_attempt = uuid4().hex
-                return preview_stream(req, preview_attempt)
+                return preview_stream(deps, state, adapter, req, preview_attempt)
 
             if deps.retry_stream is None:
                 # 单测/ScriptedAdapter 路径:不重试,也不产生尝试账(没有机制
@@ -1095,7 +819,7 @@ async def run_turn(
                         events = await deps.retry_stream(stream_factory, attempts, floor, on_failure=settle_failure)
                 except Exception:
                     # 最终失败也要落一条 model_attempt(否则失败尝试从账上消失)。
-                    _persist_attempts(deps, state, attempts, start_index)
+                    persist_attempts(deps, state, attempts, start_index)
                     raise
                 output_started = any(
                     isinstance(event, (ModelTextDelta, ModelReasoningDelta, ModelToolCallDelta))
@@ -1111,20 +835,20 @@ async def run_turn(
                         outcome="ok",
                     )
                 )
-                _persist_attempts(deps, state, attempts, start_index)
+                persist_attempts(deps, state, attempts, start_index)
             resp = assemble_model_events(events)
-            _emit_output_deltas(deps, state, events)
+            emit_output_deltas(deps, state, events)
             last_content = resp.content
             # A declaration window owns one call per ID. Keep malformed declarations
             # for audit without opening a window or dispatching any of the calls.
-            duplicate_calls = len({call.call_id for call in resp.tool_calls}) != len(resp.tool_calls)
+            termination = resp.termination
             # Task 14:返回即所写(B12)——model_response 的 seq 就是本轮工具
             # 调用的声明窗口,审批 request/decision 按它绑定。
             seen_input = observed_seq
-            entries = [_model_response_entry(
-                resp, reject_calls=duplicate_calls,
-                completion_input_seq=seen_input if not resp.tool_calls else None,
-                reasoning_scope=req.reasoning_scope,
+            entries = [model_response_entry(
+                resp, reject_calls=termination != "tools" and bool(resp.tool_calls),
+                completion_input_seq=seen_input if termination == "answer" else None,
+                reasoning_scope=req.reasoning_scope, request_basis=basis,
             )]
             appended = (
                 deps.budget.settle_model(claim_id, resp.usage, entries)
@@ -1140,7 +864,7 @@ async def run_turn(
                     content_preview=resp.content[:_CONTENT_PREVIEW_CHARS],
                 )
             )
-            if duplicate_calls or not resp.tool_calls:
+            if termination != "tools":
                 # 步序 4:无调用或声明无效时收尾。T4 终态守卫(B14 对称性):
                 # 与 cancel 同一清算协议——同缝 cancel 收敛(最后一跳流式期间
                 # 到达的取消不被静默丢弃)+ 全组清算遗留未闭合窗口(常态零
@@ -1148,10 +872,10 @@ async def run_turn(
                 turn_items = deps.store.read_turn_items(state.turn_id)
                 if _cancel_requested(turn_items, state.turn_id):
                     return _converge_cancelled(deps, state, resp.content, unknown_calls)
-                if duplicate_calls:
-                    return _finish_turn(
-                        deps, state, TurnStatus.FAILED, "duplicate_tool_call_id", resp.content, unknown_calls,
-                    )
+                if termination in ("model_output_truncated", "model_stream_incomplete"):
+                    return _interrupt_turn(deps, state, termination, resp.content, unknown_calls)
+                if termination != "answer":
+                    return _finish_turn(deps, state, TurnStatus.FAILED, termination, resp.content, unknown_calls)
                 completion = await _complete_candidate(
                     deps, state, ctx, response_seq=window_seq, seen_input=seen_input, answer=resp.content,
                     reported_unknown=unknown_calls,
@@ -1160,7 +884,7 @@ async def run_turn(
                     return completion
                 continue
             # 步序 5:按声明顺序准入,只共享已通过管道检查的调用。
-            calls = (_model_call(call, window_seq) for call in resp.tool_calls)
+            calls = (_model_call(call, window_seq, basis) for call in resp.tool_calls)
             results = await execute_batch(calls, ctx, verify_authority=verify_channel)
             for result in results:
                 if result.status is ResultStatus.PAUSED:
@@ -1171,12 +895,6 @@ async def run_turn(
                     deps, state, last_content, deps.store.read_turn_items(state.turn_id),
                 ):
                     return paused
-            # 步序 6:一轮完整"请求+全部工具"算一步。
-            state.steps += 1
-            if state.steps >= deps.max_steps:
-                return _finish_turn(
-                    deps, state, TurnStatus.FAILED, "step_limit_exceeded", last_content, unknown_calls,
-                )
     except ModelDispatchRefusedError as exc:
         if exc.reason == "cancel_requested":
             return _converge_cancelled(deps, state, last_content, unknown_calls)

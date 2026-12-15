@@ -33,7 +33,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Final, Literal
 
-from praxis.core.context import DeclarationKey, declared_tool_calls, declared_window, pair_tool_results
+from praxis.protocol.call_history import call_history, pair_tool_results
 from praxis.protocol.items import Item, ItemKind
 from praxis.protocol.json import JsonValue
 from praxis.protocol.models import ModelToolCall
@@ -79,42 +79,17 @@ def unclosed_windows(items: Sequence[Item], tools: Mapping[str, Tool]) -> list[U
     的 paired 键集合——denied/not_executed/outcome_unknown 也算"有结果"。
     输出按 (声明 seq, 声明顺序) 升序;纯函数、永不抛。
     """
-    paired, _orphans = pair_tool_results(items)
-    ordered = sorted(items, key=lambda item: item.seq)
-    open_declarations: dict[tuple[str | None, str], DeclarationKey] = {}
-    started: dict[DeclarationKey, str] = {}
-    windows: list[tuple[DeclarationKey, ModelToolCall]] = []
-    seen: set[DeclarationKey] = set()
-    for item in ordered:
-        calls = declared_tool_calls(item)
-        if calls is not None:
-            for call in calls:
-                key: DeclarationKey = (item.turn_id, item.seq, call.call_id)
-                open_declarations[(item.turn_id, call.call_id)] = key
-                if key not in seen:
-                    seen.add(key)
-                    windows.append((key, call))
-        elif item.kind == ItemKind.TOOL_CALL:
-            call_id = item.payload.get("call_id")
-            if not isinstance(call_id, str):
-                continue
-            declaration = declared_window(item, call_id, open_declarations, seen)
-            if declaration is not None:
-                started[declaration] = item.item_id
+    history = call_history(items)
     unresolved: list[UnresolvedCall] = []
-    for key, call in windows:
-        if key in paired:
-            continue  # 本窗口已有结果(幂等判据:pair 已配)
+    for key, call in history.declarations.items():
+        if key in history.results:
+            continue
         tool = tools.get(call.name)
-        unresolved.append(
-            UnresolvedCall(
-                call=call,
-                started=key in started,
-                idempotent=tool.idempotent if tool is not None else False,
-                declaration_seq=key[1],
-                dispatch_item_id=started.get(key),
-            )
-        )
+        unresolved.append(UnresolvedCall(
+            call=call, started=key in history.dispatches,
+            idempotent=tool.idempotent if tool is not None else False,
+            declaration_seq=key[1], dispatch_item_id=history.dispatches.get(key),
+        ))
     return unresolved
 
 

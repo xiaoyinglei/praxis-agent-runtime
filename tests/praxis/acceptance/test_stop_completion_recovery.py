@@ -16,6 +16,7 @@ import pytest
 
 from praxis.core import turn as turn_runtime
 from praxis.interfaces.sdk import (
+    HostJobs,
     Item,
     ItemKind,
     ModelResponse,
@@ -251,6 +252,33 @@ def test_new_stop_feedback_can_progress_without_a_delivery_policy(
             feedback = [item.payload["text"] for item in session.items() if item.kind == ItemKind.COMPLETION_FEEDBACK]
             assert len(feedback) == 2
             assert "Report the first check." in feedback[0] and "Report the second check." in feedback[1]
+        finally:
+            await session.aclose()
+
+    asyncio.run(run())
+
+
+def test_host_settles_a_timed_out_stop_once_by_resolution_id(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    workspace, log = _workspace(tmp_path, monkeypatch, "in_flight", timeout=1)
+
+    async def run() -> None:
+        session = open_session(workspace, ScriptedAdapter([_response()]), thread_id=_THREAD)
+        try:
+            paused = await session.submit("Finish the local work.")
+            assert paused.reason == "stop_hook_unresolved"
+            ticket, = paused.pending_resolutions
+            assert ticket.hook and "confirm_ok" in ticket.actions
+            jobs = HostJobs(session)
+            job = jobs.enqueue_resume(
+                "settle-stop", paused.turn_id, status_seq=session.status_seq(paused.turn_id),
+                resolutions={ticket.resolution_id: "confirm_ok"},
+            )
+            finished = await jobs.run(job.job_id)
+            assert finished.state == "finished" and await jobs.run(job.job_id) == finished
+            assert session.result(paused.turn_id).status == TurnStatus.COMPLETED
+            assert len(_runs(log)) == 1
         finally:
             await session.aclose()
 

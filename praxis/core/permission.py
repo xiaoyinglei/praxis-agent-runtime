@@ -26,7 +26,7 @@ decide 是全函数(B10):任何输入(NUL workspace、断链/loop symlink、抛�
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import replace
@@ -49,7 +49,6 @@ from praxis.protocol.policy import (
     ToolRule,
     network_decision,
     network_rule_requires_approval,
-    path_access,
     path_reason,
     resolve_policy,
     tool_decision,
@@ -110,6 +109,16 @@ def _tool_verdict(tool: Tool, ctx: PermissionContext) -> PolicyVerdict | None:
     return _most_restrictive(tool_decision(source, name) for source in _all_sources(ctx))
 
 
+def visible_tools(tools: Mapping[str, Tool], ctx: PermissionContext) -> list[Tool]:
+    sources = _all_sources(ctx)
+    return [tool for name, tool in tools.items() if all(tool_decision(src, name) != "deny" for src in sources)]
+
+
+def tool_visible(tool: Tool, ctx: PermissionContext) -> bool:
+    """A tool-wide denial hides its schema. Target checks still run in decide()."""
+    return _tool_verdict(tool, ctx) != "deny"
+
+
 def _tool_grant(tool: Tool, ctx: PermissionContext) -> PolicyVerdict | None:
     """第 6 步授权来源 = policy + session/once;ceiling 只否决、永不授权。"""
     name = tool.definition.name
@@ -119,9 +128,16 @@ def _tool_grant(tool: Tool, ctx: PermissionContext) -> PolicyVerdict | None:
 
 def _path_denial(use: ResolvedUse, ctx: PermissionContext, *, write: bool) -> str:
     """任一 path target 在任一来源不过 → 返回 path_reason;""=全部通过。"""
-    for value in _path_targets(use):
-        for source in _all_sources(ctx):
-            reason = path_reason(source, value, write=write)
+    targets = _path_targets(use)
+    if not targets:
+        return ""
+    sources = _all_sources(ctx)
+    if ctx.external_read_dirs and use.effects == {ToolEffect.READ_WORKSPACE}:
+        sources = (replace(sources[0], external_read_dirs=ctx.external_read_dirs), *sources[1:])
+    external_write = ctx.desktop_approval and use.effects == {ToolEffect.WRITE_WORKSPACE}
+    for value in targets:
+        for index, source in enumerate(sources):
+            reason = path_reason(source, value, write=write, allow_external_write=external_write and index == 0)
             if reason:
                 return reason
     return ""
@@ -135,7 +151,12 @@ def network_verdict(ctx: PermissionContext, url: str) -> PolicyVerdict:
     主机归一化完全委托 ``protocol.policy.network_decision``(urlsplit.hostname
     小写去尾点)——调用方不得在闭包里再写第二套归一化。
     """
-    return _most_restrictive(network_decision(source, url) for source in _all_sources(ctx)) or "deny"
+    sources = _all_sources(ctx)
+    if ctx.desktop_approval and ctx.mode == "bypass":
+        network = sources[0].network.model_copy(update={"decision": "allow"})
+        sources = (replace(sources[0], network=network), *sources[1:])
+    verdict = _most_restrictive(network_decision(source, url) for source in sources) or "deny"
+    return "ask" if ctx.desktop_approval and ctx.mode == "ask" and verdict == "allow" else verdict
 
 
 _web_approval: ContextVar[Callable[[str], bool] | None] = ContextVar("web_approval", default=None)
@@ -256,6 +277,13 @@ def ask_rules(tool: Tool, use: ResolvedUse, ctx: PermissionContext) -> Decision 
     hook = _hook_decision(ctx, "ask")
     if hook is not None:
         return _tool_ask(tool, _hook_reason(hook))
+    if ctx.desktop_approval and ctx.mode != "bypass":
+        if use.effects == {ToolEffect.WRITE_WORKSPACE} and any(
+            not Path(path).is_relative_to(ctx.workspace) for path in _path_targets(use)
+        ):
+            return Decision.ask("writing a file outside the workspace requires approval")
+        if ctx.mode == "ask" and ToolEffect.NETWORK in use.effects:
+            return Decision.ask("using the internet requires approval")
     sources = _all_sources(ctx)
     pending = [url for url in _url_targets(use) if network_verdict(ctx, url) == "ask"]
     for url in pending:
@@ -319,10 +347,8 @@ def allow_rules(tool: Tool, use: ResolvedUse, ctx: PermissionContext) -> Decisio
     if not use.effects <= _COVERABLE_EFFECTS:
         return None
     write = ToolEffect.WRITE_WORKSPACE in use.effects
-    sources = _all_sources(ctx)
-    for value in _path_targets(use):
-        if any(not path_access(source, value, write=write) for source in sources):
-            return None
+    if _path_denial(use, ctx, write=write):
+        return None
     if ToolEffect.NETWORK in use.effects:
         urls = _url_targets(use)
         if not urls:
@@ -395,7 +421,7 @@ def decide(tool: Tool, use: ResolvedUse, ctx: PermissionContext) -> Decision:
     if ctx.mode == "never" and decision.is_ask:
         return Decision.deny("approval disabled (never mode)")
     if ctx.mode == "ask":
-        if decision.is_allow and use.effects - {ToolEffect.READ_WORKSPACE}:
+        if decision.is_allow and not ctx.desktop_approval and use.effects - {ToolEffect.READ_WORKSPACE}:
             return _tool_ask(tool, "approval required by manual mode")
         return replace(decision, reviewable=False)
     return decision

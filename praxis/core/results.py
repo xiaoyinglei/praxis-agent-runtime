@@ -1,0 +1,234 @@
+"""Project durable Turn facts into the result shared by the CLI, SDK and host."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, replace
+from enum import StrEnum
+from pathlib import Path
+from typing import Literal
+
+from praxis.core.approvals import pending_approval_summaries
+from praxis.core.compensation import unknown_tool_results
+from praxis.core.completion import verification_outcome
+from praxis.core.context import operator_tool_result, tool_result_text
+from praxis.core.delivery import dispatch_results
+from praxis.core.resolutions import RESOLUTION_PAUSES, PendingResolution, pending_resolutions
+from praxis.core.statemachine import TurnStatus
+from praxis.protocol.agents import ChildSummary
+from praxis.protocol.completion import completion_from_binding
+from praxis.protocol.delivery import VERIFY_CHANGES_TOOL
+from praxis.protocol.hooks import fold_hook_items
+from praxis.protocol.items import Item, ItemKind
+from praxis.protocol.models import declared_tool_calls
+from praxis.protocol.permission import ApprovalSummary, PermissionNotice
+from praxis.protocol.workspaces import WorkspaceCheckpoints
+from praxis.store.turns import Turn
+
+
+class ResumeAction(StrEnum):
+    CONFIRM = "confirm"
+    APPROVE = "approve"
+    RECONCILE = "reconcile"
+    EXTEND_BUDGET = "extend_budget"
+    RETRY = "retry"
+
+
+@dataclass(frozen=True)
+class TurnResult:
+    """run_turn 的终结结果:status 即 TurnStatus,reason 即状态机的 reason。
+
+    ``notices`` 是本次续跑**落地权限更新**时的如实披露(如 NetworkRule 授权
+    使 bash 命令网络 fail-closed 的 D9 提示);空元组 = 无披露,既有构造零改动。
+    ``budget_dimension``(R-T3-6,尾部默认零破坏)只在 reason=="budget_exhausted"
+    时填耗尽维名,供 CLI 点名对应补预算出路;其余结局恒 None。
+    ``children_summary``(阶段4 T5,尾部默认零破坏)是 Session._execute 完成后
+    并入的本 turn 子代理状态注记(children 注册表 = child_allocation items
+    折叠);无子代理恒空元组。
+    """
+
+    turn_id: str
+    status: TurnStatus
+    output: str
+    reason: str | None
+    pending_approvals: tuple[ApprovalSummary, ...] = ()
+    unknown_calls: tuple[str, ...] = ()
+    notices: tuple[PermissionNotice, ...] = ()
+    budget_dimension: str | None = None
+    children_summary: tuple[ChildSummary, ...] = ()
+    pending_resolutions: tuple[PendingResolution, ...] = ()
+    verification: Literal["not_requested", "pending", "passed", "failed", "unknown"] = "not_requested"
+    verification_version: str | None = None
+    verification_checks: tuple[str, ...] = ()
+    verification_proof_ids: tuple[str, ...] = ()
+    workspace_matches_verification: bool | None = None
+
+    @property
+    def resume_actions(self) -> tuple[ResumeAction, ...]:
+        """Return the controls applicable to this result, independently of its cause."""
+        if self.status is TurnStatus.INTERRUPTED:
+            return (ResumeAction.CONFIRM,)
+        if self.status is not TurnStatus.PAUSED:
+            return ()
+        if self.reason == "approval_required":
+            return (ResumeAction.APPROVE,)
+        if self.reason in RESOLUTION_PAUSES:
+            return (ResumeAction.RECONCILE,)
+        if self.reason == "budget_exhausted":
+            return (ResumeAction.EXTEND_BUDGET,)
+        return (ResumeAction.RETRY,)
+
+
+def pending_stop_hooks(items: Sequence[Item]) -> dict[str, str]:
+    """Return native Stop invocations that require a human outcome receipt."""
+    pending: dict[str, str] = {}
+    for item in reversed(items):
+        if item.kind != ItemKind.HOOK_INVOCATION or item.payload.get("event") != "Stop":
+            continue
+        invocation_id, name = item.payload.get("invocation_id"), item.payload.get("hook")
+        if not isinstance(invocation_id, str) or not isinstance(name, str) or invocation_id in pending:
+            continue
+        receipt = fold_hook_items(items, invocation_id)
+        if receipt is not None and receipt.status not in ("allowed", "blocked"):
+            pending[invocation_id] = name
+    return pending
+
+
+def _last_model_response_text(items: Sequence[Item]) -> str:
+    for item in reversed(items):
+        if item.kind == ItemKind.MODEL_RESPONSE:
+            content = item.payload.get("content")
+            if isinstance(content, str):
+                return content
+    return ""
+
+
+def _operator_verification(result: TurnResult, items: Sequence[Item]) -> TurnResult:
+    request = next((i for i in items if i.kind == ItemKind.OPERATOR_REQUEST), None)
+    calls = declared_tool_calls(request) if request is not None else None
+    check = calls[0].arguments.get("check") if calls else None
+    if not calls or not isinstance(check, str):
+        return replace(result, verification="unknown")
+    result = replace(result, verification_checks=(check,))
+    receipt = operator_tool_result(items, VERIFY_CHANGES_TOOL)
+    if receipt is None and result.status in (TurnStatus.RUNNING, TurnStatus.PAUSED):
+        return replace(result, verification="pending")
+    for dispatch, item, facts in dispatch_results(items):
+        if receipt != item or dispatch.payload.get("arguments") != calls[0].arguments:
+            continue
+        outcome = verification_outcome(item, facts, check)
+        version = facts.get("version")
+        if outcome != "unknown" and isinstance(version, str):
+            return replace(result, verification=outcome, verification_version=version,
+                           verification_proof_ids=(item.item_id,))
+    return replace(result, verification="unknown")
+
+
+def with_verification(result: TurnResult, turn: Turn, items: Sequence[Item]) -> TurnResult:
+    """Read the recorded verdict for this response. Never run checks when reading status."""
+    if turn.binding.get("operator_tool") == VERIFY_CHANGES_TOOL:
+        return _operator_verification(result, items)
+    try:
+        policy = completion_from_binding(turn.binding)
+    except ValueError:
+        # A reader can still show the original Turn for an unsupported policy version.
+        return replace(result, verification="unknown")
+    if policy is None or not (policy.local_checks or policy.ci):
+        return result
+    ci = policy.ci.checks if policy.ci else ()
+    waiting = result.status in (TurnStatus.RUNNING, TurnStatus.PAUSED)
+    result = replace(result, verification="pending" if waiting else "unknown",
+                     verification_checks=policy.local_checks + ci)
+    response = next((i for i in reversed(items) if i.kind == ItemKind.MODEL_RESPONSE), None)
+    candidate = next((i for i in reversed(items) if i.kind == ItemKind.COMPLETION_CANDIDATE), None)
+    if (candidate is None or response is None or candidate.seq <= response.seq
+            or candidate.payload.get("response_seq") != response.seq):
+        return result
+    payload = candidate.payload
+    version = payload.get("verified_version")
+    blockers = payload.get("blockers")
+    if not isinstance(blockers, tuple):
+        return result
+    failures = payload.get("failed_checks")
+    if isinstance(failures, tuple) and failures:
+        failed = [(row[1], row[2]) for row in failures if isinstance(row, tuple) and len(row) == 3
+                  and row[0] in policy.local_checks and isinstance(row[1], str) and isinstance(row[2], str)]
+        if failed:
+            versions = {version for version, _ in failed}
+            return replace(result, verification="failed", verification_proof_ids=tuple(proof for _, proof in failed),
+                           verification_version=versions.pop() if len(versions) == 1 else None)
+    if not isinstance(version, str) or not version or version != payload.get("version"):
+        return result
+    if ci and any(isinstance(b, Mapping) and b.get("code") == "ci_failed" for b in blockers):
+        return replace(result, verification="failed", verification_version=version,
+                       verification_proof_ids=(candidate.item_id,))
+    checks = payload.get("verified_checks")
+    if (blockers or result.status != TurnStatus.COMPLETED or payload.get("ci_passed") != ci
+            or not isinstance(checks, tuple)):
+        return result
+    proofs = {row[0]: row[1] for row in checks if isinstance(row, tuple) and len(row) == 2
+              and isinstance(row[0], str) and isinstance(row[1], str) and row[1]}
+    if set(proofs) != set(policy.local_checks) or len(proofs) != len(checks):
+        return result
+    ids = tuple(proofs[name] for name in policy.local_checks)
+    return replace(result, verification="passed", verification_version=version,
+                   verification_proof_ids=ids + ((candidate.item_id,) if ci else ()))
+
+
+def compare_verified_workspace(
+    result: TurnResult, items: Sequence[Item], checkpoints: WorkspaceCheckpoints,
+) -> TurnResult:
+    """Local proofs of a passed candidate share one tree. CI alone has no local snapshot."""
+    for dispatch, receipt, facts in dispatch_results(items):
+        if (receipt.item_id not in result.verification_proof_ids
+                or dispatch.payload.get("tool_name") != VERIFY_CHANGES_TOOL):
+            continue
+        tree, version, selector = facts.get("tree"), facts.get("version"), facts.get("selector")
+        if not isinstance(tree, str) or not isinstance(version, str):
+            return result
+        if selector not in ("current", "checkpoint_id", "preview_id"):
+            return result
+        checkpoint_id = None if selector == "preview_id" else version
+        matches = checkpoints.matches_verification(tree, checkpoint_id=checkpoint_id)
+        return replace(result, workspace_matches_verification=matches)
+    return result
+
+
+def project_result(
+    turn: Turn, items: Sequence[Item], workspace: Path, database: Path, *, policy_revision: str,
+    approval_mode_changed: Callable[[Item], bool], children: tuple[ChildSummary, ...],
+) -> TurnResult:
+    last = next((i for i in reversed(items) if i.kind == ItemKind.TURN_STATUS), None)
+    reason = last.payload.get("reason") if last else None
+    dimension = last.payload.get("budget_dimension") if last else None
+    hooks = pending_stop_hooks(items)
+    operator = turn.binding.get("operator_tool")
+    receipt = operator_tool_result(items, operator) if isinstance(operator, str) else None
+    mode_changed = {
+        item.seq for item in items
+        if item.kind == ItemKind.APPROVAL_REQUEST and approval_mode_changed(item)
+    }
+    result = TurnResult(
+        turn_id=turn.turn_id,
+        status=TurnStatus(turn.status),
+        output=tool_result_text(receipt.payload) if receipt is not None else _last_model_response_text(items),
+        reason=reason if isinstance(reason, str) else None,
+        budget_dimension=dimension if isinstance(dimension, str) and reason == "budget_exhausted" else None,
+        children_summary=children,
+        pending_approvals=tuple(approval for approval in pending_approval_summaries(
+            items, policy_revision=policy_revision,
+        ) if approval.request_seq not in mode_changed),
+        unknown_calls=tuple(dict.fromkeys((*unknown_tool_results(items), *hooks))),
+        pending_resolutions=pending_resolutions(
+            items, hooks, workspace, database,
+        )
+        if turn.status == TurnStatus.PAUSED and isinstance(reason, str) and reason in RESOLUTION_PAUSES else (),
+        notices=tuple(
+            PermissionNotice(kind, text, event_id)
+            for item in items if item.kind == ItemKind.PERMISSION_NOTICE
+            if isinstance(kind := item.payload.get("kind"), str)
+            and isinstance(text := item.payload.get("text"), str)
+            and isinstance(event_id := item.payload.get("event_id"), str)
+        ),
+    )
+    return with_verification(result, turn, items)

@@ -25,7 +25,51 @@ from praxis.interfaces.sdk import (
     open_session_controls,
 )
 from praxis.store.artifacts import ArtifactStore
+from praxis.store.log import ItemEntry
 from tests.praxis.acceptance.test_background_host import HostCLI
+
+
+def test_turn_review_survives_reopen_and_unknown_items(tmp_path: Path) -> None:
+    note = tmp_path / "note.txt"
+    note.write_bytes(b"initial")
+
+    async def run() -> None:
+        writer = open_session(tmp_path, ScriptedAdapter([
+            ModelResponse("", (ModelToolCall("baseline", "read", {"path": note.name}),), Usage(1, 1), "tool_calls"),
+            ModelResponse(
+                content="", tool_calls=(ModelToolCall("edit", "write", {"path": note.name, "content": "saved"}),),
+                usage=Usage(1, 1), finish_reason="tool_calls",
+            ),
+            ModelResponse(content="done", tool_calls=(), usage=Usage(1, 1), finish_reason="stop"),
+        ]), thread_id="review")
+        try:
+            result = await writer.submit("Edit note.txt")
+            assert result.status is TurnStatus.COMPLETED
+            assert writer.review_checkpoint(result.turn_id) is None
+        finally:
+            await writer.aclose()
+
+        control = open_session_controls(tmp_path, thread_id="review")
+        try:
+            assert control.review_checkpoint(result.turn_id) is None
+            saved, files, partial = control.review_turn(result.turn_id)
+            assert saved and saved.trigger == "turn_review" and not partial
+            assert [(file.before, file.after) for file in files] == [(b"initial", b"saved")]
+            control.store.append_items("review", result.turn_id, [ItemEntry("future_kind", {"version": 2})])
+        finally:
+            await control.aclose()
+
+        note.write_bytes(b"later manual change")
+        reopened = open_session_controls(tmp_path, thread_id="review")
+        try:
+            assert reopened.review_turn(result.turn_id) == (saved, files, False)
+            assert len([item for item in reopened.items() if item.kind == ItemKind.TURN_REVIEW]) == 1
+            assert reopened.items()[-1].kind == "future_kind"
+            assert note.read_bytes() == b"later manual change"
+        finally:
+            await reopened.aclose()
+
+    asyncio.run(run())
 
 
 def test_operator_rewind_reopens_an_approval_without_a_model(tmp_path: Path) -> None:
@@ -34,6 +78,7 @@ def test_operator_rewind_reopens_an_approval_without_a_model(tmp_path: Path) -> 
     note = workspace / "note.txt"
     note.write_bytes(b"before")
     adapter = ScriptedAdapter([
+        ModelResponse("", (ModelToolCall("baseline", "read", {"path": note.name}),), Usage(1, 1), "tool_calls"),
         ModelResponse(
             content="", tool_calls=(ModelToolCall("edit", "write", {"path": "note.txt", "content": "after"}),),
             finish_reason="tool_calls", usage=Usage(1, 1),
@@ -87,6 +132,7 @@ def test_cli_checkpoint_rewind_uses_ordinary_resume_without_model_credentials(tm
     note.write_bytes(b"initial")
     script = tmp_path / "model.json"
     script.write_text(json.dumps([
+        {"content": "", "tool_calls": [{"call_id": "baseline", "name": "read", "arguments": {"path": note.name}}]},
         {"content": "", "tool_calls": [{
             "call_id": "change", "name": "write", "arguments": {"path": "note.txt", "content": "modified"},
         }]},
@@ -124,7 +170,7 @@ def test_operator_commits_only_attributed_paths_with_explicit_approval(tmp_path:
     head = _git(tmp_path, "rev-parse", "HEAD")
 
     def frame(*calls: ModelToolCall) -> ModelResponse:
-        return ModelResponse("", calls, Usage(1, 1), "tool_calls" if calls else "stop")
+        return ModelResponse("" if calls else "done", calls, Usage(1, 1), "tool_calls" if calls else "stop")
 
     async def run() -> None:
         session = open_session(tmp_path, ScriptedAdapter([

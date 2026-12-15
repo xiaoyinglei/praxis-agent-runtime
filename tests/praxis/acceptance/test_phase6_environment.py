@@ -150,6 +150,7 @@ def test_atomic_write_enospc_keeps_prior_bytes_and_records_failed_tool(tmp_path:
     note.write_bytes(b"previous bytes\n")
     script = tmp_path / "write.json"
     script.write_text(json.dumps([
+        {"content": "", "tool_calls": [{"call_id": "baseline", "name": "read", "arguments": {"path": "note.txt"}}]},
         {"content": "", "tool_calls": [{"call_id": "write-note", "name": "write",
                          "arguments": {"path": "note.txt", "content": "replacement"}}]},
         {"content": "response after the write attempt"},
@@ -165,7 +166,8 @@ def test_atomic_write_enospc_keeps_prior_bytes_and_records_failed_tool(tmp_path:
     assert not list(cli.workspace.rglob(".praxis-write-*"))
     with closing(open_session_controls(cli.workspace, thread_id="default", read_only=True)) as controls:
         old_turn, = controls.turns()
-        failed_tool, = [item for item in controls.items() if item.kind == ItemKind.TOOL_RESULT]
+        baseline, failed_tool = [item for item in controls.items() if item.kind == ItemKind.TOOL_RESULT]
+        assert (baseline.payload["call_id"], baseline.payload["status"]) == ("baseline", "ok")
         assert failed_tool.payload["call_id"] == "write-note"
         assert failed_tool.payload["status"] == "error"
         assert "fixture: no space during atomic file flush" in repr(failed_tool.payload)

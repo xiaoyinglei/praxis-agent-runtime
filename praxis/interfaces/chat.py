@@ -216,10 +216,11 @@ class Chat:
 
     async def resume(
         self, turn_id: str, *, confirm: bool = False, reconcile: Reconcile | None = None,
+        resolutions: Mapping[str, str] | None = None,
         extend: Mapping[str, int] | None = None,
     ) -> ChatOutput:
         ready = None
-        if not confirm and not reconcile and not extend:
+        if not confirm and not reconcile and not resolutions and not extend:
             ready = next((
                 decision for decision in self.session.ready_approvals()
                 if decision.turn_id == turn_id
@@ -236,12 +237,14 @@ class Chat:
                 raise ValueError(f"Turn {turn_id} has no resumable status")
             job = await asyncio.to_thread(
                 self.jobs.enqueue_resume, uuid4().hex, turn_id, status_seq=status_seq, confirm=confirm,
-                reconcile=reconcile, extend=extend,
+                reconcile=reconcile, extend=extend, resolutions=resolutions,
             )
             return await self._watch_job(job)
         async with self._executor_for(turn_id) as session:
             if ready is None:
-                return await session.resume(turn_id, confirm=confirm, reconcile=reconcile, extend=extend)
+                return await session.resume(
+                    turn_id, confirm=confirm, reconcile=reconcile, resolutions=resolutions, extend=extend,
+                )
             with session.claim_execution(turn_id) as ownership:
                 return await session.resume_owned(
                     turn_id, ownership, approval_request_seq=ready.request_seq, approval_pause_seq=ready.pause_seq,
@@ -309,10 +312,21 @@ async def _exit(_ctx: Chat, args: Sequence[str]) -> None:
     raise ExitChat
 
 
+def parse_resolutions(specs: Sequence[str]) -> dict[str, str]:
+    resolutions = {}
+    for spec in specs:
+        token, _, action = spec.partition("=")
+        if not token or not action or token in resolutions:
+            raise ValueError("--resolve expects each pending ID once as ID=ACTION")
+        resolutions[token] = action
+    return resolutions
+
+
 async def _resume(ctx: Chat, args: Sequence[str]) -> ChatOutput:
     parser = _Arguments("/resume")
     parser.add_argument("turn")
     parser.add_argument("--confirm", action="store_true")
+    parser.add_argument("--resolve", action="append", default=[], metavar="ID=ACTION")
     parser.add_argument("--reconcile", action="append", default=[], metavar="ID=ok|failed")
     dimensions = ("tokens", "cost_micros", "steps", "web_requests", "browser_requests")
     for dimension in dimensions:
@@ -328,7 +342,10 @@ async def _resume(ctx: Chat, args: Sequence[str]) -> ChatOutput:
         dimension: amount for dimension in dimensions
         if (amount := getattr(parsed, f"extend_{dimension}")) is not None
     }
-    return await ctx.resume(parsed.turn, confirm=parsed.confirm, reconcile=reconcile or None, extend=extend or None)
+    return await ctx.resume(
+        parsed.turn, confirm=parsed.confirm, reconcile=reconcile or None, extend=extend or None,
+        resolutions=parse_resolutions(parsed.resolve) or None,
+    )
 
 
 async def _cancel(ctx: Chat, args: Sequence[str]) -> str:

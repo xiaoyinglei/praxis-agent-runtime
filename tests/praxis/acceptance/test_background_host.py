@@ -134,10 +134,16 @@ def test_steer_and_approval_continue_the_same_background_turn(cli: HostCLI, tmp_
                                         "arguments": {"path": "note.txt", "content": content}}]},
         {"content": "the note is ready"},
     ]), encoding="utf-8")
+    host_script = tmp_path / "background.json"
+    host_script.write_text(json.dumps([
+        {"content": "", "tool_calls": [{"call_id": "old-write", "name": "write",
+                                        "arguments": {"path": "note.txt", "content": "stale"}}]},
+        *json.loads(script.read_text(encoding="utf-8")),
+    ]), encoding="utf-8")
     (cli.db.parent).mkdir()
     policy = PermissionPolicy(tools=(ToolRule(pattern="write", decision="ask"),))
     (cli.db.parent / "permissions.json").write_text(policy.model_dump_json(), encoding="utf-8")
-    cli.run("host", "start", "--scripted", str(script), "--scripted-delay", "2")
+    cli.run("host", "start", "--scripted", str(host_script), "--scripted-delay", "2")
     receipt = json.loads(cli.run("run", "Write the requested note.", "--background", "--thread", "note"))
     assert receipt["state"] == "queued"
     controls = open_session_controls(cli.workspace, thread_id="note", read_only=True)
@@ -147,6 +153,10 @@ def test_steer_and_approval_continue_the_same_background_turn(cli: HostCLI, tmp_
         paused = _wait_for(lambda: _turn_with_status(controls, "paused"))
         assert paused.turn_id == turn.turn_id
         (approval,) = controls.result(turn.turn_id).pending_approvals
+        assert approval.call_id == "write-note"
+        stale = [item for item in controls.items() if item.payload.get("call_id") == "old-write"]
+        assert not any(item.kind == ItemKind.TOOL_CALL for item in stale)
+        assert [item.payload["status"] for item in stale if item.kind == ItemKind.TOOL_RESULT] == ["not_executed"]
         cursor = max(item.seq for item in controls.items())
         note = cli.workspace / "note.txt"
         assert not note.exists()

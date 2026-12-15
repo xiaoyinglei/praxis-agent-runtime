@@ -355,3 +355,14 @@ def test_no_second_plan_ledger() -> None:
         f"MAX_PLAN_STEPS must be an int literal, got {ast.dump(value) if value else None}"
     )
     assert value.value == 20, f"MAX_PLAN_STEPS must be 20, got {value.value}"
+
+
+def test_live_plan_matches_restored_progress_and_does_not_invent_a_version(plan_ctx):
+    steps = [{"step": str(i), "status": s} for i, s in enumerate(("completed", "in_progress", "pending"))]
+    result = asyncio.run(execute(ToolCall("plan", "update_plan", {"plan": steps}), plan_ctx))
+    assert result.status.value == "ok"
+    snapshot = latest_plan(plan_ctx.store.read_items("thread-plan"))
+    assert snapshot is not None
+    assert "plan v3" not in result.text
+    for step in snapshot.steps:
+        assert f"{step.step_id} ({step.status}): {step.step}" in result.text

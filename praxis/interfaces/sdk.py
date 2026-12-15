@@ -61,6 +61,8 @@ from __future__ import annotations
 
 import os
 import stat
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 from praxis.adapters.browser_plugin.install import BrowserPluginError, BrowserPluginStatus, browser_plugin_store
@@ -218,16 +220,43 @@ from praxis.protocol.permission import (
 )
 from praxis.protocol.plan import PlanSnapshot
 from praxis.protocol.policy import NetworkRule, PathRule, PermissionPolicy, ToolRule
+from praxis.protocol.session import SessionOptions
 from praxis.protocol.skills import SkillCatalog, SkillManifest
 from praxis.protocol.tools import ToolSource
 from praxis.protocol.workspaces import CheckpointConflictError, CheckpointError, CheckpointPreview, WorkspaceCheckpoint
 from praxis.store.artifacts import ArtifactStore
+from praxis.store.log import Store
 from praxis.store.turns import Turn
-from praxis.store.verify import VerifyReport
+from praxis.store.verify import VerifyReport, verify_store
 from praxis.tools.builtins.agent_tools import create_agent_tools
 from praxis.tools.builtins.skills import create_invoke_skill_tool, load_skill_catalog
 
 open_session = build_session
+
+
+class HistoryReader:
+    """Read durable history without running recovery, discovery or migrations."""
+
+    def __init__(self, store: Store) -> None:
+        self._store = store
+
+    def verify(self) -> VerifyReport:
+        return verify_store(self._store)
+
+    def items(self, thread_id: str, *, after_seq: int = 0) -> list[Item]:
+        return self._store.read_items(thread_id, after_seq=after_seq)
+
+
+@contextmanager
+def open_reader(workspace: str | Path = ".", *, db_path: Path | None = None) -> Iterator[HistoryReader]:
+    path = (db_path if db_path is not None else Path(workspace) / ".praxis" / "praxis.sqlite").resolve()
+    if not path.is_file():
+        raise FileNotFoundError(f"database does not exist: {path}")
+    store = Store(path, read_only=True)
+    try:
+        yield HistoryReader(store)
+    finally:
+        store.close()
 
 
 def read_channel_configuration(path: Path) -> bytes:
@@ -342,6 +371,7 @@ __all__ = [
     "SearchProvider",
     "SearchProviderConfig",
     "Session",
+    "SessionOptions",
     "SkillCatalog",
     "SkillManifest",
     "StdioServerConfig",
@@ -396,6 +426,7 @@ __all__ = [
     "model_adapter_for",
     "normalize_mcp_name",
     "open_channels",
+    "open_reader",
     "open_session",
     "open_session_controls",
     "probe_model",

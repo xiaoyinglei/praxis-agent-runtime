@@ -58,11 +58,17 @@ class CompletionEvidence:
     digest: str
     blockers: tuple[CompletionBlocker, ...]
     proof_ids: tuple[str, ...]
+    # A negative receipt explains the pause but cannot satisfy a requirement.
+    failed_checks: tuple[tuple[str, str, str], ...] = ()
+    ci_passed: tuple[str, ...] = ()
+    verified_checks: tuple[tuple[str, str], ...] = ()
 
     def payload(self) -> dict[str, JsonValue]:
         return {
             "version": self.version, "digest": self.digest,
             "blockers": tuple(blocker.payload() for blocker in self.blockers), "proof_ids": self.proof_ids,
+            "verified_version": self.version, "failed_checks": self.failed_checks, "ci_passed": self.ci_passed,
+            "verified_checks": self.verified_checks,
         }
 
 
@@ -113,18 +119,33 @@ def _verification_target(
     return source if isinstance(source, str) else None, None
 
 
+def verification_outcome(
+    result: Item, facts: Mapping[str, JsonValue], check: str,
+) -> Literal["passed", "failed", "unknown"]:
+    """Only an actual exit on the same inputs is evidence about the check."""
+    revision, version, code = (facts.get(key) for key in ("check_revision", "version", "exit_code"))
+    if (
+        facts.get("check") != check or not isinstance(revision, str) or not revision
+        or facts.get("observed_check_revision") != revision or not isinstance(version, str) or not version
+        or facts.get("observed_version") != version or type(code) is not int
+    ):
+        return "unknown"
+    if result.payload.get("status") == ResultStatus.OK and code == 0:
+        return "passed"
+    if (result.payload.get("status") == ResultStatus.ERROR and code != 0
+            and result.payload.get("error_code") == "verification_failed"):
+        return "failed"
+    return "unknown"
+
+
 def _verification_receipt(
     result: Item, arguments: Mapping[str, JsonValue], facts: Mapping[str, JsonValue],
     check: str, source: str,
 ) -> VerificationReceipt | None:
     revision, selector, version = (facts.get(key) for key in ("check_revision", "selector", "version"))
     tree, baseline = facts.get("tree"), facts.get("baseline_checkpoint_id")
-    exit_code = facts.get("exit_code")
     if (
-        result.payload.get("status") != ResultStatus.OK or facts.get("check") != check
-        or not isinstance(revision, str) or facts.get("observed_check_revision") != revision
-        or not isinstance(version, str) or facts.get("observed_version") != version
-        or type(exit_code) is not int or exit_code != 0
+        not isinstance(revision, str) or not isinstance(version, str)
         or (tree is not None and not isinstance(tree, str))
         or (baseline is not None and not isinstance(baseline, str))
         or ("source_turn_id" in facts and facts["source_turn_id"] != source)
@@ -139,11 +160,15 @@ def _verification_receipt(
     return VerificationReceipt(check, revision, selector, version, tree, baseline, source)
 
 
+type CheckProof = tuple[str, str, str]  # check name, current version, result item ID
+
+
 def _local_checks(
     checks: tuple[str, ...], results: Sequence[ToolProof], mutation: int, source: str,
     delivery: DeliveryJournal | None, commit: DeliveryCommitResult | None, current_check: CurrentCheck | None,
-) -> tuple[tuple[str, str, str], ...]:
-    verified: list[tuple[str, str, str]] = []
+) -> tuple[tuple[CheckProof, ...], tuple[CheckProof, ...]]:
+    verified: list[CheckProof] = []
+    failed: list[CheckProof] = []
     pending = set(checks)
     for dispatch, result, facts in reversed(results):
         if not pending or result.seq <= mutation:
@@ -160,6 +185,9 @@ def _local_checks(
         pending.remove(check)
         if dispatch.seq <= mutation or current_check is None:
             continue
+        outcome = verification_outcome(result, facts, check)
+        if outcome == "unknown":
+            continue
         receipt = _verification_receipt(result, args, facts, check, source)
         if receipt is None or (receipt.selector == "preview_id" and receipt.tree != target_tree):
             continue
@@ -168,8 +196,9 @@ def _local_checks(
         ):
             continue
         if (version := current_check(receipt, commit)) is not None:
-            verified.append((check, version, result.item_id))
-    return tuple(verified)
+            receipts = verified if outcome == "passed" else failed
+            receipts.append((check, version, result.item_id))
+    return tuple(verified), tuple(failed)
 
 
 def _child_dispositions(results: Sequence[ToolProof], parent: str) -> dict[str, Item]:
@@ -307,6 +336,9 @@ def evaluate_completion(
     ]
     facts: list[JsonValue] = []
     proofs: list[str] = []
+    verified: tuple[CheckProof, ...] = ()
+    failed: tuple[CheckProof, ...] = ()
+    ci_passed: tuple[str, ...] = ()
     version = None
     if policy is not None and (
         policy.local_checks or policy.integrate_write_children or policy.commit_branch is not None
@@ -332,7 +364,9 @@ def evaluate_completion(
             else:
                 blockers.append(CompletionBlocker("commit_required", policy.commit_branch))
 
-        verified = _local_checks(policy.local_checks, results, mutation, turn_id, delivery, commit, current_check)
+        verified, failed = _local_checks(
+            policy.local_checks, results, mutation, turn_id, delivery, commit, current_check,
+        )
         verified_names = {check for check, _, _ in verified}
         versions = {observed for _, observed, _ in verified}
         proofs.extend(proof_id for _, _, proof_id in verified)
@@ -368,9 +402,14 @@ def evaluate_completion(
             facts.append(observation)
             if blocker is not None:
                 blockers.append(blocker)
+            else:
+                ci_passed = policy.ci.checks
 
     digest = sha256(canonical_json([
         policy.model_dump(mode="json") if policy is not None else None,
         version, facts, sorted(proofs), [blocker.payload() for blocker in blockers],
     ]).encode()).hexdigest()
-    return CompletionEvidence(version, digest, tuple(blockers), tuple(proofs))
+    return CompletionEvidence(
+        version, digest, tuple(blockers), tuple(proofs), failed_checks=failed, ci_passed=ci_passed,
+        verified_checks=tuple((name, proof) for name, _, proof in verified),
+    )

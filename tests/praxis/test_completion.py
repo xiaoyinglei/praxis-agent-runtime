@@ -26,6 +26,7 @@ from praxis.protocol.agents import ROOT_WORKSPACE_KEY
 from praxis.protocol.channel_delivery import CIRequest, GitTarget, PublicationIntent, PublicationRequest
 from praxis.protocol.channels import ChannelRegistration, OutboxState
 from praxis.protocol.completion import CompletionCI, CompletionPolicy, CompletionPublication, completion_from_binding
+from praxis.protocol.delivery import DeliveryConflictError
 from praxis.protocol.items import ItemKind
 from praxis.protocol.json import JsonValue
 from praxis.protocol.models import ModelResponse, ModelToolCall, Usage
@@ -94,6 +95,9 @@ def test_sdk_completion_resumes_with_live_receipts_and_rejects_an_external_save(
         try:
             first = await session.submit("complete the task")
             assert (first.status, first.reason) == (TurnStatus.PAUSED, "completion_blocked")
+            assert first.verification == "pending"
+            assert first.verification_checks == ("smoke",)
+            assert first.verification_version is None and not first.verification_proof_ids
             assert completion_from_binding(session.status(first.turn_id).binding) == policy
             items = session.store.read_turn_items(first.turn_id)
             feedback, = [item for item in items if item.kind == ItemKind.COMPLETION_FEEDBACK]
@@ -103,12 +107,13 @@ def test_sdk_completion_resumes_with_live_receipts_and_rejects_an_external_save(
 
         config = workspace / ".praxis" / "delivery_checks.json"
 
-        async def verify(command: str, expected: TurnStatus) -> None:
+        async def verify(command: str, expected: TurnStatus, verdict: str) -> None:
             config.write_text(json.dumps({"checks": {"smoke": {"command": command}}}), encoding="utf-8")
             controls = open_session_controls(workspace, thread_id=_ROOT)
             try:
                 pending = await controls.verify_changes("smoke", current=True, source_turn_id=first.turn_id)
                 if not probe_backend().available:
+                    assert pending.verification == "unknown"
                     assert pending.status is TurnStatus.FAILED
                     assert not pending.pending_approvals
                     results = [item.payload for item in controls.items() if item.kind == ItemKind.TOOL_RESULT]
@@ -118,37 +123,59 @@ def test_sdk_completion_resumes_with_live_receipts_and_rejects_an_external_save(
                     )
                     return
                 approval, = pending.pending_approvals
+                assert pending.verification == "pending" and pending.verification_checks == ("smoke",)
                 checked = await controls.resume(pending.turn_id, approval={approval.call_id: "allow"})
                 assert checked.status is expected, checked
+                assert checked.verification == verdict, checked
+                assert checked.verification_checks == ("smoke",)
+                if verdict == "unknown":
+                    assert checked.reason == "verification_unavailable"
+                    assert not checked.verification_proof_ids and checked.verification_version is None
+                else:
+                    assert checked.verification_version and len(checked.verification_proof_ids) == 1
+                assert controls.result(checked.turn_id).verification == checked.verification
             finally:
                 await controls.aclose()
 
-        async def resume(expected: TurnStatus) -> None:
+        async def resume(expected: TurnStatus, verification: str) -> None:
             adapter = ScriptedAdapter([])
             reopened = open_session(workspace, adapter, resume_turn_id=first.turn_id)
             try:
                 resumed = await reopened.resume(first.turn_id)
                 assert resumed.status is expected, resumed
+                assert resumed.verification == verification
+                assert reopened.result(first.turn_id).verification == verification
+                if verification == "passed":
+                    receipt = next(item for item in reversed(reopened.items()) if item.kind == ItemKind.TOOL_RESULT)
+                    assert resumed.verification_version and resumed.verification_checks == ("smoke",)
+                    assert resumed.verification_proof_ids == (receipt.item_id,)
                 assert adapter.last_request is None
             finally:
                 await reopened.aclose()
 
-        await verify("exit 1", TurnStatus.FAILED)
-        await resume(TurnStatus.PAUSED)
+        await verify("exit 1", TurnStatus.FAILED, "failed")
+        await resume(TurnStatus.PAUSED, "failed" if probe_backend().available else "pending")
         if not probe_backend().available:
             return  # The denied check cannot satisfy the original Turn's completion policy.
         empty = workspace / "empty"
         empty.mkdir()
-        await verify("test ! -d empty", TurnStatus.FAILED)
+        await verify("test ! -d empty", TurnStatus.FAILED, "unknown")
         empty.rmdir()
         command = 'test "$(cat note.txt)" = ready && printf isolated > marker.txt'
-        await verify(command, TurnStatus.COMPLETED)
+        await verify(command, TurnStatus.COMPLETED, "passed")
         note.write_text("editor change\n", encoding="utf-8")
-        await resume(TurnStatus.PAUSED)
+        await resume(TurnStatus.PAUSED, "pending")
         assert note.read_text(encoding="utf-8") == "editor change\n"
         note.write_text("ready\n", encoding="utf-8")
-        await verify(command, TurnStatus.COMPLETED)
-        await resume(TurnStatus.COMPLETED)
+        await verify(command, TurnStatus.COMPLETED, "passed")
+        await resume(TurnStatus.COMPLETED, "passed")
+        status = CliRunner().invoke(app, ["status", first.turn_id, "--workspace", str(workspace), "--thread", _ROOT])
+        assert status.exit_code == 0 and "verification: passed" in status.output and "smoke" in status.output
+        assert "workspace matches checked version" in status.output
+        note.write_text("new work after completion\n", encoding="utf-8")
+        changed = CliRunner().invoke(app, ["status", first.turn_id, "--workspace", str(workspace), "--thread", _ROOT])
+        assert changed.exit_code == 0 and "verification: passed" in changed.output
+        assert "workspace differs from checked version" in changed.output
         assert not (workspace / "marker.txt").exists()
 
     asyncio.run(run())
@@ -164,11 +191,14 @@ def _record(
     store: Store, turn: str, name: str, args: dict[str, JsonValue], metadata: dict[str, JsonValue], *,
     status: str = "ok", source: str = "builtin",
 ) -> None:
+    window, = store.append_items(_ROOT, turn, [ItemEntry(ItemKind.MODEL_RESPONSE, {
+        "tool_calls": ({"call_id": name, "name": name, "arguments": args},),
+    })])
     call = store.append_items(_ROOT, turn, [ItemEntry(ItemKind.TOOL_CALL, {
-        "source": source, "call_id": name, "tool_name": name, "window_seq": 1, "arguments": args,
+        "source": source, "call_id": name, "tool_name": name, "window_seq": window.seq, "arguments": args,
     })])[0]
     store.append_items(_ROOT, turn, [ItemEntry(ItemKind.TOOL_RESULT, {
-        "dispatch_item_id": call.item_id, "call_id": name, "tool_name": name, "window_seq": 1,
+        "dispatch_item_id": call.item_id, "call_id": name, "tool_name": name, "window_seq": window.seq,
         "status": status, "metadata": metadata,
     })])
 
@@ -278,9 +308,13 @@ def committed_workspace(tmp_path: Path) -> Iterator[tuple[Store, Path, DeliveryJ
         journal = DeliveryJournal(store, _ROOT, workspace, GitDelivery(workspace))
         branch, message = "praxis/delivery", "Delivery"
         preview = journal.preview(_TURN, branch, message)
+        args = {"preview_id": preview.preview_id, "branch_name": branch, "message": message}
+        window, = store.append_items(_ROOT, _OTHER, [ItemEntry(ItemKind.MODEL_RESPONSE, {
+            "tool_calls": ({"call_id": "commit", "name": "commit_changes", "arguments": args},),
+        })])
         call = store.append_items(_ROOT, _OTHER, [ItemEntry(ItemKind.TOOL_CALL, {
-            "source": "builtin", "call_id": "commit", "tool_name": "commit_changes", "window_seq": 1,
-            "arguments": {"preview_id": preview.preview_id, "branch_name": branch, "message": message},
+            "source": "builtin", "call_id": "commit", "tool_name": "commit_changes", "window_seq": window.seq,
+            "arguments": args,
         })])[0]
         with WorkspaceWriteLock(workspace) as lock:
             assert lock.try_acquire()
@@ -288,13 +322,35 @@ def committed_workspace(tmp_path: Path) -> Iterator[tuple[Store, Path, DeliveryJ
         assert result.status == "committed"
         sha = result.intent.commit_sha
         store.append_items(_ROOT, _OTHER, [ItemEntry(ItemKind.TOOL_RESULT, {
-            "dispatch_item_id": call.item_id, "call_id": "commit", "tool_name": "commit_changes", "window_seq": 1,
-            "status": "ok", "metadata": {"workspace": str(workspace), "target_ref": preview.target_ref,
+            "dispatch_item_id": call.item_id, "call_id": "commit", "tool_name": "commit_changes",
+            "window_seq": window.seq, "status": "ok",
+            "metadata": {"workspace": str(workspace), "target_ref": preview.target_ref,
                                          "commit_sha": sha, "preview_id": preview.preview_id},
         })])
         yield store, workspace, journal, sha
     finally:
         store.close()
+
+
+@pytest.mark.parametrize("writable", [True, False])
+def test_only_unaccounted_writers_invalidate_a_delivery_candidate(
+    committed_workspace: tuple[Store, Path, DeliveryJournal, str], writable: bool,
+) -> None:
+    store, _, journal, _ = committed_workspace
+    window, = store.append_items(_ROOT, _TURN, [ItemEntry(ItemKind.MODEL_RESPONSE, {
+        "tool_calls": ({"call_id": "process", "name": "bash", "arguments": {}},),
+    })])
+    store.append_items(_ROOT, _TURN, [ItemEntry(ItemKind.TOOL_CALL, {
+        "source": "builtin", "tool_name": "bash", "call_id": "process", "window_seq": window.seq,
+        "effects": ("execute_process",), "workspace_writable": writable, "arguments": {},
+    })])
+    branch = "praxis/delivery"
+    if writable:
+        assert journal.completion_commit(_TURN, branch) is None
+        with pytest.raises(DeliveryConflictError, match="incomplete"):
+            journal.preview(_TURN, branch, "Delivery")
+    else:
+        assert journal.completion_commit(_TURN, branch) is not None
 
 
 def test_commit_proof_binds_the_source_and_rechecks_the_live_candidate_and_ref(
@@ -431,6 +487,7 @@ def test_completion_rechecks_a_signed_head_change_before_terminal_commit(
             result = await source.resume(first.turn_id)
             assert attempted_completion
             assert (result.status, result.reason) == (TurnStatus.PAUSED, "completion_waiting")
+            assert result.verification == "pending" and result.verification_checks == ("7:unit",)
             candidates = [
                 item for item in source.store.read_turn_items(first.turn_id)
                 if item.kind == ItemKind.COMPLETION_CANDIDATE

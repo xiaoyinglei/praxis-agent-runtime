@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import stat
 import threading
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
@@ -12,6 +14,7 @@ from typing import Any
 
 import pytest
 
+import praxis
 from praxis.adapters.sandbox.base import probe_backend
 from praxis.core.budget import build_tree, exposure
 from praxis.interfaces.sdk import (
@@ -26,6 +29,8 @@ from praxis.interfaces.sdk import (
 from praxis.protocol.budget import Limits
 from praxis.protocol.models import CostMicros
 from tests.praxis.acceptance.test_background_host import HostCLI
+from tests.praxis.acceptance.test_dirty_delivery import _git
+from tests.praxis.acceptance.test_phase6_delivery_flow import _dirty_copy, _seed
 
 _THREAD = "continuity"
 _MODEL = "local-compaction-fixture"
@@ -43,18 +48,13 @@ _ROOT_COST_LIMIT = 80_150
 _BUDGET = Limits(cost_micros=_ROOT_COST_LIMIT)
 
 
-def _call(call: str, name: str, **arguments: str | int) -> dict[str, object]:
+def _call(call: str, name: str, **arguments: object) -> dict[str, object]:
     return {"index": 0, "id": call, "type": "function",
             "function": {"name": name, "arguments": json.dumps(arguments)}}
 
 
-@contextmanager
-def _provider() -> Iterator[tuple[str, list[dict[str, Any]]]]:
-    requests: list[dict[str, Any]] = []
-    sampling = 0
-    child_requests = 0
-    failed = False
-    tool_frames = [
+def _continuity_calls() -> list[dict[str, object]]:
+    return [
         _call("child", "spawn_subagent", task=_CHILD_TASK, max_cost_micros=_CHILD_SHARE),
         _call("before", "write", path="before.txt", content="written before compaction\n"),
         *[_call(f"read-{n}", "read", path="before.txt") for n in range(1, 4)],
@@ -62,8 +62,21 @@ def _provider() -> Iterator[tuple[str, list[dict[str, Any]]]]:
         _call(
             "amendment", "apply_patch", patch="*** Begin Patch\n*** Add File: approved.txt\n+approved\n*** End Patch",
         ),
+        _call(
+            "amendment", "apply_patch", patch="*** Begin Patch\n*** Add File: approved.txt\n+approved\n*** End Patch",
+        ),
         _call("resume-write", "write", path="resumed.txt", content="written following reopen\n"),
     ]
+
+
+@contextmanager
+def _provider(
+    tool_frames: list[dict[str, object]], *, summary: str, answer: str, lose_usage: bool = False,
+) -> Iterator[tuple[str, list[dict[str, Any]]]]:
+    requests: list[dict[str, Any]] = []
+    sampling = 0
+    child_requests = 0
+    failed = False
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, _format: str, *args: object) -> None:
@@ -74,7 +87,7 @@ def _provider() -> Iterator[tuple[str, list[dict[str, Any]]]]:
             request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             requests.append(request)
             if not request.get("tools"):
-                delta: dict[str, object] = {"content": _SUMMARY}
+                delta: dict[str, object] = {"content": summary}
                 finish = "stop"
             elif any(
                 row["role"] == "user" and _CHILD_TASK in str(row.get("content", ""))
@@ -94,12 +107,12 @@ def _provider() -> Iterator[tuple[str, list[dict[str, Any]]]]:
                         # Force the token threshold after several complete tool windows exist.
                         delta["content"] = " recorded" * 18_000
                     finish = "tool_calls"
-                elif not failed:
+                elif lose_usage and not failed:
                     failed = True
                     self.send_error(500, "fixture accepted a request without a usage receipt")
                     return
                 else:
-                    delta = {"content": _DONE}
+                    delta = {"content": answer}
                     finish = "stop"
                 sampling += 1
             frame = {"id": "local-response", "object": "chat.completion.chunk", "created": 0, "model": _MODEL}
@@ -170,7 +183,7 @@ def test_public_compaction_keeps_files_steering_and_approval_across_reopen(tmp_p
     def run(*args: str, code: int = 0) -> str:
         return cli.run(*args, "--thread", _THREAD, code=code)
 
-    with _provider() as (url, requests):
+    with _provider(_continuity_calls(), summary=_SUMMARY, answer=_DONE, lose_usage=True) as (url, requests):
         _register(cli, url)
         run("run", _PROMPT, "--model", _MODEL, "--completion-policy", str(completion),
             "--max-cost-micros", str(_ROOT_COST_LIMIT), code=2)
@@ -213,7 +226,16 @@ def test_public_compaction_keeps_files_steering_and_approval_across_reopen(tmp_p
             run("steer", _STEERING, "--expected-turn-id", source.turn_id)
             run("approve", source.turn_id, str(approval.request_seq), "allow")
             cursor = len(requests)
-            paused_output = run("resume", source.turn_id, "--allow", approval.call_id, "--model", _MODEL, code=2)
+            run("resume", source.turn_id, "--allow", approval.call_id, "--model", _MODEL, code=2)
+            replacement, = controls.result(source.turn_id).pending_approvals
+            assert replacement.request_seq is not None and replacement.request_seq > approval.request_seq
+            assert not (root / "approved.txt").exists()
+            obsolete, = [item for item in controls.items() if item.kind == ItemKind.TOOL_RESULT
+                         and item.payload["call_id"] == approval.call_id]
+            assert obsolete.payload["status"] == "not_executed"
+            assert obsolete.payload["metadata"]["reason"] == "request_changed"
+            run("approve", source.turn_id, str(replacement.request_seq), "allow")
+            paused_output = run("resume", source.turn_id, "--allow", replacement.call_id, "--model", _MODEL, code=2)
             assert "budget exhausted (cost_micros)" in paused_output
             waiting = controls.result(source.turn_id)
             assert (waiting.status, waiting.reason) == (TurnStatus.PAUSED, "budget_exhausted")
@@ -234,22 +256,25 @@ def test_public_compaction_keeps_files_steering_and_approval_across_reopen(tmp_p
             assert before_extension.used.cost_micros == 40_000 + settled_cost + 10
             assert before_extension.reserved.cost_micros == _CHILD_SHARE - 10
             assert exposure(before_extension).cost_micros == 40_000 + settled_cost + _CHILD_SHARE
-            # The reopen may also compact. Exactly two sampling attempts reach the model.
-            assert len([request for request in requests[cursor:] if request.get("tools")]) == 2
-            assert _DONE in run("resume", source.turn_id, "--extend-cost-micros", "40000", "--model", _MODEL)
+            # A fresh declaration after steering, a write, then a lost usage receipt.
+            assert len([request for request in requests[cursor:] if request.get("tools")]) == 3
+            # The replacement declaration costs another 10 micros. Reserve one full retry as well.
+            extension = 40_000 + 10
+            assert _DONE in run("resume", source.turn_id, "--extend-cost-micros", str(extension), "--model", _MODEL)
             assert controls.result(source.turn_id).status is TurnStatus.COMPLETED
             reopened = controls.items()
             scoped = [item for item in reopened if item.turn_id == source.turn_id]
             assert [item.payload["text"] for item in scoped if item.kind == ItemKind.USER_MESSAGE] == [_PROMPT]
             steering, = [item for item in scoped if item.kind == ItemKind.STEERING]
-            decision, = [item for item in scoped if item.kind == ItemKind.APPROVAL_DECISION]
-            consumed, = [item for item in scoped if item.kind == ItemKind.APPROVAL_CONSUMED]
-            assert steering.seq < decision.seq < consumed.seq
+            decision, renewed = [item for item in scoped if item.kind == ItemKind.APPROVAL_DECISION]
+            consumed, renewed_use = [item for item in scoped if item.kind == ItemKind.APPROVAL_CONSUMED]
+            assert steering.seq < decision.seq < consumed.seq < replacement.request_seq < renewed.seq < renewed_use.seq
             assert decision.payload["request_seq"] == consumed.payload["request_seq"] == approval.request_seq
+            assert renewed.payload["request_seq"] == renewed_use.payload["request_seq"] == replacement.request_seq
             assert all(item in reopened for item in original)
 
             normal = [request for request in requests[cursor:] if request.get("tools")]
-            assert len(normal) == 3
+            assert len(normal) == 4
             assert all(_STEERING in _wire_messages(request) for request in normal)
             assert all(
                 _SUMMARY in _wire_messages(request) and _wire_messages(request).count(_RAW) == 1 for request in normal
@@ -268,7 +293,7 @@ def test_public_compaction_keeps_files_steering_and_approval_across_reopen(tmp_p
             after_extension = build_tree(
                 controls.store, thread_id=_THREAD, turn_id=source.turn_id, root_limits=_BUDGET, unit_costs=_PRICES,
             )
-            assert after_extension.limits.cost_micros == _ROOT_COST_LIMIT + 40_000
+            assert after_extension.limits.cost_micros == _ROOT_COST_LIMIT + extension
             assert after_extension.reserved.cost_micros == 0
             received_cost = 10 * (len(requests) - 1)
             assert after_extension.used.cost_micros == 40_000 + received_cost
@@ -307,3 +332,130 @@ def test_public_compaction_keeps_files_steering_and_approval_across_reopen(tmp_p
         }))
     finally:
         controls.close()
+
+
+@pytest.mark.skipif(not probe_backend().available, reason="isolated Git verification needs a sandbox backend")
+def test_cli_to_public_sdk_preserves_an_edit_and_checks_the_delivered_executable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seed = tmp_path / "seed"
+    seed.mkdir()
+    _seed(seed)
+    cli = HostCLI(tmp_path)
+    root = cli.workspace
+    _dirty_copy(seed, root)
+    target = root / "entry.sh"
+    target.chmod(0o755)
+
+    def user_save(text: str) -> bytes:
+        target.write_text(text, encoding="utf-8")
+        _git(root, "-c", "user.name=User", "-c", "user.email=user@example.invalid",
+             "commit", "-qm", "user edit", "--only", "--", target.name)
+        return _git(root, "rev-parse", "HEAD")
+
+    original = '#!/bin/sh\necho "$(($1 + 1))"\n'
+    user_save(original)
+    branch = "praxis/entry"
+    policy = praxis.CompletionPolicy(local_checks=("regression",), commit_branch=branch)
+    completion = tmp_path / "completion.json"
+    completion.write_text(policy.model_dump_json())
+    (cli.db.parent / "permissions.json").write_text(json.dumps({"tools": [
+        {"pattern": "write", "decision": "ask"},
+    ]}))
+    checks = cli.db.parent / "delivery_checks.json"
+    command = json.loads(checks.read_text())["checks"]["regression"]["command"]
+    checks.write_text(json.dumps({"checks": {"regression": {
+        "command": 'test -x entry.sh && test "$(./entry.sh 5 0)" = 5 && ' + command,
+    }}}))
+    goal = "Fix entry.sh, keep executable mode, run regression and preserve my changes."
+    amendment = "Support a zero offset and keep my new header."
+    header = "#!/bin/sh\n# maintained by user\n"
+    updated = header + original.split("\n", 1)[1]
+    repaired = header + 'echo "$(($1 + ${2:-1}))"\n'
+    step = "Repair the executable"
+    calls = [
+        _call("plan", "update_plan", plan=[{"step": step, "status": "in_progress"}]),
+        *[_call(f"read-{path}", "read", path=path) for path in ("entry.sh", "offset.sh", "regression.sh", "entry.sh")],
+        _call("edit", "write", path="entry.sh", content="obsolete"),
+        _call("refresh", "read", path="entry.sh"),
+        _call("edit", "write", path="entry.sh", content=repaired),
+        _call("plan", "update_plan", plan=[{"step": step, "status": "completed"}]),
+    ]
+    summary = "entry.sh needs the second argument. Verify the delivery tree."
+
+    async def resume(turn_id: str, **kwargs: Any) -> praxis.TurnResult:
+        async with praxis.open_session(root, resume_turn_id=turn_id) as session:
+            return await session.resume(turn_id, **kwargs)
+
+    async def deliver(turn_id: str) -> praxis.TurnResult:
+        with praxis.open_controls(root, turn_id=turn_id) as controls:
+            preview = await controls.commit_preview(turn_id, branch, step)
+            assert preview.changed_paths == ("entry.sh",)
+            check = await controls.verify_changes("regression", preview_id=preview.preview_id)
+            approval, = check.pending_approvals
+            verified = await controls.resume(check.turn_id, approval={approval.call_id: "allow"})
+            assert verified.verification == "passed", verified
+            commit = await controls.commit(step, branch, expected_preview_id=preview.preview_id)
+            approval, = commit.pending_approvals
+            committed = await controls.resume(commit.turn_id, approval={approval.call_id: "allow"})
+            assert committed.status == praxis.TurnStatus.COMPLETED
+            with pytest.raises(ValueError, match="terminal"):
+                await controls.resume(commit.turn_id, approval={approval.call_id: "allow"})
+            return verified
+
+    with _provider(calls, summary=summary, answer="Ready for review.") as (url, requests):
+        _register(cli, url)
+        for key in ("PRAXIS_CONFIG_DIR", _CREDENTIAL):
+            monkeypatch.setenv(key, cli.env[key])
+        cli.run("run", goal, "--model", _MODEL, "--thread", _THREAD,
+                "--completion-policy", str(completion), "--max-steps", "20", code=2)
+        with praxis.open_controls(root, thread_id=_THREAD) as controls:
+            source, = controls.turns()
+            first, = controls.result(source.turn_id).pending_approvals
+            assert first.call_id == "edit"
+            assert any(item.kind == ItemKind.COMPACTION_BOUNDARY for item in controls.items())
+
+        base = user_save(updated)
+        index = (root / ".git" / "index").read_bytes()
+        cli.run("steer", amendment, "--thread", _THREAD, "--expected-turn-id", source.turn_id)
+        cursor = len(requests)
+        paused = asyncio.run(resume(source.turn_id, approval={"edit": "allow"}))
+        second, = paused.pending_approvals
+        assert second.call_id == first.call_id and second.request_seq > first.request_seq
+        assert target.read_text() == updated
+        blocked = asyncio.run(resume(source.turn_id, approval={"edit": "allow"}))
+        assert blocked.reason == "completion_blocked" and blocked.verification == "pending"
+        assert target.read_text() == repaired and stat.S_IMODE(target.stat().st_mode) == 0o755
+        for request in requests:
+            _assert_no_orphan_tool_result(request)
+        after = [_wire_messages(request) for request in requests[cursor:] if request.get("tools")]
+        assert after and all(goal in body and amendment in body and summary in body for body in after)
+        assert any("maintained by user" in body for body in after)
+        verified = asyncio.run(deliver(source.turn_id))
+        count = len(requests)
+        done = asyncio.run(resume(source.turn_id))
+        assert len(requests) == count
+        assert done.status == praxis.TurnStatus.COMPLETED and done.verification == "passed"
+        assert done.verification_proof_ids == verified.verification_proof_ids
+
+    sha = _git(root, "rev-parse", branch).decode().strip()
+    assert done.verification_version == sha
+    status = cli.run("status", source.turn_id, "--thread", _THREAD)
+    assert sha in status and "verification: passed" in status
+    # Delivery verified the selected tree, which excludes the separate user files.
+    assert "workspace differs from checked version" in status
+    assert _git(root, "rev-parse", "HEAD") == _git(root, "rev-parse", f"{branch}^") == base
+    assert (root / ".git" / "index").read_bytes() == index
+    assert _git(root, "diff", "--name-only", "HEAD", branch) == b"entry.sh\n"
+    assert _git(root, "ls-tree", branch, "entry.sh").startswith(b"100755 ")
+    assert _git(root, "show", f"{branch}:entry.sh") == repaired.encode()
+    assert (root / "notes.txt").read_bytes() == b"user unstaged\n"
+    assert (root / "scratch.txt").read_bytes() == b"user untracked\n"
+    with praxis.open_reader(root) as reader:
+        assert reader.verify().ok
+        results = [item.payload for item in reader.items(_THREAD)
+                   if item.turn_id == source.turn_id and item.kind == ItemKind.TOOL_RESULT]
+        assert [p["status"] for p in results if p["call_id"] == "edit"] == ["not_executed", "ok"]
+        assert [p["metadata"]["plan"][0]["status"] for p in results if p["call_id"] == "plan"] == [
+            "in_progress", "completed",
+        ]

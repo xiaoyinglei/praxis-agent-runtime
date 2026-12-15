@@ -15,8 +15,11 @@ from __future__ import annotations
 
 import fcntl
 import os
+from contextlib import ExitStack, suppress
 from pathlib import Path
 from types import TracebackType
+
+from praxis.core.execution import ExecutionIdentityError
 
 
 class ThreadBusy(RuntimeError):  # noqa: N818 — 设计 §5.8/§5.1 钉死的名字
@@ -43,16 +46,39 @@ def validate_thread_id(thread_id: str) -> None:
 class ThreadExecutionLock:
     """An acquired flock that can be handed to a driver without opening it again."""
 
-    def __init__(self, workspace: Path, thread_id: str) -> None:
+    def __init__(
+        self, workspace: Path, thread_id: str, *, create_workspace: bool = False,
+        expected_root: os.stat_result | None = None,
+    ) -> None:
         validate_thread_id(thread_id)
-        self._workspace = workspace.resolve()
+        if create_workspace:
+            workspace.mkdir(parents=True, exist_ok=True)
+        self._workspace = workspace.absolute()
         self._thread_id = thread_id
-        lock_dir = self._workspace / ".praxis" / "locks"
-        lock_dir.mkdir(parents=True, exist_ok=True)
-        fd = os.open(lock_dir / f"{thread_id}.lock", os.O_CREAT | os.O_RDWR, 0o644)
+        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        with ExitStack() as directories:
+            parent = os.open(self._workspace, flags)
+            directories.callback(os.close, parent)
+            self._root = os.fstat(parent)
+            if expected_root is not None and not os.path.samestat(self._root, expected_root):
+                raise ExecutionIdentityError("workspace changed before acquiring the execution lock")
+            for name in (".praxis", "locks"):
+                with suppress(FileExistsError):
+                    os.mkdir(name, dir_fd=parent)
+                parent = os.open(name, flags, dir_fd=parent)
+                directories.callback(os.close, parent)
+            lock_name = f"{thread_id}.lock"
+            flags = os.O_RDWR | os.O_NOFOLLOW
+            try:
+                fd = os.open(lock_name, flags | os.O_CREAT | os.O_EXCL, 0o644, dir_fd=parent)
+            except (FileExistsError, FileNotFoundError):
+                # Concurrent first claims may race at creation. Open only an existing lock.
+                fd = os.open(lock_name, flags, dir_fd=parent)
         try:
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                if not os.path.samestat(self._root, self._workspace.stat(follow_symlinks=False)):
+                    raise ExecutionIdentityError("workspace root changed during execution claim")
             except BlockingIOError as exc:
                 raise ThreadBusy(f"thread {thread_id!r} is executing in another process") from exc
         except BaseException:
@@ -61,7 +87,10 @@ class ThreadExecutionLock:
         self._fd: int | None = fd
 
     def check(self, workspace: Path, thread_id: str) -> None:
-        if self._fd is None or (self._workspace, self._thread_id) != (workspace.resolve(), thread_id):
+        if (
+            self._fd is None or (self._workspace, self._thread_id) != (workspace.absolute(), thread_id)
+            or not os.path.samestat(self._root, self._workspace.stat(follow_symlinks=False))
+        ):
             raise ValueError(f"execution lock does not own thread {thread_id!r} in {workspace}")
 
     def close(self) -> None:
@@ -80,9 +109,11 @@ class ThreadExecutionLock:
         self.close()
 
 
-def thread_execution_lock(workspace: Path, thread_id: str) -> ThreadExecutionLock:
+def thread_execution_lock(
+    workspace: Path, thread_id: str, *, create_workspace: bool = False, expected_root: os.stat_result | None = None,
+) -> ThreadExecutionLock:
     """Acquire a nonblocking exclusive flock, raising ThreadBusy if occupied."""
-    return ThreadExecutionLock(workspace, thread_id)
+    return ThreadExecutionLock(workspace, thread_id, create_workspace=create_workspace, expected_root=expected_root)
 
 
 

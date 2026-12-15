@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, PositiveInt, RootModel
+from pydantic import BaseModel, ConfigDict, Field, PositiveInt, RootModel
 
 type HostJobState = Literal["queued", "accepted", "finished", "rejected"]
 type HostOperation = Literal["start", "resume"]
@@ -50,4 +50,5 @@ class ResumeInput(BaseModel):
     confirm: bool = False
     approval_request_seq: PositiveInt | None = None
     reconcile: dict[str, Literal["ok", "failed"]]
+    resolutions: dict[str, str] = Field(default_factory=dict)
     extend: dict[str, int]

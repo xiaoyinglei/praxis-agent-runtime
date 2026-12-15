@@ -1,0 +1,33 @@
+{
+  "name": "read",
+  "description": "Read a workspace text file in byte pages (offset/max_bytes, returns next_offset when truncated) or line pages (start_line/max_lines, returns next_start_line when truncated). The two modes are mutually exclusive; line pages are also bounded by an internal byte budget, and a line larger than that budget is returned as a bounded preview with the cursor advanced past it (use byte pages for the remainder). Binary files are reported without their bytes.",
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "path": {
+        "type": "string",
+        "description": "File path relative to the workspace."
+      },
+      "offset": {
+        "type": "integer",
+        "description": "Byte offset to start reading (default 0)."
+      },
+      "max_bytes": {
+        "type": "integer",
+        "description": "Maximum bytes to return, 1..1000000 (default 16000)."
+      },
+      "start_line": {
+        "type": "integer",
+        "description": "One-based line to start reading (line mode), 1..10000000."
+      },
+      "max_lines": {
+        "type": "integer",
+        "description": "Maximum lines to return, 1..2000 (default 200, line mode)."
+      }
+    },
+    "required": [
+      "path"
+    ],
+    "additionalProperties": false
+  }
+}

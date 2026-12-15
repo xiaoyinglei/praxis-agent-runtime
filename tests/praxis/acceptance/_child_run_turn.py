@@ -326,8 +326,9 @@ def _install_slow_write_seam() -> None:
     """dispatch-after:write.run 先睡再真实写(父表与子重构共用工厂查找处)。"""
     real_create = composition_module.create_write_tool
 
-    def seam(root: Path) -> Tool:
-        tool = real_create(root)
+    def seam(root: Path, *, allow_external: bool) -> Tool:
+        assert allow_external is False  # This driver runs outside Workbench.
+        tool = real_create(root, allow_external=allow_external)
         real_run = tool.run
 
         async def slow_run(arguments: Mapping[str, JsonValue], exec_ctx: ToolExecContext) -> Any:
@@ -462,13 +463,32 @@ async def _amain_matrix(workspace: Path, scripts: Mapping[str, Any], thread_id: 
 
 
 async def _amain(workspace: Path, specs: list[Mapping[str, Any]], thread_id: str, variant: str) -> int:
-    if variant == "hold-write":
+    if variant in ("half-install", "before-cleanup"):
+        from praxis.tools.builtins import paths
+
+        rename = paths.rename_noreplace
+
+        def crash_at_rename(source: int, old: str, destination: int, new: str) -> None:
+            rename(source, old, destination, new)
+            if (variant == "half-install" and new.startswith(".praxis-write-old-")) or (
+                variant == "before-cleanup" and new == "draft.txt"
+            ):
+                os._exit(24)
+
+        paths.rename_noreplace = crash_at_rename
+    if variant in ("hold-write", "after-write"):
         create_write = composition_module.create_write_tool
 
-        def held_write(root: Path) -> Tool:
-            tool = create_write(root)
+        def held_write(root: Path, *, allow_external: bool) -> Tool:
+            assert allow_external is False
+            tool = create_write(root, allow_external=allow_external)
 
             async def run(arguments: Mapping[str, JsonValue], ctx: ToolExecContext) -> ToolResult:
+                if variant == "after-write":
+                    result = await tool.run(arguments, ctx)
+                    if result.status == "ok":
+                        os._exit(23)
+                    return result
                 while not (root / "release-write").exists():
                     await asyncio.sleep(0.02)
                 return await tool.run(arguments, ctx)

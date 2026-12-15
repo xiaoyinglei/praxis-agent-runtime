@@ -670,9 +670,9 @@ async def _apply_ops(
     expected = None if trusted is None else dict(trusted)
 
     def record(path: Path, before: FileImage | None, after: FileImage | None) -> None:
+        key = str(path)
+        changes.append(file_change(key, before, after))
         if expected is not None:
-            key = str(path)
-            changes.append(file_change(key, before, after))
             if after is None:
                 expected.pop(key, None)
             else:
@@ -779,8 +779,11 @@ def create_apply_patch_tool(workspace: Path) -> Tool:
         result = await _apply_ops(
             workspace, ops, exec_ctx.resolved_use, exec_ctx.workspace_write_fd, preimages, changes,
         )
-        if preimages is not None:
-            return replace(result, metadata={**result.metadata, "file_changes": tuple(changes)})
+        if exec_ctx.workspace_write_fd is not None or preimages is not None:
+            return replace(result, metadata={
+                **result.metadata, "file_changes": tuple(changes),
+                "coverage": "exact" if result.status is ResultStatus.OK else "partial" if changes else "unknown",
+            })
         return result
 
     def resolve_use(arguments: Mapping[str, JsonValue]) -> ResolvedUse:

@@ -1,10 +1,7 @@
 """阶段4 T3:turn/session 预算接线——记账、跨 resume steps、耗尽→PAUSED+补预算续跑。
 
 控制器裁决在此钉死:
-- R-T3-1 steps 双闸:``limits.steps``(树维度)耗尽 → PAUSED "budget_exhausted"
-  (约定预算,可 resume+extend 续跑);``max_steps`` 硬护栏 → FAILED
-  "step_limit_exceeded"(失控防御,保持 FAILED)。护栏比较基数改 R-PF-4 口径
-  (fold 声明轮数 + 本次重放轮自增),跨 pause/resume 累计;
+- 步数只由 Limits.steps 约束，未指定则不限制。达到额度暂停，追加额度后可跨进程续跑。
 - R-T3-2 binding 容错:键缺失/None → UNLIMITED(历史 turn 零扰动);畸形值 →
   UNLIMITED + 一次性诊断(fail-open,不炸既有 turn);
 - R-T3-3 extend 校验先于 transition:负值/bool/未知维度 → 拒绝,零写入零 transition;
@@ -32,7 +29,7 @@ from typer.testing import CliRunner
 from praxis.adapters.config.store import ConnectionEntry, ModelConfigStore, ModelEntry
 from praxis.adapters.models.scripted import ScriptedAdapter
 from praxis.core import session as session_module
-from praxis.core.budget import BudgetTracker
+from praxis.core.budget import BudgetTracker, fold_turn_facts
 from praxis.core.events import EventBus
 from praxis.core.recovery import sweep
 from praxis.core.statemachine import TurnStatus, transition
@@ -77,11 +74,14 @@ def _turn(store: Store, *, thread_id: str = THREAD, turn_id: str = TURN) -> None
     create_turn(store, turn_id=turn_id, thread_id=thread_id, binding={})
 
 
+_DEFAULT_USAGE = Usage(input_tokens=3, output_tokens=5)
+
+
 def _resp(
     content: str,
     calls: tuple[tuple[str, str, dict[str, Any]], ...] = (),
     *,
-    usage: Usage = Usage(input_tokens=3, output_tokens=5),
+    usage: Usage = _DEFAULT_USAGE,
 ) -> ModelResponse:
     return ModelResponse(
         content=content,
@@ -123,7 +123,6 @@ def _deps(
     tools: Mapping[str, Tool],
     *,
     budget: BudgetTracker | None = None,
-    max_steps: int = 50,
     compact_limit_tokens: int | None = None,
     measure_tokens: Callable[[WireRequest], int] | None = None,
 ) -> TurnDeps:
@@ -135,14 +134,15 @@ def _deps(
         permissions=PermissionContext(workspace=str(workspace), policy=PermissionPolicy(), mode="on-request"),
         workspace=workspace,
         system_prompt="test-agent system prompt",
-        max_steps=max_steps,
         budget=budget,
         compact_limit_tokens=compact_limit_tokens,
         measure_tokens=measure_tokens,
     )
 
 
-def _tracker(store: Store, limits: Limits, *, unit_costs: CostMicros | None = None, turn_id: str = TURN) -> BudgetTracker:
+def _tracker(
+    store: Store, limits: Limits, *, unit_costs: CostMicros | None = None, turn_id: str = TURN,
+) -> BudgetTracker:
     return BudgetTracker(
         store=store, thread_id=THREAD, turn_id=turn_id, root_limits=limits, unit_costs=unit_costs
     )
@@ -417,7 +417,7 @@ def test_cost_exhaustion_pauses_with_budget_exhausted(store: Store, bus: Any, wo
 
 
 # ---------------------------------------------------------------------------
-# brief ⑤:无限预算零扰动 + R-T3-1 双闸并存
+# 未设置步数时不干预执行。显式步数统一进入持久化预算。
 # ---------------------------------------------------------------------------
 
 
@@ -425,7 +425,9 @@ def test_unlimited_tracker_item_sequence_identical_to_no_budget(store: Store, bu
     script = [_resp("", (("c1", "noop", {}),)), _resp("done")]
     tools = {"noop": _toy_tool("noop")}
     _turn(store)
-    baseline = asyncio.run(run_turn(_deps(store, bus, workspace, ScriptedAdapter(script), tools), TurnState(TURN, THREAD)))
+    baseline = asyncio.run(run_turn(
+        _deps(store, bus, workspace, ScriptedAdapter(script), tools), TurnState(TURN, THREAD),
+    ))
     baseline_kinds = _kinds(store)
 
     _turn(store, turn_id="turn-2")
@@ -438,22 +440,16 @@ def test_unlimited_tracker_item_sequence_identical_to_no_budget(store: Store, bu
     assert _kinds(store, "turn-2") == baseline_kinds  # item 序列逐值一致
 
 
-def test_unlimited_budget_keeps_max_steps_guardrail_failed(store: Store, bus: Any, workspace: Path) -> None:
-    """R-T3-1 双闸:树无限不改变硬护栏语义——max_steps 耗尽仍是 FAILED。"""
-    _turn(store)
-    adapter = ScriptedAdapter([_resp("", (("c1", "noop", {}),)), _resp("", (("c2", "noop", {}),))])
-    deps = _deps(
-        store, bus, workspace, adapter, {"noop": _toy_tool("noop")}, budget=_tracker(store, UNLIMITED), max_steps=2
-    )
-
-    result = asyncio.run(run_turn(deps, TurnState(TURN, THREAD)))
-
-    assert result.status is TurnStatus.FAILED and result.reason == "step_limit_exceeded"
-
-
-# ---------------------------------------------------------------------------
-# R-PF-4 / R-T3-1:steps 初值 = fold 声明轮数;护栏基数跨 resume 累计
-# ---------------------------------------------------------------------------
+def test_sdk_max_steps_is_one_persisted_budget(open_ws: Callable[..., Any]) -> None:
+    script = [_resp("", (("c1", "minimal", {}),)), _resp("done")]
+    session = open_ws(ScriptedAdapter(script), tools=[make_minimal_tool()], max_steps=1)
+    paused = asyncio.run(session.submit("task"))
+    assert paused.status is TurnStatus.PAUSED and paused.budget_dimension == "steps"
+    assert session.turn_budget_limits(paused.turn_id).steps == 1
+    done = asyncio.run(session.resume(paused.turn_id, extend={"steps": 1}))
+    assert done.status is TurnStatus.COMPLETED and done.output == "done"
+    with pytest.raises(ValueError, match="steps"):
+        open_ws(ScriptedAdapter([]), budget=Limits(steps=5), max_steps=4)
 
 
 def _seed_round(store: Store, call_id: str) -> None:
@@ -485,7 +481,7 @@ def _seed_round(store: Store, call_id: str) -> None:
     )
 
 
-def test_state_steps_initialized_from_fold(store: Store, bus: Any, workspace: Path) -> None:
+def test_steps_counted_only_from_persisted_rounds(store: Store, bus: Any, workspace: Path) -> None:
     _turn(store)
     _seed_round(store, "p1")
     _seed_round(store, "p2")
@@ -496,13 +492,10 @@ def test_state_steps_initialized_from_fold(store: Store, bus: Any, workspace: Pa
     result = asyncio.run(run_turn(deps, state))
 
     assert result.status is TurnStatus.COMPLETED
-    assert state.steps == 2  # 初值来自 fold 声明轮数,本次无工具轮不自增
+    assert fold_turn_facts(store.read_turn_items(TURN), unit_costs=None).steps == 2
 
 
-def test_step_guardrail_accumulates_across_resume(store: Store, bus: Any, workspace: Path) -> None:
-    """R-T3-1 行为变化钉:limits.steps=2 先 PAUSED;extend 后续跑,护栏基数
-    从 fold 的 2 起算(旧"每次 run_turn 从 0 计"废除)——max_steps=3 在第 3 轮
-    完成后即 FAILED,而不是重置后跑完剧本。"""
+def test_explicit_steps_accumulate_across_resume(store: Store, bus: Any, workspace: Path) -> None:
     _turn(store)
     adapter = ScriptedAdapter(
         [
@@ -513,13 +506,14 @@ def test_step_guardrail_accumulates_across_resume(store: Store, bus: Any, worksp
         ]
     )
     deps = _deps(
-        store, bus, workspace, adapter, {"noop": _toy_tool("noop")}, budget=_tracker(store, Limits(steps=2)), max_steps=3
+        store, bus, workspace, adapter, {"noop": _toy_tool("noop")},
+        budget=_tracker(store, Limits(steps=2)),
     )
     state = TurnState(TURN, THREAD)
 
     paused = asyncio.run(run_turn(deps, state))
     assert paused.status is TurnStatus.PAUSED and paused.reason == "budget_exhausted"
-    assert state.steps == 2
+    assert fold_turn_facts(store.read_turn_items(TURN), unit_costs=None).steps == 2
 
     store.append_items(
         THREAD, TURN, [ItemEntry(kind=ItemKind.BUDGET_EXTENSION, payload={"limits_delta": {"steps": 5}})]
@@ -527,8 +521,9 @@ def test_step_guardrail_accumulates_across_resume(store: Store, bus: Any, worksp
     transition(store, bus, TURN, TurnStatus.RUNNING, reason="budget_extended")
     result = asyncio.run(run_turn(deps, state))
 
-    assert result.status is TurnStatus.FAILED and result.reason == "step_limit_exceeded"
-    assert _kinds(store).count(ItemKind.MODEL_RESPONSE) == 3  # 第 4 条剧本从未消费
+    assert result.status is TurnStatus.COMPLETED and result.output == "done"
+    assert _kinds(store).count(ItemKind.MODEL_RESPONSE) == 4
+    assert fold_turn_facts(store.read_turn_items(TURN), unit_costs=None).steps == 3
 
 
 # ---------------------------------------------------------------------------
@@ -579,6 +574,7 @@ def test_submit_binding_carries_budget_payload(workspace: Path, open_ws: Callabl
     assert session.status(result.turn_id).binding == {
         "model": "scripted",
         "execution_workspace": str(workspace.resolve()),
+        "workspace_identity": {"device": workspace.stat().st_dev, "inode": workspace.stat().st_ino},
         "budget": {"tokens": 100, "steps": 3, "web_requests": 32, "browser_requests": 64},
     }
 
@@ -593,6 +589,7 @@ def test_submit_default_binding_carries_web_defaults(workspace: Path, open_ws: C
     assert session.status(result.turn_id).binding == {
         "model": "scripted",
         "execution_workspace": str(workspace.resolve()),
+        "workspace_identity": {"device": workspace.stat().st_dev, "inode": workspace.stat().st_ino},
         "budget": {"web_requests": 32, "browser_requests": 64},
     }
 
@@ -600,6 +597,37 @@ def test_submit_default_binding_carries_web_defaults(workspace: Path, open_ws: C
 # ---------------------------------------------------------------------------
 # brief ①:耗尽 → PAUSED;resume(extend) 续跑成功(R-T3-3 校验序)
 # ---------------------------------------------------------------------------
+
+
+def test_no_step_budget_continues_through_multiple_fifties(open_ws: Callable[..., Any]) -> None:
+    script = [_sresp("", ((f"c{i}", "minimal", {}),)) for i in range(103)]
+    session = open_ws(ScriptedAdapter([*script, _sresp("done")]), tools=[make_minimal_tool()])
+    result = asyncio.run(session.submit("long job"))
+    assert result.status is TurnStatus.COMPLETED and result.output == "done"
+    assert session.model_response_count(result.turn_id) == 104
+    assert session.turn_budget_limits(result.turn_id).steps is None
+
+
+@pytest.mark.parametrize("limit", [50, 52])
+def test_public_step_budget_survives_fifty_rounds_and_reopen(workspace: Path, limit: int) -> None:
+    count = limit
+    script = [_sresp("", ((f"c{i}", "minimal", {}),)) for i in range(count)]
+    first = open_session(workspace, ScriptedAdapter(script), budget=Limits(steps=limit), tools=[make_minimal_tool()])
+    try:
+        paused = asyncio.run(first.submit("long job"))
+        assert paused.status is TurnStatus.PAUSED and paused.budget_dimension == "steps", paused.reason
+        assert first.model_response_count(paused.turn_id) == count
+    finally:
+        first.close()
+    second = open_session(
+        workspace, ScriptedAdapter([_sresp("delivered")]), tools=[make_minimal_tool()], thread_id=first.thread_id,
+    )
+    try:
+        done = asyncio.run(second.resume(paused.turn_id, extend={"steps": 1}))
+        assert done.status is TurnStatus.COMPLETED and done.output == "delivered"
+        assert second.model_response_count(done.turn_id) == count + 1
+    finally:
+        second.close()
 
 
 def test_budget_exhausted_resume_extend_continues(workspace: Path, open_ws: Callable[..., Any]) -> None:
@@ -693,7 +721,9 @@ def test_malformed_budget_binding_fail_open(
     assert "malformed budget binding" in caplog.text  # 一次性诊断
 
 
-def test_missing_budget_binding_no_warning(workspace: Path, open_ws: Callable[..., Any], caplog: pytest.LogCaptureFixture) -> None:
+def test_missing_budget_binding_no_warning(
+    workspace: Path, open_ws: Callable[..., Any], caplog: pytest.LogCaptureFixture,
+) -> None:
     first = open_ws(ScriptedAdapter([]), thread_id="budget-thread")
     turn_id = _dead_turn(workspace, first.thread_id, {"model": "x"})
     first.close()

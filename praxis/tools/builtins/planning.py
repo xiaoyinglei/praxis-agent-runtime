@@ -14,6 +14,7 @@ from praxis.protocol.plan import (
     MAX_PLAN_SUMMARY_CHARS,
     MAX_STEP_TITLE_CHARS,
     PlanStatus,
+    PlanStep,
 )
 from praxis.protocol.sandbox import ToolExecContext
 from praxis.protocol.tools import (
@@ -139,13 +140,13 @@ def create_update_plan_tool() -> Tool:
             # Schema already enforces ≤800 chars; no truncation needed.
             metadata["explanation"] = explanation
 
-        content_lines = [f"[update_plan] plan v{metadata['revision']} ({metadata['step_count']} steps):"]
-        for i, step in enumerate(plan, 1):
-            status_icon = (
-                "▶" if step.get("status") == "in_progress" else "○"
-            )
-            sid = step.get("step_id", "")
-            content_lines.append(f"  {i}. [{sid}] {status_icon} {step.get('step', '')}")
+        content_lines = [f"[update_plan] {len(plan)} steps"]
+        if isinstance(explanation, str) and explanation.strip():
+            content_lines.append(explanation)
+        content_lines.extend(
+            PlanStep(entry["step_id"], entry["step"], cast(PlanStatus, entry["status"])).render()
+            for entry in step_dicts
+        )
 
         text = "\n".join(content_lines)
 

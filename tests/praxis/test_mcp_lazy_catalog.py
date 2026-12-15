@@ -470,12 +470,15 @@ def test_catalog_drift_republishes_and_invalidates_old_approval(tmp_path: Path, 
         finally:
             await drift.aclose()
         changed = await connect_mcp_servers(tmp_path, policy=policy)
-        resumed = open_session(tmp_path, ScriptedAdapter([done]), policy=policy,
+        resumed = open_session(tmp_path, ScriptedAdapter([declaration, done]), policy=policy,
                                thread_id="catalog", extra_tools=changed.tools, integrations=(changed,))
         try:
             assert changed.tools[0].definition.input_schema == server.schema
             again = await resumed.resume(paused.turn_id, approval={call.call_id: "allow"})
             assert again.status == "paused"
+            obsolete, = [item for item in resumed.items() if item.kind == "tool_result"]
+            assert obsolete.payload["status"] == "not_executed"
+            assert obsolete.payload["metadata"]["reason"] == "request_changed"
             (replacement,) = again.pending_approvals
             assert replacement.request_seq is not None and replacement.request_seq > pending.request_seq
             assert server.methods.count("tools/call") == before

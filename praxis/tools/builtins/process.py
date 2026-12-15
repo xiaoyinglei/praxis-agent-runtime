@@ -56,6 +56,12 @@ _DRAIN_DEADLINE_SECONDS = 0.5
 MAX_STREAM_BUFFER_BYTES = 16_000
 
 
+def sandbox_python_executable() -> str:
+    """Use the canonical bin directory and preserve the venv interpreter symlink."""
+    executable = Path(sys.executable)
+    return str(executable.parent.resolve() / executable.name)
+
+
 def signal_group(pgid: int, sig: signal.Signals, *, strict: bool = False) -> bool:
     """向整个进程组发信号。
 

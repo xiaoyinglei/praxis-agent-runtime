@@ -666,11 +666,17 @@ def test_search_and_list_files_hide_private_dir_inside_workspace(
     assert "public.txt" in listed.text  # 阳性对照:正常条目仍可见
 
 
-def test_worker_isolated_env_and_flags(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("aliased", [False, True])
+def test_worker_isolated_env_and_flags(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, aliased: bool) -> None:
     # worker 必须经沙箱前缀 + -I + child_env + cwd="/" + 独立进程组:不继承宿主 PYTHONPATH。
     (tmp_path / "f.txt").write_text("needle\n", encoding="utf-8")
     captured: dict[str, Any] = {}
     real = asyncio.create_subprocess_exec
+    interpreter = Path(sys.executable)
+    if aliased:
+        alias = tmp_path / "python-bin-alias"
+        alias.symlink_to(interpreter.parent, target_is_directory=True)
+        monkeypatch.setattr(sys, "executable", str(alias / interpreter.name))
 
     async def spy(*args: Any, **kwargs: Any) -> Any:
         captured["args"] = args
@@ -684,7 +690,7 @@ def test_worker_isolated_env_and_flags(tmp_path: Path, monkeypatch: pytest.Monke
     args = captured["args"]
     # S-1:已编译沙箱前缀在真实命令之前(fake spec 用 identity `env` 前缀)。
     assert args[0] == "/usr/bin/env"
-    assert args[1] == sys.executable
+    assert args[1] == str(interpreter.parent.resolve() / interpreter.name)
     assert args[2:5] == ("-I", "-B", "-c")
     env = captured["kwargs"]["env"]
     # child_env 唯一构造:固定 PATH、HOME/TMPDIR 指向 scratch,不继承宿主 env。
@@ -1169,7 +1175,7 @@ def test_delivery_read_and_write_share_raw_file_evidence(tmp_path: Path, page: d
     writer = create_write_tool(tmp_path)
     write_args = {"path": "note.txt", "content": "written\n"}
     missing = run_with(writer, write_args, no_preimage)
-    assert missing.error_code == "write_conflict"
+    assert missing.error_code == "baseline_required"
     assert "preimage required" in missing.text
     assert target.read_bytes() == original
 
@@ -1181,6 +1187,7 @@ def test_delivery_read_and_write_share_raw_file_evidence(tmp_path: Path, page: d
         str(target): (before["sha256"], before["mode"]),
     }))
     assert result.status is ResultStatus.OK
+    assert stat.S_IMODE(target.stat().st_mode) == 0o751
     assert result.metadata["file_changes"] == ({
         "path": str(target), "before": before, "after": {
             "sha256": hashlib.sha256(b"written\n").hexdigest(),

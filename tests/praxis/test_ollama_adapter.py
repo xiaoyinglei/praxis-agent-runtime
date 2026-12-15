@@ -89,6 +89,12 @@ def _request(adapter: OllamaAdapter, tools: tuple[ToolDefinition, ...] = ()) -> 
 # --- 请求体:唯一构造器,原生 tool 形状 ------------------------------------------
 
 
+def test_ollama_eof_with_partial_message_preserves_missing_termination() -> None:
+    adapter, _ = _adapter([{"message": {"content": "incomplete"}, "done": False}])
+    result = asyncio.run(adapter.complete(_request(adapter)))
+    assert (result.content, result.finish_reason) == ("incomplete", "")
+
+
 def test_ollama_request_body_carries_tools_and_num_predict() -> None:
     adapter = OllamaAdapter(_spec())
     req = adapter.build_request(

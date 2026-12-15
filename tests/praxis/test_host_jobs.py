@@ -59,6 +59,72 @@ def test_enqueue_shares_the_callers_transaction(workspace: Path) -> None:
         session.close()
 
 
+@pytest.mark.parametrize("change", ["workspace", "database"])
+@pytest.mark.parametrize("driver", ["worker", "sdk"])
+def test_queued_start_is_bound_before_its_turn_exists(tmp_path: Path, change: str, driver: str) -> None:
+    root = tmp_path / "project"
+    root.mkdir()
+    db = tmp_path / "host.sqlite"
+    with closing(sdk.open_session_controls(root, thread_id="t", db_path=db)) as controls:
+        job = sdk.HostJobs(controls).enqueue_start("key", "only here")
+    if change == "workspace":
+        root.rename(tmp_path / "previous")
+        root.mkdir()
+    else:
+        backup = tmp_path / "copy.sqlite"
+        with closing(sqlite3.connect(db)) as source, closing(sqlite3.connect(backup)) as destination:
+            source.backup(destination)
+        db = backup
+    adapter = sdk.ScriptedAdapter([_reply()])
+    with closing(sdk.open_session(root, adapter, thread_id="t", db_path=db)) as session:
+        jobs = sdk.HostJobs(session)
+        if driver == "worker":
+            with jobs.claim_queued(job) as owner:
+                assert owner is None
+        else:
+            assert asyncio.run(jobs.run(job.job_id)).state == "rejected"
+        rejected = jobs.get("key")
+        assert rejected.state == "rejected" and change in rejected.rejection
+        assert adapter.last_request is None and not session.turns()
+        assert not (root / ".praxis" / "locks" / "t.lock").exists()
+    if change == "database":
+        with closing(sdk.open_session_controls(root, thread_id="t", db_path=tmp_path / "host.sqlite")) as original:
+            assert sdk.HostJobs(original).get("key") == job
+
+
+def test_queue_checks_the_open_directory_before_creating_lockfiles(tmp_path: Path, monkeypatch) -> None:
+    from praxis.core import host_jobs
+
+    root = tmp_path / "project"
+    root.mkdir()
+    with closing(sdk.open_session_controls(root, thread_id="t", db_path=tmp_path / "host.sqlite")) as controls:
+        jobs = sdk.HostJobs(controls)
+        job = jobs.enqueue_start("first", "run")
+        original = host_jobs.thread_execution_lock
+
+        def swap_before_open(*args, **kwargs):
+            root.rename(tmp_path / "original")
+            root.mkdir()
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(host_jobs, "thread_execution_lock", swap_before_open)
+        with jobs.claim_queued(job) as owner:
+            assert owner is None
+        assert jobs.get("first").state == "rejected"
+        assert not (root / ".praxis").exists()
+
+
+def test_unbound_legacy_start_requires_a_fresh_request(workspace: Path) -> None:
+    with closing(sdk.open_session(workspace, sdk.ScriptedAdapter([_reply()]), thread_id="t")) as session:
+        jobs = sdk.HostJobs(session)
+        old = jobs.enqueue_start("old", "before upgrade")
+        session.store.transact(lambda c: c.execute("DELETE FROM host_job_locations WHERE job_id = ?", (old.job_id,)))
+        assert asyncio.run(jobs.run(old.job_id)).state == "rejected"
+        assert not session.turns()
+        new = jobs.enqueue_start("new", "after upgrade")
+        assert asyncio.run(jobs.run(new.job_id)).state == "finished"
+
+
 def test_thread_order_and_foreground_claim_do_not_block_other_threads(workspace: Path) -> None:
     first = sdk.open_session(workspace, sdk.ScriptedAdapter([_reply(), _reply()]), thread_id="first")
     other = sdk.open_session(workspace, sdk.ScriptedAdapter([_reply()]), thread_id="other")

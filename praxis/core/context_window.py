@@ -10,7 +10,8 @@ from praxis.store.log import read_items_at_sequences_tx, read_thread_items_tx, t
 
 _CONTEXT_KINDS = (
     ItemKind.USER_MESSAGE, ItemKind.STEERING, ItemKind.MODEL_RESPONSE, ItemKind.OPERATOR_REQUEST,
-    ItemKind.TOOL_RESULT, ItemKind.SUMMARY, ItemKind.COMPACTION_BOUNDARY, ItemKind.COMPLETION_FEEDBACK,
+    ItemKind.TOOL_CALL, ItemKind.TOOL_RESULT, ItemKind.SUMMARY, ItemKind.COMPACTION_BOUNDARY,
+    ItemKind.COMPLETION_FEEDBACK,
 )
 
 

@@ -34,10 +34,11 @@ from praxis.adapters.sandbox.base import probe_backend
 from praxis.adapters.sandbox.compile import compile_sandbox, finalize_sandbox
 from praxis.core import recovery
 from praxis.core.events import EventBus
+from praxis.core.locks import WorkspaceWriteLock
 from praxis.core.pipeline import ExecCtx, execute
 from praxis.process_identity import in_process_group, may_own_process, process_birth_identity
-from praxis.protocol.items import ItemKind
 from praxis.protocol.floor import command_jobs_dir
+from praxis.protocol.items import ItemKind
 from praxis.protocol.permission import PermissionContext
 from praxis.protocol.policy import NetworkPolicy, PermissionPolicy
 from praxis.protocol.sandbox import ToolExecContext
@@ -153,6 +154,16 @@ def _wait_group_dead(pgid: int, budget: float = 5.0) -> None:
 def test_capacity_constants_are_literal() -> None:
     assert command_sessions_module._MAX_RUNNING == 1
     assert command_sessions_module._MAX_RETAINED == 32
+
+
+def test_delivery_command_docs_distinguish_candidate_from_live_git(tmp_path: Path) -> None:
+    from praxis.tools.builtins.python_tool import create_run_python_tool
+
+    for create in (create_bash_tool, create_run_python_tool):
+        description = create(tmp_path, isolated=True).definition.description
+        assert ".git" in description and "preview_changes" in description
+        assert "network_domains" not in description
+        assert "preview_changes" not in create(tmp_path).definition.description
 
 
 def test_bash_yield_schema_bounds(tmp_path: Path) -> None:
@@ -1205,6 +1216,36 @@ def test_sweep_missing_jobs_dir_is_noop(tmp_path: Path) -> None:
     assert (
         recovery.sweep_orphan_command_jobs(tmp_path / "absent", kill_group=kill_group) == ()
     )
+
+
+@pytest.mark.parametrize("evidence", ["missing", "marker", "job", "dangling marker"])
+def test_foreign_workspace_writer_route_requires_missing_job_evidence(tmp_path: Path, evidence: str) -> None:
+    workspace = tmp_path / "workspace"
+    state = workspace / ".praxis"
+    state.mkdir(parents=True)
+    route = state / "workspace-writer.json"
+    scope = "a" * 64
+    jobs = tmp_path / "old-jobs"
+    job = jobs / scope / _MARKER_ID
+    job.parent.mkdir(parents=True, mode=0o700)
+    marker = jobs / f"{_MARKER_ID}.json"
+    write_job_record(route, {"marker": str(marker), "scope": scope})
+    if evidence == "marker":
+        write_job_record(marker, {})
+    elif evidence == "job":
+        job.mkdir(mode=0o700)
+    elif evidence == "dangling marker":
+        marker.symlink_to(jobs / "missing")
+
+    with WorkspaceWriteLock(workspace) as lease:
+        assert lease.try_acquire()
+        if evidence == "missing":
+            assert composition._sweep_workspace_writers(CommandSessions(workspace), lease.fd)
+            assert not route.exists()
+        else:
+            with pytest.raises(OSError, match="invalid workspace writer route"):
+                composition._sweep_workspace_writers(CommandSessions(workspace), lease.fd)
+            assert route.exists()
 
 
 # ---------------------------------------------------------------------------

@@ -700,7 +700,7 @@ def _result_entry(
 def test_active_skills_only_collects_successful_invoke_metadata(workspace: Path, store: Store) -> None:
     ctx = _exec_ctx(store, workspace, ())
     assert store.snapshot(lambda conn: read_active_skills_tx(conn, ctx.turn_id)) == {}
-    store.append_items(ctx.thread_id, ctx.turn_id, [
+    entries = [
         _result_entry(metadata={"skill_id": "alpha", "fingerprint": "current"}),
         _result_entry(status="error", is_error=True, metadata={"skill_id": "beta"}),
         _result_entry(metadata={"skill_id": 7}),
@@ -708,6 +708,27 @@ def test_active_skills_only_collects_successful_invoke_metadata(workspace: Path,
         _result_entry(tool_name=_MATERIALIZE, metadata={"skill_id": "gamma"}),
         _result_entry(),
         _result_entry(metadata={"skill_id": ""}),
+    ]
+    for index, entry in enumerate(entries):
+        call_id = f"action-{index}"
+        name = entry.payload["tool_name"]
+        arguments = {"name": "alpha"}
+        declaration, = store.append_items(ctx.thread_id, ctx.turn_id, [
+            ItemEntry(ItemKind.MODEL_RESPONSE, {
+                "tool_calls": [{"call_id": call_id, "name": name, "arguments": arguments}],
+            }),
+        ])
+        identity = {"call_id": call_id, "tool_name": name, "window_seq": declaration.seq}
+        dispatch, = store.append_items(ctx.thread_id, ctx.turn_id, [
+            ItemEntry(ItemKind.TOOL_CALL, {**identity, "arguments": arguments, "source": "builtin"}),
+        ])
+        store.append_items(ctx.thread_id, ctx.turn_id, [
+            ItemEntry(ItemKind.TOOL_RESULT, {**identity, **entry.payload, "dispatch_item_id": dispatch.item_id}),
+        ])
+    orphan = _result_entry(metadata={"skill_id": "orphan"})
+    store.append_items(ctx.thread_id, ctx.turn_id, [
+        orphan,
+        ItemEntry(ItemKind.TOOL_RESULT, {**orphan.payload, "call_id": "absent", "dispatch_item_id": "missing"}),
         ItemEntry(ItemKind.MODEL_RESPONSE, {"metadata": {"skill_id": "delta"}}),
     ])
     assert store.snapshot(lambda conn: read_active_skills_tx(conn, ctx.turn_id)) == {"alpha": "current"}

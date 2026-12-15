@@ -2,8 +2,12 @@
 
 let settingsPage = "start";
 let settingsGeneration = 0;
+let setupFlow = false;
 let attachmentThread = null;
+let directoryAccessThread = null;
 let browserEnabled = false;
+let taskModels = [];
+let taskPolicy = null;
 const providerDefaults = {
   deepseek: ["https://api.deepseek.com/v1", "deepseek-flash", "DEEPSEEK_API_KEY"],
   openai: ["https://api.openai.com/v1", "", "OPENAI_API_KEY"],
@@ -161,11 +165,77 @@ function renderSkillSettings(result) {
   )).join("") + result.suggestions.map(path => settingRow(path, "本机已有的 Skill 目录",
     settingsButton("选择目录", `data-skill-directory="${html(path)}"`),
   )).join("");
-  $("settings-skills").innerHTML = result.skills.map(row => settingRow(row.name,
-    [row.description, row.path, row.enabled ? "" : "Skill 禁止调用"].filter(Boolean).join("\n"),
-    row.enabled && threadNow()?.loaded ? settingsButton(threadNow().skill === row.name ? "已选择" : "用于下一轮",
-      `data-select-skill="${html(row.name)}"`, true) : "",
-  )).join("") || (settingsWorkspace() ? "<p>此工作区没有可用的 Skill。</p>" : "<p>选择项目后可查看和使用 Skills。</p>");
+  $("settings-skills").innerHTML = result.skills.map(row => {
+    const cleaned = row.description.replace(/```[\s\S]*(?:```|$)/gu, "").replace(/\s+/gu, " ").trim();
+    const summary = [...cleaned].length > 112 ? [...cleaned].slice(0, 112).join("") + "…" : cleaned;
+    const selected = threadNow()?.skill === row.name;
+    const project = row.source === "project";
+    return `<article class="skill-card">
+      <span class="skill-icon ${project ? "project" : ""}">${icon(project ? "folder" : "stack")}</span>
+      <div class="skill-copy"><strong>${html(row.name)}</strong>
+        <p>${html(summary || "可在来源目录查看此 Skill 的说明。")}</p>
+        <details><summary>查看详情</summary>
+          ${row.when_to_use ? `<p>${html(row.when_to_use)}</p>` : ""}
+          <p class="settings-hint">${project ? "工作区" : "个人目录"} · ${html(row.path)}</p>
+        </details>
+      </div><div>
+        ${row.enabled && threadNow()?.loaded
+          ? settingsButton(selected ? "已选择" : "用于下一轮", `data-select-skill="${html(row.name)}"`)
+          : row.enabled ? "" : '<span class="settings-hint">不可调用</span>'}
+      </div></article>`;
+  }).join("") || (settingsWorkspace() ? "<p>此工作区没有可用的 Skill。</p>" : "<p>选择项目后可查看和使用 Skills。</p>");
+}
+
+function preferenceRow(label, control, hint = "") {
+  return `<label class="task-preference"><span>${label}${hint ? `<small>${hint}</small>` : ""}</span>${control}</label>`;
+}
+
+function preferenceSelect(name, choices, value, disabled = false) {
+  return `<select name="${name}" ${disabled ? "disabled" : ""}>${choices.map(([id, label]) =>
+    `<option value="${html(id)}" ${id === value ? "selected" : ""}>${html(label)}</option>`).join("")}</select>`;
+}
+
+function renderTaskModel(model) {
+  const choices = taskModels.map(row => [row.id, row.label]);
+  const target = $("task-model-options");
+  if (!choices.length) {
+    target.innerHTML = `<p>请先连接一个可用的模型。</p>${settingsButton("连接模型", 'data-settings-page="models"')}`;
+    return;
+  }
+  const efforts = model.efforts.map(level => [level, EFFORT_LABELS[level]]);
+  const speed = model.speed_choices.map(tier => [tier, tier === "priority" ? "优先" : "标准"]);
+  const chosenSpeed = speed.some(([id]) => id === model.speed) ? model.speed : "";
+  if (!chosenSpeed) speed.unshift(["", "供应商默认"]);
+  target.innerHTML = `<form class="task-preferences" id="task-model-form">
+    <h3>模型</h3>${preferenceRow("默认模型", preferenceSelect("model", choices, model.id))}
+    ${preferenceRow("默认推理强度", preferenceSelect("effort", efforts.length ? efforts : [["", "模型默认"]],
+      selectedEffort(null, model.efforts), !efforts.length))}
+    ${preferenceRow("速度", preferenceSelect("speed", speed, chosenSpeed, !model.speed_choices.length),
+      model.speed_choices.length ? "优先档由供应商按所用服务级别计费。" : "")}
+    <h3>Token 限制</h3>
+    ${preferenceRow("模型上下文窗口", `<input name="context_tokens" type="number" min="${model.output_tokens + 1}"
+      max="2147483647" required value="${model.context_tokens}">`, "需要大于模型的输出上限。")}
+    ${preferenceRow("自动压缩上限", `<input name="compact_tokens" type="number" min="0"
+      placeholder="自动 · ${num(model.default_compact_tokens)}" value="${model.compact_tokens ?? ""}">`, "留空自动计算，填 0 关闭自动压缩。")}
+    <div class="settings-buttons"><button class="action primary" type="submit">保存模型默认值</button></div>
+    </form>`;
+}
+
+function renderTaskPermissions(policy) {
+  taskPolicy = policy;
+  const profiles = [["workspace", "工作区读写"], ["read-only", "只读"]];
+  if (policy.profile === "trusted-local") profiles.push(["trusted-local", "当前自定义配置"]);
+  $("task-permission-options").innerHTML = `<form class="task-preferences" id="task-permission-form">
+    <h3>权限</h3>
+    ${preferenceRow("审批策略", preferenceSelect("approval", [
+      ["manual", "请求批准"], ["auto", "帮我批准"], ["full", "完全访问权限"],
+    ], state.modeChoice || "auto"), "用于新的前台任务。")}
+    ${preferenceRow("文件访问", preferenceSelect("profile", profiles, policy.profile))}
+    ${preferenceRow("网络访问", `<input type="checkbox" name="network" ${policy.network ? "checked" : ""}>`, "开启时仍按工作区网络规则执行。")}
+    ${preferenceRow("网页搜索", `<input type="checkbox" name="search" ${policy.search ? "checked" : ""}>`, "搜索需要可用的供应商配置。")}
+    <div class="settings-buttons"><button class="action primary" type="submit">保存权限默认值</button>
+    ${settingsButton("配置搜索供应商", 'data-settings-page="search"')}</div>
+    </form>`;
 }
 
 function renderMcpSettings(rows) {
@@ -186,23 +256,53 @@ function renderPlugin(status) {
   if (!target) return;
   const label = status.installed ? (status.enabled ? "已启用" : "已停用") : "未安装";
   const op = status.installed ? (status.enabled ? "disable" : "enable") : "install";
-  target.innerHTML = settingRow("Browser", [label, status.version].filter(Boolean).join(" · "),
+  target.innerHTML = settingRow("Browser", [label, status.version, "使用本机 Chrome"].filter(Boolean).join(" · "),
     settingsButton({install: "安装", enable: "启用", disable: "停用"}[op], `data-setting-op="plugin-${op}"`, true));
   const share = $("browser-share");
   if (share) share.disabled = !browserEnabled || !threadNow()?.loaded;
 }
 
+function renderWorkspaceUsage(usage) {
+  const target = $("settings-usage");
+  if (!usage.recorded_calls && !usage.unreported_calls) {
+    target.textContent = `最近 ${usage.days} 天没有模型用量记录。`;
+    return;
+  }
+  target.innerHTML = `<p>最近 ${usage.days} 天 · 当前工作区</p>
+    <dl class="settings-metrics">
+      <div><dt>总 Token</dt><dd>${usage.recorded_calls ? num(usage.input_tokens + usage.output_tokens) : "—"}</dd></div>
+      <div><dt>输入</dt><dd>${usage.recorded_calls ? num(usage.input_tokens) : "—"}</dd></div>
+      <div><dt>输出</dt><dd>${usage.recorded_calls ? num(usage.output_tokens) : "—"}</dd></div>
+    </dl>
+    <p class="settings-hint">已记录 ${num(usage.recorded_calls)} 次模型调用
+      ${usage.estimated_calls ? ` · ${num(usage.estimated_calls)} 次为估算` : ""}
+      ${usage.unreported_calls ? ` · ${num(usage.unreported_calls)} 次未返回用量` : ""}</p>`;
+}
+
+function refreshProfileButton() {
+  $("profile-trigger").textContent = state.profileName || "个人资料";
+}
+
 async function showSettings(page = "models") {
   const dialog = $("settings");
   if (!LIVE || !dialog) return;
+  const sections = [...dialog.querySelectorAll(".settings-nav [data-settings-page]")];
+  const section = sections.find(button => button.dataset.settingsPage === page);
+  if (!section) return;
   settingsPage = page;
   const generation = ++settingsGeneration;
   const current = () => generation === settingsGeneration && dialog.open;
-  if (!dialog.open) dialog.showModal();
+  if (!dialog.open) {
+    setupFlow = page === "start" && state.onboardingComplete !== true;
+    dialog.showModal();
+  }
+  dialog.dataset.setup = String(setupFlow && page === "start");
+  dialog.dataset.page = page;
   const workspace = settingsWorkspace();
-  $("settings-project").textContent = workspace?.path ?? "尚未打开项目";
+  $("settings-project").textContent = workspace?.title ?? "尚未打开项目";
+  $("settings-project").title = workspace?.path ?? "";
   settingsStatus();
-  for (const button of dialog.querySelectorAll("[data-settings-page]")) {
+  for (const button of sections) {
     if (button.dataset.settingsPage === page) button.setAttribute("aria-current", "page");
     else button.removeAttribute("aria-current");
   }
@@ -210,46 +310,79 @@ async function showSettings(page = "models") {
   const chooser = settingsButton(workspace ? "更换工作区" : "选择工作区", 'data-open-workspace', !workspace);
   const needsWorkspace = "<p>请先选择项目文件夹。</p>" + chooser;
   if (page === "start") {
-    content.innerHTML = `<h3>打开项目</h3><p>选择任务可以读取和修改的项目文件夹。</p>${chooser}
-      <h3 class="settings-next">连接模型</h3><p id="settings-start-model">正在检查模型…</p><div class="settings-buttons">
-      ${settingsButton("配置模型", 'data-settings-page="models"')}
-      ${settingsButton("进入工作台", 'id="finish-setup" disabled', true)}</div>
-      <h3 class="settings-next">联网与审批</h3>
-      <div class="settings-buttons">${settingsButton("配置网页搜索", 'data-settings-page="search"')}</div>
+    content.innerHTML = `<div class="setup-steps">
+      ${settingRow("打开项目", workspace?.title || "选择任务可以读取和修改的文件夹。", chooser)}
+      <div class="settings-row"><div><strong>连接模型</strong><p class="settings-hint" id="settings-start-model">正在检查模型…</p></div>
+        <div class="settings-buttons">${settingsButton("配置模型", 'data-settings-page="models"')}</div>
+      </div>
+      </div><div class="settings-buttons setup-actions">
+      ${settingsButton("进入工作台", 'id="finish-setup" disabled', true)}</div>`;
+  } else if (page === "defaults") {
+    content.innerHTML = `<div id="task-model-options"><p>正在读取模型设置…</p></div>
+      <div id="task-permission-options">${workspace ? "<p>正在读取工作区权限…</p>" : needsWorkspace}</div>`;
+  } else if (page === "execution") {
+    content.innerHTML = `<h3>审批</h3>
       <label class="settings-check"><input type="checkbox" id="flash-review" ${window.praxisFlashReviewEnabled ? "checked" : ""}>
       用 DeepSeek Flash 自动审查</label>
       <p class="settings-hint">开启后，符合条件的请求会把任务文本和工具详情发送给 DeepSeek。更改将在下次发起或恢复前台任务时生效。后台任务使用宿主的审批配置。</p>
       <p class="settings-hint" id="flash-review-status" role="status"></p>
-      <div id="settings-host" hidden><h3 class="settings-next">后台任务</h3>
-      <p class="settings-hint">后台宿主使用 Praxis 默认模型与工作区权限。窗口关闭后会继续执行。窗口从 SQLite 更新进度。</p>
-      <div class="settings-buttons">${settingsButton("启动后台宿主", 'data-setting-op="host-start"')}
-      <label><input type="checkbox" id="use-background">新任务使用后台宿主</label></div></div>`;
+      <h3 class="settings-next">后台任务</h3>
+      ${workspace ? `<p class="settings-hint">让新任务在窗口关闭后继续执行。后台任务使用 Praxis 默认模型及当前工作区的权限设置。</p>
+      <div class="settings-buttons">${settingsButton("启动后台宿主", 'data-setting-op="host-start" disabled')}
+      <label><input type="checkbox" id="use-background" disabled>新任务使用后台宿主</label></div>` : needsWorkspace}`;
   } else if (page === "models") {
-    content.innerHTML = `<h3>连接模型</h3>${modelForm()}<h3 class="settings-next">已有 .env 凭据</h3>
+    content.innerHTML = `${modelForm()}<h3 class="settings-next">已有 .env 凭据</h3>
       ${settingsButton("选择 .env 文件", 'data-model-dotenv')}
       <div id="settings-model-dotenv"></div><div id="settings-models"></div>`;
   } else if (page === "search") {
-    content.innerHTML = '<h3>网页搜索</h3><div id="settings-search"><p>正在读取搜索设置…</p></div>';
+    content.innerHTML = '<div id="settings-search"><p>正在读取搜索设置…</p></div>';
   } else if (page === "mcp") {
     content.innerHTML = workspace ? `<div class="settings-buttons">${settingsButton("重连并检查", 'data-setting-op="mcp-reconnect"')}</div>
       <div id="settings-mcp"></div>${mcpForm()}` : needsWorkspace;
   } else if (page === "skills") {
-    content.innerHTML = `<h3>个人 Skill 目录</h3><div class="settings-buttons">
-      ${settingsButton("添加 Skill 目录", 'data-skill-directory=""', true)}
+    content.innerHTML = `<div class="settings-buttons skill-actions">
       ${settingsButton("刷新 Skills", 'data-settings-page="skills"')}
       ${threadNow()?.skill ? settingsButton("清除所选 Skill", 'data-select-skill=""') : ""}
-      </div><div id="settings-skill-sources"></div><h3 class="settings-next">可用 Skills</h3><div id="settings-skills"></div>`;
+      </div><div id="settings-skills"></div>
+      <details class="skill-sources"><summary>管理 Skill 来源</summary>
+        <div class="settings-buttons">${settingsButton("添加 Skill 目录", 'data-skill-directory=""', true)}</div>
+        <div id="settings-skill-sources"></div>
+      </details>`;
+  } else if (page === "usage") {
+    content.innerHTML = workspace ? `<div id="settings-usage"><p>正在汇总模型用量…</p></div>
+      ${threadNow()?.loaded ? settingsButton("查看本轮用量", 'data-open-turn-usage') : ""}` : needsWorkspace;
+  } else if (page === "profile") {
+    content.innerHTML = `<form class="settings-form" id="profile-form">
+      <label>显示名称<input name="profile_name" value="${html(state.profileName || "")}" maxlength="32" autocomplete="off"></label>
+      <p class="settings-hint">名称保存在此 Mac 的 Praxis 设置中。</p>
+      <div class="settings-buttons"><button class="action primary" type="submit">保存资料</button></div>
+    </form>
+    <div class="settings-connection">${settingRow("当前工作区", workspace?.title || "尚未打开项目", chooser)}
+    ${settingRow("模型凭据", "在模型连接中管理供应商配置。", settingsButton("管理模型", 'data-settings-page="models"'))}</div>`;
   } else {
-    content.innerHTML = `<div id="settings-plugin"></div>${page === "browser" ? `
+    content.innerHTML = `<div id="settings-plugin"><p>正在读取 Browser 状态…</p></div>${page === "browser" ? `
       <h3 class="settings-next">共享 Chrome 标签页</h3>
       <p>安装官方 Playwright 扩展后，勾选下方选项并发送任务。按工作台提示审批，再在 Chrome 中选择要共享的标签页。</p>
       <div class="settings-buttons">${settingsButton("在 Chrome 中打开扩展说明", 'data-browser-extension')}
-      <label><input type="checkbox" id="browser-share" ${threadNow()?.shareBrowser ? "checked" : ""} disabled>为下一轮共享</label></div>` :
-      "<p class='settings-hint'>Browser 使用已安装的 Google Chrome。</p>"}`;
+      <label><input type="checkbox" id="browser-share" ${threadNow()?.shareBrowser ? "checked" : ""} disabled>为下一轮共享</label>` :
+      `<div class="settings-connection">${settingRow("MCP 连接", "连接外部工具与服务。",
+        settingsButton("管理连接", 'data-settings-page="mcp"'))}
+      ${settingRow("Skills", "查看当前项目和个人目录中的可用流程。",
+        settingsButton("查看 Skills", 'data-settings-page="skills"'))}</div>`}`;
   }
+  content.insertAdjacentHTML("afterbegin", `<h3 id="settings-page-title">${html(section.textContent)}</h3>`);
+  content.scrollTop = 0;
 
   try {
-    if (page === "start" || page === "models") {
+    if (page === "defaults") {
+      const [models, policy] = await Promise.all([
+        settingsRequest("models"), workspace ? settingsRequest("task-permissions") : null,
+      ]);
+      if (!current()) return;
+      taskModels = models.filter(model => model.available && Number.isInteger(model.context_tokens));
+      renderTaskModel(taskModels.find(model => model.is_default) || taskModels[0]);
+      if (policy) renderTaskPermissions(policy);
+    } else if (page === "start" || page === "models") {
       const rows = await settingsRequest("models");
       if (!current()) return;
       if (page === "models") {
@@ -258,22 +391,25 @@ async function showSettings(page = "models") {
         if (current()) renderModelDotenv(envStatus);
       }
       else {
-        void refreshFlashReviewStatus();
         const ready = rows.find(row => row.available && row.is_default) || rows.find(row => row.available);
-        $("settings-start-model").textContent = ready ? ready.label + " 可使用。" : "请选择供应商并配置一个可用的模型。";
+        $("settings-start-model").textContent = ready ? "已配置 " + ready.label : "请选择供应商并配置一个可用的模型。";
         $("finish-setup").disabled = !(workspace && ready);
-        if (workspace) {
-          const status = await settingsRequest("host-status");
-          if (!current()) return;
-          $("settings-host").hidden = false;
-          const toggle = $("use-background");
-          toggle.checked = workspace.background === true;
-          toggle.disabled = status.state !== "running";
-          const start = content.querySelector('[data-setting-op="host-start"]');
-          start.disabled = status.state === "running";
-          if (start.disabled) start.textContent = "后台宿主已运行";
-        }
       }
+    } else if (page === "execution") {
+      void refreshFlashReviewStatus();
+      if (workspace) {
+        const status = await settingsRequest("host-status");
+        if (!current()) return;
+        const toggle = $("use-background");
+        toggle.checked = workspace.background === true;
+        toggle.disabled = status.state !== "running";
+        const start = content.querySelector('[data-setting-op="host-start"]');
+        start.disabled = status.state === "running";
+        if (start.disabled) start.textContent = "后台宿主已运行";
+      }
+    } else if (page === "usage" && workspace) {
+      const usage = await settingsRequest("workspace-usage");
+      if (current()) renderWorkspaceUsage(usage);
     } else if (page === "search") {
       const status = await settingsRequest("search-status");
       if (current()) renderSearchSettings(status);
@@ -315,7 +451,7 @@ async function settingsAction(op, fields, control) {
       }
       modelChoicesLoaded = false;
       loadModelChoices();
-      await showSettings(state.onboardingComplete ? "models" : "start");
+      await showSettings(setupFlow ? "start" : "models");
       settingsStatus("已保存 " + result.id);
     } else if (op === "search-save" || op === "search-import") {
       renderSearchSettings(result);
@@ -336,7 +472,7 @@ async function settingsAction(op, fields, control) {
       renderPlugin(result);
       settingsStatus("Browser 设置已更新。");
     } else {
-      await showSettings("start");
+      await showSettings("execution");
     }
   } catch (error) {
     if (generation === settingsGeneration && $("settings").open) settingsStatus(error.message, true);
@@ -356,7 +492,8 @@ function updateMcpForm() {
 function renderDraftInputs(thread) {
   $("attach-file").hidden = !thread;
   $("choose-skill").hidden = !thread;
-  $("attach-file").disabled = $("choose-skill").disabled = !thread?.loaded;
+  $("choose-skill").disabled = !thread?.loaded;
+  $("attach-file").disabled = !thread?.loaded || Boolean(attachmentThread) || (thread?.attachments?.length ?? 0) >= 4;
   const area = $("draft-inputs");
   const chips = thread ? (thread.attachments || []).map(({name}, index) =>
     `<span>${html(name)}<button type="button" data-remove-attachment="${index}" aria-label="移除 ${html(name)}">×</button></span>`) : [];
@@ -365,6 +502,22 @@ function renderDraftInputs(thread) {
   area.innerHTML = chips.join("");
   area.hidden = chips.length === 0;
 }
+
+function directoryAccessRequest(action, fields = {}) {
+  const thread = directoryAccessThread;
+  if (!thread) return;
+  bridge.postMessage({action, workspace: workspaceFor(thread)?.path, thread: thread.runtimeId, ...fields});
+}
+
+window.workbenchExternalDirectoriesChanged = (workspace, id, directories, message) => {
+  const thread = directoryAccessThread;
+  if (!$("external-directory-dialog").open || thread?.runtimeId !== id || workspaceFor(thread)?.path !== workspace) return;
+  $("external-directory-list").innerHTML = directories.length ? directories.map(path =>
+    `<div class="directory-access-row"><code>${html(path)}</code><button class="action" type="button"
+      data-revoke-directory="${html(path)}">撤销</button></div>`).join("") : "<p>当前会话还没有授权的外部目录。</p>";
+  $("external-directory-status").textContent = message;
+  $("add-external-directory").disabled = false;
+};
 
 async function setDraftInputs(thread, changes = {}, op = "draft") {
   if (!thread?.loaded) return;
@@ -376,12 +529,12 @@ async function setDraftInputs(thread, changes = {}, op = "draft") {
     thread.skill = update.skill;
     thread.attachments = update.attachments;
     thread.shareBrowser = update.share_browser;
-    if (thread === threadNow()) renderDraftInputs(thread);
+    if (thread === threadNow()) renderComposer(thread);
     save();
   } catch (error) { toast(error.message); }
 }
 
-window.workbenchOpenSettings = () => { void showSettings("models"); };
+window.workbenchOpenSettings = page => { void showSettings(page || (settingsWorkspace() ? "defaults" : "start")); };
 window.workbenchBrowserMessage = message => settingsStatus(message, true);
 async function changeSkillDirectory(op, path) {
   const generation = settingsGeneration;
@@ -413,22 +566,82 @@ window.workbenchModelDotenvChosen = (path, error) => {
   if (error) settingsStatus(error, true);
   else if (path) void changeModelDotenv("model-dotenv-select", path);
 };
-window.workbenchAttachmentChosen = (file, error) => {
+window.workbenchAttachmentChosen = async (files, error) => {
   const thread = attachmentThread;
-  attachmentThread = null;
-  if (file) void setDraftInputs(thread, file, "attach");
-  if (error) toast(error);
+  if (!thread) return;
+  try {
+    if (error) toast(error);
+    if (files?.length) await setDraftInputs(thread, {files}, "attach");
+  } finally {
+    attachmentThread = null;
+    const active = threadNow();
+    if (active) renderComposer(active);
+  }
 };
+
+function beginAttachmentImport(thread) {
+  if (!thread?.loaded || attachmentThread) return 0;
+  const remaining = 4 - (thread.attachments?.length ?? 0);
+  if (remaining < 1) {
+    toast("每轮最多添加 4 个附件。");
+    return 0;
+  }
+  attachmentThread = thread;
+  renderComposer(thread);
+  return remaining;
+}
+
+window.workbenchBeginAttachmentDrop = async () => {
+  if ($("settings").open || $("external-directory-dialog").open) return 0;
+  if (!threadNow() && settingsWorkspace()) createLiveThread();
+  const thread = threadNow();
+  if (!thread) {
+    toast("请先打开工作区，再拖入文件。");
+    return 0;
+  }
+  if (!thread.loaded) await refreshLiveThread(thread);
+  if (thread !== threadNow()) return 0;
+  return beginAttachmentImport(thread);
+};
+
+function openDirectoryAccess(thread) {
+  if (!thread?.loaded || thread.busy || thread.sending || workspaceFor(thread)?.background) return;
+  directoryAccessThread = thread;
+  $("external-directory-thread").textContent = thread.title;
+  $("external-directory-list").replaceChildren();
+  $("external-directory-status").textContent = "";
+  $("add-external-directory").disabled = true;
+  $("external-directory-dialog").showModal();
+  directoryAccessRequest("external-directories");
+}
 
 function installWorkbenchSettings() {
   const dialog = $("settings");
-  $("open-settings").hidden = false;
-  $("open-settings").addEventListener("click", window.workbenchOpenSettings);
+  $("workbench-menu").hidden = false;
+  refreshProfileButton();
+  $("workbench-menu").addEventListener("click", event => {
+    const button = event.target.closest("button");
+    if (button) window.workbenchOpenSettings(button.dataset.settingsPage);
+  });
   $("close-settings").addEventListener("click", () => dialog.close());
   $("choose-skill").addEventListener("click", () => void showSettings("skills"));
+  const directoryDialog = $("external-directory-dialog");
+  $("add-external-directory").addEventListener("click", () => {
+    $("add-external-directory").disabled = true;
+    directoryAccessRequest("choose-external-directory");
+  });
+  $("external-directory-list").addEventListener("click", event => {
+    const button = event.target.closest("[data-revoke-directory]");
+    if (!button) return;
+    button.disabled = true;
+    directoryAccessRequest("revoke-external-directory", {path: button.dataset.revokeDirectory});
+  });
+  directoryDialog.addEventListener("close", () => {
+    if (!directoryDialog.open) directoryAccessThread = null;
+  });
   $("attach-file").addEventListener("click", () => {
-    attachmentThread = threadNow();
-    bridge.postMessage({action: "choose-attachment"});
+    const remaining = beginAttachmentImport(threadNow());
+    if (remaining) bridge.postMessage({action: "choose-attachment", remaining});
   });
   $("draft-inputs").addEventListener("click", event => {
     const data = event.target.dataset;
@@ -437,6 +650,7 @@ function installWorkbenchSettings() {
     if ("clearBrowser" in data) void setDraftInputs(threadNow(), {share_browser: false});
   });
   dialog.addEventListener("close", () => {
+    if (dialog.open) return;
     ++settingsGeneration;
     for (const input of dialog.querySelectorAll('input[type="password"]')) input.value = "";
   });
@@ -467,9 +681,17 @@ function installWorkbenchSettings() {
       save();
       dialog.close();
     }
+    if ("openTurnUsage" in data && threadNow()) {
+      dialog.close();
+      selectTab("usage", true);
+    }
   });
   dialog.addEventListener("change", event => {
     const element = event.target;
+    if (element.form?.id === "task-model-form" && element.name === "model") {
+      renderTaskModel(taskModels.find(model => model.id === element.value));
+      $("task-model-form").elements.model.focus();
+    }
     if (element.form?.id === "model-form" && element.name === "provider") {
       const [url, name, env] = providerDefaults[element.value];
       element.form.elements.base_url.value = url;
@@ -490,12 +712,56 @@ function installWorkbenchSettings() {
       save();
     }
   });
-  dialog.addEventListener("submit", event => {
+  dialog.addEventListener("submit", async event => {
     event.preventDefault();
     const form = event.target;
     const control = event.submitter || form.querySelector('button[type="submit"]');
     const values = Object.fromEntries(new FormData(form));
-    if (form.id === "model-form") {
+    if (form.id === "task-model-form" || form.id === "task-permission-form") {
+      const generation = settingsGeneration;
+      const modelForm = form.id === "task-model-form";
+      control.disabled = true;
+      settingsStatus("正在保存…");
+      try {
+        if (modelForm) {
+          await settingsRequest("model-task-save", {
+            model: values.model, context_tokens: Number(values.context_tokens),
+            compact_tokens: values.compact_tokens === "" ? null : Number(values.compact_tokens),
+            speed: values.speed || null,
+          });
+          state.effortChoice = values.effort || null;
+          delete state.modelChoice;
+          modelChoicesLoaded = false;
+          loadModelChoices();
+        } else {
+          await settingsRequest("task-permissions-save", {
+            revision: taskPolicy.revision, profile: values.profile,
+            network: form.elements.network.checked, search: form.elements.search.checked,
+          });
+          state.modeChoice = values.approval;
+        }
+        const thread = threadNow();
+        if (thread && !thread.busy && !["running", "waiting", "paused", "interrupted"].includes(thread.stage)) {
+          if (modelForm) {
+            thread.model = values.model;
+            thread.effort = state.effortChoice;
+          } else thread.mode = state.modeChoice;
+          renderComposer(thread);
+        }
+        save();
+        if (generation === settingsGeneration && dialog.open) {
+          await showSettings("defaults");
+          if (dialog.open && settingsPage === "defaults") settingsStatus("已保存。");
+        }
+      } catch (error) {
+        if (generation === settingsGeneration && dialog.open) settingsStatus(error.message, true);
+      } finally { control.disabled = false; }
+    } else if (form.id === "profile-form") {
+      state.profileName = values.profile_name.trim().slice(0, 32);
+      refreshProfileButton();
+      save();
+      settingsStatus("个人资料已保存。");
+    } else if (form.id === "model-form") {
       values.provider = values.provider === "ollama" ? "ollama" : "openai-compatible";
       values.default = form.elements.default.checked;
       for (const name of ["context_tokens", "output_tokens"]) values[name] = Number(values[name]) || null;

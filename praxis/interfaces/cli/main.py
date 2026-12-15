@@ -28,10 +28,10 @@ import click
 import typer
 from typer.core import TyperGroup
 
-from praxis.interfaces.chat import Chat, ExitChat
+from praxis.interfaces.chat import Chat, ExitChat, parse_resolutions
 from praxis.interfaces.cli.agent_cli import app as agent_app
 from praxis.interfaces.cli.channels_cli import app as channels_app
-from praxis.interfaces.cli.delivery_cli import checkpoint_app, delivery_app
+from praxis.interfaces.cli.delivery_cli import checkpoint_app, delivery_app, echo_verification
 from praxis.interfaces.cli.host_cli import app as host_app
 from praxis.interfaces.cli.host_cli import print_queued, require_running_host
 from praxis.interfaces.cli.mcp_cli import app as mcp_app
@@ -62,6 +62,7 @@ from praxis.interfaces.sdk import (
     channel_resume_ceiling,
     connect_mcp_servers,
     load_scripted_responses,
+    open_reader,
     open_session,
     open_session_controls,
     resolve_declared_policy,
@@ -93,6 +94,7 @@ _THREAD_OPT = typer.Option(None, "--thread", help='Thread id (default: "default"
 _CONFIRM_OPT = typer.Option(False, "--confirm", help="Resume an interrupted turn (human guard, §5.2).")
 _ALLOW_OPT = typer.Option([], "--allow", help="Approve this pending approval call id (repeatable).")
 _DENY_OPT = typer.Option([], "--deny", help="Deny this pending approval call id (repeatable).")
+_RESOLVE_OPT = typer.Option([], "--resolve", help="Use ID=ACTION shown by status TURN_ID.")
 _RECONCILE_OPT = typer.Option([], "--reconcile", help="Reconcile outcome-unknown call: CALL_ID=ok|failed.")
 _AFTER_SEQ_OPT = typer.Option(0, "--after-seq", help="Only render items with seq greater than this.")
 _TURN_ARG = typer.Argument(None, help="Turn id (omit: list the thread's turns).")
@@ -108,7 +110,6 @@ _MODE_OPT = typer.Option(
     help="Approval mode override; orthogonal to policy rules, never persisted.",
 )
 # 阶段4 T3:预算树 root limits(约定预算,耗尽 → PAUSED 可补预算续跑;
-# 与 max_steps 硬护栏语义不同——护栏是失控防御,FAILED 不可续)。
 _MAX_TOKENS_OPT = typer.Option(
     None, "--max-tokens", help="Budget cap on total tokens; exhaustion pauses (resume --extend-tokens)."
 )
@@ -118,7 +119,7 @@ _MAX_COST_MICROS_OPT = typer.Option(
     help="Budget cap on cost in micros; needs model pricing, else pauses pricing_unavailable.",
 )
 _MAX_STEPS_OPT = typer.Option(
-    None, "--max-steps", help="Budget cap on tool rounds; exhaustion pauses (resume --extend-steps)."
+    None, "--max-steps", help="Optional tool round budget. No default step limit. Resume with --extend-steps."
 )
 _EXTEND_TOKENS_OPT = typer.Option(
     None, "--extend-tokens", help="Add tokens to the turn's budget and resume (budget_extension item)."
@@ -336,6 +337,7 @@ def _open_session_guarded(
     db_path: Path | None = None,
     resume_turn_id: str | None = None,
     enable_delivery: bool = False,
+    defer_extensions: bool = False,
     completion_policy: CompletionPolicy | None = None,
 ) -> Session:
     """R12:open_session 的 ValueError(损坏的既有状态,如 .praxis/permissions.json
@@ -356,7 +358,7 @@ def _open_session_guarded(
             enable_memory=enable_memory,
             db_path=db_path,
             resume_turn_id=resume_turn_id,
-            enable_delivery=enable_delivery,
+            enable_delivery=enable_delivery, defer_extensions=defer_extensions,
             completion_policy=completion_policy,
         )
     except KeyError as exc:
@@ -381,6 +383,7 @@ def _open_from_options(
     db_path: Path | None = None,
     resume_turn_id: str | None = None,
     enable_delivery: bool = False,
+    defer_extensions: bool = False,
     completion_policy: CompletionPolicy | None = None,
 ) -> Session:
     # Task 8:policy/mode 经 sdk 透传给 composition(来源序在 composition 执行;
@@ -399,7 +402,7 @@ def _open_from_options(
             enable_memory=enable_memory,
             db_path=db_path,
             resume_turn_id=resume_turn_id,
-            enable_delivery=enable_delivery,
+            enable_delivery=enable_delivery, defer_extensions=defer_extensions,
             completion_policy=completion_policy,
         )
     # R-T6-2:CLI 不再直接构造 provider adapter;模型解析与唯一分派都在
@@ -415,7 +418,7 @@ def _open_from_options(
         enable_memory=enable_memory,
         db_path=db_path,
         resume_turn_id=resume_turn_id,
-        enable_delivery=enable_delivery,
+        enable_delivery=enable_delivery, defer_extensions=defer_extensions,
         completion_policy=completion_policy,
     )
 
@@ -450,10 +453,7 @@ def _echo_notices(notices: tuple[PermissionNotice, ...]) -> None:
 def _echo_budget_hint(result: TurnResult) -> None:
     """budget_exhausted 暂停的一行文案(T3/R-T3-6):按耗尽维点名对应出路旗标。
 
-    ``budget_dimension`` 已知(run/resume 的 live 结果)→ 点名该维与旗标
-    (steps→--extend-steps,不再把 steps 耗尽指向无效的 tokens 出路;
-    web/browser 维点名 T15 补齐的对应旗标);未知(status 从 items 重建,
-    维度不落 item)→ 通用文案列全五旗标。
+    现场结果和重开后的 status 都按耗尽维度展示对应旗标。旧记录缺少维度时列全五项。
     其余暂停原因(approval_required/outcome_unknown)沿用既有渲染,零变化。
     """
     if result.reason == "budget_contention":
@@ -472,6 +472,18 @@ def _echo_budget_hint(result: TurnResult) -> None:
         )
 
 
+def _echo_resolutions(result: TurnResult) -> None:
+    typer.echo(f"  outcome unknown calls: {', '.join(result.unknown_calls)}")
+    if not result.pending_resolutions:
+        typer.echo("  resume with --reconcile CALL_ID=ok|failed (side effects are never auto-replayed)")
+    for item in result.pending_resolutions:
+        typer.echo(f"  {item.tool_name} {item.call_id} window={item.window_seq} {item.state} {item.path or ''}")
+        if not item.actions:
+            typer.echo("    inspect the original workspace, no safe automatic action")
+        for action in item.actions:
+            typer.echo(f"    --resolve {item.resolution_id}={action}")
+
+
 def _report_turn(result: TurnResult) -> int:
     """turn 终态 → 打印 + 统一退出码:0 完成 / 1 失败或取消 / 2 暂停待输入。
 
@@ -479,6 +491,7 @@ def _report_turn(result: TurnResult) -> int:
     的事实,不是 turn 结局的一部分,绝不改变退出码。
     """
     _echo_notices(result.notices)
+    echo_verification(result)
     status = result.status
     if status is TurnStatus.COMPLETED:
         if result.output:
@@ -506,8 +519,8 @@ def _report_turn(result: TurnResult) -> int:
             )
             typer.echo(f"  resume: agent resume {result.turn_id} --allow {approval.call_id}  (or --deny)")
         if result.unknown_calls:
-            typer.echo(f"  outcome unknown calls: {', '.join(result.unknown_calls)}")
-            typer.echo("  resume with --reconcile CALL_ID=ok|failed (side effects are never auto-replayed)")
+            _echo_resolutions(result)
+
         _echo_budget_hint(result)
         return EXIT_PAUSED
     typer.echo(f"unexpected turn status: {status.value}", err=True)
@@ -601,6 +614,7 @@ def _open_mcp_session(
     db_path: Path | None = None,
     resume_turn_id: str | None = None,
     enable_delivery: bool = False,
+    defer_extensions: bool = False,
     completion_policy: CompletionPolicy | None = None,
 ) -> Session:
     return _open_session_guarded(
@@ -616,7 +630,7 @@ def _open_mcp_session(
         enable_memory=enable_memory,
         db_path=db_path,
         resume_turn_id=resume_turn_id,
-        enable_delivery=enable_delivery,
+        enable_delivery=enable_delivery, defer_extensions=defer_extensions,
         completion_policy=completion_policy,
     )
 
@@ -649,20 +663,20 @@ def run(
     background: bool = _BACKGROUND_OPT,
     db_path: Path | None = _DB_PATH_OPT,
     enable_delivery: bool = _DELIVERY_OPT,
+    defer_extensions: bool = typer.Option(False, "--defer-extensions", help="Discover MCP tools on demand."),
     completion_policy: Path | None = _COMPLETION_OPT,
 ) -> None:
     """一次性 turn:提交 prompt,打印结果,按 turn 终态决定退出码。
 
-    --max-tokens/--max-cost-micros/--max-steps 是预算树 root limits(约定预算):
-    耗尽 → PAUSED budget_exhausted,可 resume 补预算续跑;与内部 max_steps
-    硬护栏(失控防御,FAILED)语义不同(R-T3-1)。
+    --max-tokens、--max-cost-micros 和 --max-steps 设置预算树的根限额。
+    未设置步数预算时不限制轮数。使用 resume --extend-steps 增加步数后继续。
     """
     budget = _budget_from_flags(max_tokens, max_cost_micros, max_steps)
     completion = _completion_policy(completion_policy)
     root = _resolve_workspace(workspace)
     if background:
         options = (model, scripted, policy, mode, max_tokens, max_cost_micros, max_steps, completion)
-        if any(value is not None for value in options) or enable_memory or enable_delivery:
+        if any(value is not None for value in options) or enable_memory or enable_delivery or defer_extensions:
             raise typer.BadParameter("Background run uses worker configuration and workspace policy.")
         db_path = HostPaths.resolve(root, db_path).db
         require_running_host(root, db_path)
@@ -678,7 +692,7 @@ def run(
         # 无 MCP:既有同步装配路径逐字保留(T19 零行为变化)。
         session = _open_from_options(
             workspace, model, scripted, thread, policy, mode, budget, enable_memory, db_path,
-            enable_delivery=enable_delivery,
+            enable_delivery=enable_delivery, defer_extensions=defer_extensions,
             completion_policy=completion,
         )
         try:
@@ -701,7 +715,7 @@ def run(
                 budget=budget,
                 enable_memory=enable_memory,
                 db_path=db_path,
-                enable_delivery=enable_delivery,
+                enable_delivery=enable_delivery, defer_extensions=defer_extensions,
                 completion_policy=completion,
             )
         )
@@ -721,6 +735,7 @@ async def _run_with_mcp(
     enable_memory: bool = False,
     db_path: Path | None = None,
     enable_delivery: bool = False,
+    defer_extensions: bool = False,
     completion_policy: CompletionPolicy | None = None,
 ) -> int:
     """Q9:connect → open_session → submit → ``finally`` aclose 都在同一 loop。
@@ -746,7 +761,7 @@ async def _run_with_mcp(
             budget=budget,
             enable_memory=enable_memory,
             db_path=db_path,
-            enable_delivery=enable_delivery,
+            enable_delivery=enable_delivery, defer_extensions=defer_extensions,
             completion_policy=completion_policy,
         )
         try:
@@ -830,6 +845,7 @@ def resume(
     allow: list[str] = _ALLOW_OPT,
     deny: list[str] = _DENY_OPT,
     reconcile: list[str] = _RECONCILE_OPT,
+    resolve: list[str] = _RESOLVE_OPT,
     extend_tokens: int | None = _EXTEND_TOKENS_OPT,
     extend_cost_micros: int | None = _EXTEND_COST_MICROS_OPT,
     extend_steps: int | None = _EXTEND_STEPS_OPT,
@@ -856,6 +872,10 @@ def resume(
         raise typer.BadParameter("choose a Turn ID or --last")
     approval_map = _parse_approval(allow, deny)
     reconcile_map = _parse_reconcile(reconcile)
+    try:
+        resolutions = parse_resolutions(resolve)
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc)) from None
     extend_map = _extend_from_flags(
         extend_tokens, extend_cost_micros, extend_steps, extend_web_requests, extend_browser_requests
     )
@@ -888,8 +908,9 @@ def resume(
             ready = next((work for work in controls.ready_approvals() if work.turn_id == turn_id), None)
             job = HostJobs(controls).enqueue_resume(
                 uuid4().hex, turn_id, status_seq=status_seq, confirm=confirm,
-                reconcile=reconcile_map, extend=extend_map,
-                approval_request_seq=ready.request_seq if ready and not reconcile_map and not extend_map else None,
+                reconcile=reconcile_map, extend=extend_map, resolutions=resolutions,
+                approval_request_seq=ready.request_seq
+                if ready and not any((reconcile_map, resolutions, extend_map)) else None,
             )
         except ValueError as exc:
             raise typer.BadParameter(str(exc)) from None
@@ -910,7 +931,7 @@ def resume(
         try:
             result = asyncio.run(_close_after(session, session.resume(
                 turn_id, confirm=confirm, approval=approval_map or None,
-                reconcile=reconcile_map or None, extend=extend_map or None,
+                resolutions=resolutions or None, reconcile=reconcile_map or None, extend=extend_map or None,
             )))
         except (ChannelForbiddenError, ResumeNotConfirmed, ValueError) as exc:
             typer.echo(f"error: {exc}", err=True)
@@ -927,7 +948,7 @@ def resume(
                 turn_id,
                 confirm=confirm,
                 approval=approval_map or None,
-                reconcile=reconcile_map or None,
+                resolutions=resolutions or None, reconcile=reconcile_map or None,
                 extend=extend_map or None,
                 model=model,
                 scripted=scripted,
@@ -948,6 +969,7 @@ async def _resume_with_mcp(
     confirm: bool,
     approval: Mapping[str, Literal["allow", "deny"]] | None,
     reconcile: Mapping[str, Literal["ok", "failed"]] | None,
+    resolutions: Mapping[str, str] | None,
     extend: Mapping[str, int] | None = None,
     model: str | None,
     scripted: Path | None,
@@ -993,7 +1015,7 @@ async def _resume_with_mcp(
         )
         try:
             result = await session.resume(
-                turn_id, confirm=confirm, approval=approval, reconcile=reconcile, extend=extend
+                turn_id, confirm=confirm, approval=approval, reconcile=reconcile, resolutions=resolutions, extend=extend
             )
         except (ChannelForbiddenError, ResumeNotConfirmed, ValueError) as exc:
             typer.echo(f"error: {exc}", err=True)
@@ -1108,6 +1130,20 @@ async def _chat_result_async(session: Session, result: TurnResult, chat: Chat | 
             new_result = await conversation.respond_to_approval(
                 turn_id, summary.request_seq, cast("Literal['allow', 'deny']", verdict),
             )
+        elif result.pending_resolutions:
+            choices = {}
+            for item in result.pending_resolutions:
+                if not item.actions:
+                    _echo_resolutions(result)
+                    return
+                choice = await _ask_verdict_async(
+                    f"{item.tool_name} {item.call_id} window={item.window_seq} {item.path or ''} "
+                    f"[{'/'.join(item.actions)}] ", {action: action for action in item.actions},
+                )
+                if choice is None:
+                    return
+                choices[item.resolution_id] = choice
+            new_result = await conversation.perform(partial(conversation.resume, turn_id, resolutions=choices))
         elif result.unknown_calls:
             reconcile: dict[str, Literal["ok", "failed"]] = {}
             for call_id in result.unknown_calls:
@@ -1309,10 +1345,18 @@ def status(
         except ValueError as exc:
             typer.echo(f"error: {exc}", err=True)
             raise typer.Exit(EXIT_USAGE) from None
-        result = session.result(turn_id)
+        result = session.result(turn_id, compare_workspace=True)
         typer.echo(f"turn {turn.turn_id}")
         typer.echo(f"  thread:  {turn.thread_id}")
         typer.echo(f"  status:  {turn.status}")
+        echo_verification(result)
+        if result.verification == "passed":
+            comparison = result.workspace_matches_verification
+            if comparison is None:
+                typer.echo("  workspace comparison unavailable")
+            else:
+                label = "matches" if comparison else "differs from"
+                typer.echo(f"  workspace {label} checked version")
         typer.echo(f"  updated: {_fmt_time(turn.updated_at)}")
         if result.reason:
             typer.echo(f"  reason:  {result.reason}")
@@ -1324,7 +1368,7 @@ def status(
                 f"request_seq={approval.request_seq}"
             )
         if result.unknown_calls:
-            typer.echo(f"  outcome unknown calls: {', '.join(result.unknown_calls)}")
+            _echo_resolutions(result)
         _echo_notices(result.notices)
         if turn.status == TurnStatus.PAUSED:
             _echo_budget_hint(result)
@@ -1426,13 +1470,17 @@ def cancel(
 @app.command()
 def verify(
     workspace: Path | None = _WORKSPACE_OPT,
+    db_path: Path | None = _DB_PATH_OPT,
 ) -> None:
     """离线只读校验 store(seq 连续/payload JSON/status 合法/tool_call 配对),永不修复。"""
-    session = _open_controls(workspace, None)
+    root = _resolve_workspace(workspace)
+    path = _database_path(root, db_path).resolve()
+    typer.echo(f"database: {path}")
     try:
-        report = session.verify()
-    finally:
-        session.close()
+        with open_reader(root, db_path=path) as reader:
+            report = reader.verify()
+    except (DatabaseError, OSError) as exc:
+        _fail_database(root, path, exc)
     typer.echo(f"checked {report.checked_items} item(s)")
     if report.ok:
         typer.echo("ok")

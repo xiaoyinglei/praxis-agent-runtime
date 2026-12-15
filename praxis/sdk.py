@@ -8,28 +8,36 @@ from pathlib import Path
 
 from praxis.interfaces import sdk as _runtime
 from praxis.interfaces.sdk import (
+    CompletionPolicy,
     ConversationBusy,
     Item,
+    Limits,
     PermissionMode,
     PermissionPolicy,
     ResumeAction,
     ResumeNotConfirmed,
     Session,
+    SessionOptions,
     TurnResult,
     TurnStatus,
+    open_reader,
 )
 
 __all__ = [
+    "CompletionPolicy",
     "ConversationBusy",
     "Item",
+    "Limits",
     "PermissionMode",
     "PermissionPolicy",
     "ResumeAction",
     "ResumeNotConfirmed",
     "Session",
+    "SessionOptions",
     "TurnResult",
     "TurnStatus",
     "open_controls",
+    "open_reader",
     "open_session",
 ]
 
@@ -44,9 +52,15 @@ async def open_session(
     policy: PermissionPolicy | None = None,
     mode: PermissionMode | None = None,
     resume_turn_id: str | None = None,
+    options: SessionOptions | None = None,
 ) -> AsyncIterator[Session]:
     """Open an execution session on the current event loop with workspace policy."""
     root = Path(workspace).resolve()
+    if options is not None and not isinstance(options, SessionOptions):
+        raise TypeError("options must be SessionOptions")
+    if resume_turn_id is not None and options is not None:
+        raise ValueError("resume uses the stored session options, use resume(extend=...) for extra budget")
+    settings = options or SessionOptions()
     ceiling = None
     if resume_turn_id is not None:
         location = _runtime.resolve_resume_location(root, resume_turn_id, db_path=db_path, thread_id=thread_id)
@@ -72,6 +86,11 @@ async def open_session(
             db_path=db_path,
             policy=policy,
             mode=mode,
+            budget=settings.budget,
+            enable_memory=settings.enable_memory,
+            enable_delivery=settings.enable_delivery,
+            defer_extensions=settings.defer_extensions,
+            completion_policy=settings.completion_policy,
             extra_tools=bundle.tools,
             integrations=(bundle,),
             resume_turn_id=resume_turn_id,

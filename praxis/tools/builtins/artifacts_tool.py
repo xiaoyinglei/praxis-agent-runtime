@@ -95,7 +95,7 @@ def create_read_artifact_tool(
     if find_original is not None:
         properties["find"] = {
             "type": "string", "minLength": 1, "maxLength": 1024,
-            "description": "Find a compacted original receipt by an exact string argument.",
+            "description": "Find a compacted receipt by exact string argument. For multiple matches use seq:N.",
         }
         schema.pop("required")
         schema["oneOf"] = ({"required": ("digest",)}, {"required": ("find",)})

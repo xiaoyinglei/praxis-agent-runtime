@@ -98,8 +98,6 @@ def _deps(
     workspace: Path,
     adapter: Any,
     tools: Mapping[str, Tool],
-    *,
-    max_steps: int = 50,
 ) -> TurnDeps:
     policy = PermissionPolicy()
     return TurnDeps(
@@ -110,7 +108,6 @@ def _deps(
         permissions=PermissionContext(workspace=str(workspace), policy=policy, mode="on-request"),
         workspace=workspace,
         system_prompt="test-agent system prompt",
-        max_steps=max_steps,
     )
 
 
@@ -535,22 +532,14 @@ def test_stop_continuation_preserves_shared_step_budget_after_child_spends_last_
     assert not any(item.kind == ItemKind.COMPLETION_FEEDBACK for item in store.read_turn_items(TURN))
 
 
-def test_step_limit_fails_turn(store: Store, bus: Any, workspace: Path) -> None:
-    """max_steps=2,每轮都调工具 → 第三轮请求前以 step_limit_exceeded 终止。"""
+def test_loop_has_no_independent_round_cutoff(store: Store, bus: Any, workspace: Path) -> None:
     _turn(store)
-    adapter = ScriptedAdapter(
-        [_resp("", (("c1", "noop", {}),)), _resp("", (("c2", "noop", {}),))]
-    )
-    deps = _deps(store, bus, workspace, adapter, {"noop": _toy_tool("noop")}, max_steps=2)
-
-    result = asyncio.run(run_turn(deps, TurnState(TURN, THREAD)))
-
-    assert result.status is TurnStatus.FAILED
-    assert result.reason == "step_limit_exceeded"
-    turn = get_turn(store, TURN)
-    assert turn is not None and turn.status == "failed"
-    # 恰好消耗两轮模型请求:若循环越界会继续请求并 ScriptExhausted
-    assert adapter.last_request is not None
+    script = [_resp("", ((f"c{i}", "noop", {}),)) for i in range(55)]
+    adapter = ScriptedAdapter([*script, _resp("delivered")])
+    result = asyncio.run(run_turn(_deps(store, bus, workspace, adapter, {"noop": _toy_tool("noop")}),
+                                  TurnState(TURN, THREAD)))
+    assert result.status is TurnStatus.COMPLETED and result.output == "delivered"
+    assert sum(item.kind == ItemKind.TOOL_RESULT for item in store.read_turn_items(TURN)) == 55
 
 
 def test_steering_enters_at_step_boundary(store: Store, bus: Any, workspace: Path) -> None:
@@ -693,3 +682,89 @@ def test_unknown_tool_calls_surface_in_result(store: Store, bus: Any, workspace:
     assert [i.kind for i in items].count(ItemKind.TOOL_CALL) == 0  # 未知工具不落 tool_call
     err = [i for i in items if i.kind == ItemKind.TOOL_RESULT][0]
     assert err.payload["error_code"] == "unknown_tool"
+
+
+def test_loop_keeps_the_newest_identical_read_without_skipping_dispatch(store, bus, workspace):
+    _turn(store)
+    body = "long line with context\n" * 240
+    (workspace / "example.py").write_text(body)
+    adapter = ScriptedAdapter([
+        _resp("", ((f"r{i}", "read", {"path": "example.py"}),)) for i in range(3)
+    ] + [_resp("done")])
+    deps = _deps(store, bus, workspace, adapter, {"read": create_read_tool(workspace)})
+    assert asyncio.run(run_turn(deps, TurnState(TURN, THREAD))).status is TurnStatus.COMPLETED
+
+    items = store.read_turn_items(TURN)
+    receipts = [item for item in items if item.kind == ItemKind.TOOL_RESULT]
+    assert len([item for item in items if item.kind == ItemKind.TOOL_CALL]) == len(receipts) == 3
+    assert all(item.payload["content"][0]["data"]["text"] == body for item in receipts)
+    tools = [m for m in adapter.last_request.messages if m.role == "tool"]
+    assert [m.tool_call_id for m in tools] == ["r0", "r1", "r2"]
+    assert [body in m.content for m in tools] == [False, False, True]
+    assert all(f"seq:{receipts[-1].seq}" in m.content for m in tools)
+    assert "unchanged" in tools[-1].content
+    answer = next(item for item in reversed(items) if item.kind == ItemKind.MODEL_RESPONSE)
+    assert answer.payload["request_basis"]["repeated_reads"] == {str(receipts[-1].seq): receipts[-2].seq}
+
+
+@pytest.mark.parametrize("change", ["path", "bytes", "offset"])
+def test_loop_preserves_distinct_observations_even_with_matching_text(store, bus, workspace, change):
+    _turn(store)
+    body = "abcd" * 1100
+    for name in ("first", "second"):
+        (workspace / name).write_text(body)
+
+    def edit():
+        if change == "bytes":
+            (workspace / "first").write_text("new!" + body[4:])
+
+    second = {"path": "second" if change == "path" else "first"}
+    if change == "offset":
+        second["offset"] = 0
+    adapter = ScriptedAdapter([
+        _resp("", (("a", "read", {"path": "first"}),)),
+        _resp("", (("b", "intervene", {}),)),
+        _resp("", (("c", "read", second),)),
+        _resp("done"),
+    ])
+    deps = _deps(store, bus, workspace, adapter, {
+        "read": create_read_tool(workspace), "intervene": _toy_tool("intervene", on_run=edit),
+    })
+    assert asyncio.run(run_turn(deps, TurnState(TURN, THREAD))).status is TurnStatus.COMPLETED
+    tools = {m.tool_call_id: m.content for m in adapter.last_request.messages if m.role == "tool"}
+    assert tools["a"] == body and tools["c"] == (workspace / second["path"]).read_text()
+
+
+def test_repeated_partial_reads_keep_both_pages_and_do_not_claim_files_unchanged(store, bus, workspace):
+    _turn(store)
+    (workspace / "large").write_text("abcd" * 1500)
+    args = {"path": "large", "max_bytes": 2048}
+    adapter = ScriptedAdapter([_resp("", ((cid, "read", args),)) for cid in ("a", "b")] + [_resp("done")])
+    deps = _deps(store, bus, workspace, adapter, {"read": create_read_tool(workspace)})
+    assert asyncio.run(run_turn(deps, TurnState(TURN, THREAD))).status is TurnStatus.COMPLETED
+    tools = [m.content for m in adapter.last_request.messages if m.role == "tool"]
+    assert tools == ["abcd" * 512] * 2
+
+
+def test_loop_restores_prior_observation_after_checkpoint_and_reopen(store, bus, workspace):
+    _turn(store)
+    body = "def lookup(): return 123\n" * 100
+    (workspace / "lib.py").write_text(body)
+    read = create_read_tool(workspace)
+    args = {"path": "lib.py"}
+    adapter = ScriptedAdapter([_resp("", (("old", "read", args),))])
+    deps = _deps(store, bus, workspace, adapter, {"read": read})
+    assert asyncio.run(run_turn(deps, TurnState(TURN, THREAD))).status is TurnStatus.INTERRUPTED
+    receipt = next(item for item in store.read_turn_items(TURN) if item.kind == ItemKind.TOOL_RESULT)
+    store.append_items(THREAD, TURN, [
+        ItemEntry(ItemKind.SUMMARY, {"text": "Previous work"}),
+        ItemEntry(ItemKind.COMPACTION_BOUNDARY, {
+            "algorithm_version": "v2", "source_through_seq": receipt.seq, "retained_seqs": (),
+        }),
+    ])
+    transition(store, bus, TURN, TurnStatus.RUNNING, reason="resume_confirmed")
+    adapter = ScriptedAdapter([_resp("", (("new", "read", args),)), _resp("done")])
+    resumed = _deps(store, bus, workspace, adapter, {"read": read})
+    assert asyncio.run(run_turn(resumed, TurnState(TURN, THREAD))).status is TurnStatus.COMPLETED
+    tool, = [m for m in adapter.last_request.messages if m.role == "tool"]
+    assert body in tool.content and f"seq:{receipt.seq}" in tool.content and "unchanged" in tool.content

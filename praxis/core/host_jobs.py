@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from functools import partial
@@ -15,6 +16,7 @@ from pydantic import ValidationError
 from praxis.core.approvals import ready_approvals
 from praxis.core.execution import ExecutionIdentityError, resolve_execution_location_tx
 from praxis.core.locks import ThreadBusy, ThreadExecutionLock, thread_execution_lock
+from praxis.core.resolutions import RESOLUTION_PAUSES
 from praxis.core.session import (
     ApprovalSnapshotChangedError,
     ConversationBusy,
@@ -49,6 +51,7 @@ from praxis.store.channels import (
     turn_source_tx,
 )
 from praxis.store.host import (
+    check_job_location_tx,
     enqueue_job_tx,
     find_job_tx,
     get_job_tx,
@@ -104,11 +107,13 @@ class HostJobs:
         confirm: bool = False,
         approval_request_seq: int | None = None,
         reconcile: Mapping[str, Literal["ok", "failed"]] | None = None,
+        resolutions: Mapping[str, str] | None = None,
         extend: Mapping[str, int] | None = None,
     ) -> HostJob:
         return self._store.transact(lambda conn: self.enqueue_resume_tx(
             conn, request_key, turn_id, status_seq=status_seq, confirm=confirm,
             approval_request_seq=approval_request_seq, reconcile=reconcile, extend=extend,
+            resolutions=resolutions,
         ))
 
     def enqueue_resume_tx(
@@ -121,6 +126,7 @@ class HostJobs:
         confirm: bool = False,
         approval_request_seq: int | None = None,
         reconcile: Mapping[str, Literal["ok", "failed"]] | None = None,
+        resolutions: Mapping[str, str] | None = None,
         extend: Mapping[str, int] | None = None,
     ) -> HostJob:
         """Bind explicit resume input to the exact status item observed by the caller."""
@@ -129,13 +135,13 @@ class HostJobs:
         try:
             payload = ResumeInput(
                 status_seq=status_seq, confirm=confirm, approval_request_seq=approval_request_seq,
-                reconcile=dict(reconcile or {}), extend=dict(extend or {}),
+                reconcile=dict(reconcile or {}), extend=dict(extend or {}), resolutions=dict(resolutions or {}),
             )
             if payload.extend:
                 validate_budget_extension(turn_id, payload.extend)
         except ValueError as exc:
             raise HostJobInvalidError(str(exc)) from exc
-        encoded = canonical_json(payload.model_dump(mode="json"))
+        encoded = canonical_json(payload.model_dump(exclude=set() if payload.resolutions else {"resolutions"}))
         return self._enqueue_tx(conn, request_key, "resume", encoded, turn_id, payload)
 
     @staticmethod
@@ -176,7 +182,7 @@ class HostJobs:
             assert turn_id is not None
             self._validate_resume_target_tx(conn, get_turn_tx(conn, turn_id), resume)
         return enqueue_job_tx(
-            conn, request_key=request_key, operation=operation, thread_id=thread_id,
+            conn, db_path=self._store.db_path, request_key=request_key, operation=operation, thread_id=thread_id,
             workspace=workspace, turn_id=turn_id, payload=payload, payload_hash=digest,
         )
 
@@ -210,11 +216,12 @@ class HostJobs:
             payload = ResumeInput(
                 status_seq=decision.pause_seq, approval_request_seq=decision.request_seq, reconcile={}, extend={},
             )
-            encoded = canonical_json(payload.model_dump())
+            encoded = canonical_json(payload.model_dump(exclude={"resolutions"}))
             digest = self._payload_hash("resume", turn.thread_id, workspace, turn_id, encoded)
             if find_job_tx(conn, key, payload_hash=digest) is None:
                 enqueue_job_tx(
-                    conn, request_key=key, operation="resume", thread_id=turn.thread_id, workspace=workspace,
+                    conn, db_path=self._store.db_path, request_key=key, operation="resume",
+                    thread_id=turn.thread_id, workspace=workspace,
                     turn_id=turn_id, payload=encoded, payload_hash=digest,
                 )
 
@@ -239,6 +246,11 @@ class HostJobs:
         location = resolve_execution_location_tx(conn, turn, self._store.db_path)
         if location.workspace != workspace:
             raise HostJobInvalidError("resume job has a different execution workspace")
+        if resume.resolutions and (
+            resume.confirm or resume.reconcile or resume.extend or resume.approval_request_seq is not None
+            or last_status_reason_tx(conn, turn) not in RESOLUTION_PAUSES
+        ):
+            raise HostJobInvalidError("resolve unresolved actions at their original pause, separately")
         if turn.status == TurnStatus.INTERRUPTED:
             if not resume.confirm or resume.approval_request_seq is not None:
                 raise HostJobInvalidError("an interrupted epoch requires explicit confirmation")
@@ -254,7 +266,7 @@ class HostJobs:
             ):
                 raise HostJobInvalidError("approval has no unconsumed decision in this pause")
         elif (
-            not resume.reconcile and not resume.extend
+            not resume.reconcile and not resume.resolutions and not resume.extend
             and last_status_reason_tx(conn, turn) not in (BUDGET_CONTENTION_REASON, *COMPLETION_RETRY_REASONS)
         ):
             raise HostJobInvalidError(
@@ -286,13 +298,13 @@ class HostJobs:
     async def run(self, job_id: int, *, ceiling: PermissionPolicy | None = None) -> HostJob:
         """Try one job under the existing execution claim. Busy work remains durable."""
         job = self._job(job_id)
-        if job.state in ("finished", "rejected"):
+        if job.state == "accepted":
+            return self._finish(job)
+        if job.state != "queued":
             return job
-        try:
-            ownership = self._session.claim_execution(job.turn_id)
-        except ConversationBusy:
-            return self._job(job_id)
-        with ownership:
+        with self.claim_queued(job) as ownership:
+            if ownership is None:
+                return self._job(job_id)
             return await self.run_claimed(job_id, ownership, ceiling=ceiling)
 
     def is_dispatchable(self, job: HostJob) -> bool:
@@ -330,7 +342,14 @@ class HostJobs:
             yield None
             return
         try:
-            ownership = thread_execution_lock(Path(job.workspace), job.thread_id)
+            expected_root = self._store.snapshot(lambda conn: self._preflight_tx(conn, job))
+            ownership = thread_execution_lock(Path(job.workspace), job.thread_id, expected_root=expected_root)
+        except (
+            HostJobInvalidError, ExecutionIdentityError, ValidationError, FileNotFoundError, NotADirectoryError,
+        ) as exc:
+            self._reject_if_queued(job, str(exc))
+            yield None
+            return
         except ThreadBusy:
             yield None
             return
@@ -339,24 +358,29 @@ class HostJobs:
                 yield None
                 return
             try:
+                self._store.snapshot(lambda conn: self._preflight_tx(conn, job))
                 self.job_ceiling(job)
-                if job.operation == "resume":
-                    self._store.snapshot(lambda conn: self._preflight_resume_tx(conn, job))
             except (ChannelForbiddenError, HostJobInvalidError, ExecutionIdentityError, ValidationError) as exc:
                 self.reject_queued(job, ownership, str(exc))
                 yield None
                 return
             yield ownership
 
-    def _preflight_resume_tx(self, conn: Connection, job: HostJob) -> None:
-        assert job.turn_id is not None
-        resume = ResumeInput.model_validate_json(job_payload_tx(conn, job.job_id))
-        self._validate_resume_target_tx(conn, get_turn_tx(conn, job.turn_id), resume, job=job)
+    def _preflight_tx(self, conn: Connection, job: HostJob) -> os.stat_result:
+        root = check_job_location_tx(conn, job, self._store.db_path)
+        if job.operation == "resume":
+            assert job.turn_id is not None
+            resume = ResumeInput.model_validate_json(job_payload_tx(conn, job.job_id))
+            self._validate_resume_target_tx(conn, get_turn_tx(conn, job.turn_id), resume, job=job)
+        return root
 
     def reject_queued(self, job: HostJob, ownership: ThreadExecutionLock, reason: str) -> HostJob:
         """Record deterministic preparation failure without creating an execution turn."""
         ownership.check(Path(job.workspace), job.thread_id)
+        return self._reject_if_queued(job, reason)
 
+    def _reject_if_queued(self, job: HostJob, reason: str) -> HostJob:
+        """An unavailable root cannot be locked. Only reject the unchanged queue entry."""
         def reject(conn: Connection) -> HostJob:
             current = get_job_tx(conn, job.job_id)
             if current is None or (current.workspace, current.thread_id) != (job.workspace, job.thread_id):
@@ -438,6 +462,7 @@ class HostJobs:
     ) -> HostJob:
         if thread_has_status_tx(conn, job.thread_id, TurnStatus.RUNNING, TurnStatus.PAUSED, TurnStatus.INTERRUPTED):
             return job
+        check_job_location_tx(conn, job, self._store.db_path)
         input_ = input_tx(conn, job.job_id, key="job_id")
         if input_ is not None:
             check_input_revision_tx(conn, input_, job.workspace, job.thread_id)
@@ -454,6 +479,7 @@ class HostJobs:
         resume = ResumeInput.model_validate_json(payload)
 
         def validate(conn: Connection, turn: Turn | None) -> None:
+            check_job_location_tx(conn, job, self._store.db_path)
             self._validate_resume_target_tx(conn, turn, resume)
             if thread_has_status_tx(conn, job.thread_id, TurnStatus.RUNNING):
                 raise ConversationBusy("thread already has a running turn")
@@ -466,6 +492,7 @@ class HostJobs:
 
         await self._session.resume_owned(
             turn_id, ownership, confirm=resume.confirm, reconcile=resume.reconcile, extend=resume.extend,
+            resolutions=resume.resolutions,
             approval_request_seq=resume.approval_request_seq,
             approval_pause_seq=resume.status_seq if resume.approval_request_seq is not None else None,
             prepare_admission=prepare, refresh_admitted_permissions=refresh_permissions,

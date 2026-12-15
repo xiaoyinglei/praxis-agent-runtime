@@ -144,6 +144,7 @@ def test_submit_completes_and_result_reconstructs(workspace: Path, open_ws: Call
     assert turn.binding == {
         "model": "scripted",
         "execution_workspace": str(workspace.resolve()),
+        "workspace_identity": {"device": workspace.stat().st_dev, "inode": workspace.stat().st_ino},
         "budget": {"web_requests": 32, "browser_requests": 64},
     }
 
@@ -335,6 +336,31 @@ def test_reconcile_rejects_two_unknown_windows_with_same_id(
     with pytest.raises(ValueError, match="ambiguous"):
         asyncio.run(session.resume(turn_id, reconcile={"same": "ok"}))
     assert session.store.read_turn_items(turn_id) == before
+
+
+def test_resolution_tokens_disambiguate_windows_and_reject_stale_batch(workspace: Path, open_ws) -> None:
+    session = open_ws(ScriptedAdapter([_resp("resolved")]))
+    call = ("same", "bash", {"command": "true"})
+    turn_id = _dead_turn(workspace, session.thread_id, [
+        _model_response_entry("first", (call,)), _tool_call_entry(*call),
+        _model_response_entry("later", (call,)), _tool_call_entry(*call),
+    ])
+    paused = asyncio.run(session.resume(turn_id, confirm=True))
+    first, second = paused.pending_resolutions
+    assert first.resolution_id != second.resolution_id
+    assert session.result(turn_id).pending_resolutions == paused.pending_resolutions
+    before = session.items()
+    with pytest.raises(ValueError, match="stale"):
+        asyncio.run(session.resume(turn_id, resolutions={first.resolution_id: "confirm_ok", "bad": "confirm_failed"}))
+    assert session.items() == before
+    partial = asyncio.run(session.resume(turn_id, resolutions={first.resolution_id: "confirm_ok"}))
+    assert partial.status == "paused"
+    remaining, = partial.pending_resolutions
+    assert remaining.window_seq == second.window_seq and remaining.resolution_id != second.resolution_id
+    with pytest.raises(ValueError, match="stale"):
+        asyncio.run(session.resume(turn_id, resolutions={second.resolution_id: "confirm_failed"}))
+    final = asyncio.run(session.resume(turn_id, resolutions={remaining.resolution_id: "confirm_failed"}))
+    assert (final.status, final.output) == ("completed", "resolved")
 
 
 def test_resume_approved_started_non_idempotent_marks_unknown_not_replay(

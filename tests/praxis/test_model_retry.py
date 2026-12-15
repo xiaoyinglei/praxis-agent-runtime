@@ -30,13 +30,9 @@ from praxis.adapters.models.retry import (
 )
 from praxis.adapters.models.scripted import ScriptedAdapter
 from praxis.composition import build_session
+from praxis.core.sampling import attempt_records_from_items
 from praxis.core.statemachine import TurnStatus
-from praxis.core.turn import (
-    TurnDeps,
-    TurnState,
-    _attempt_records_from_items,
-    run_turn,
-)
+from praxis.core.turn import TurnDeps, TurnState, run_turn
 from praxis.protocol.events import ModelOutputDelta, ModelResponseReceived, ModelRetried
 from praxis.protocol.items import Item, ItemKind
 from praxis.protocol.models import (
@@ -669,7 +665,7 @@ def test_attempt_records_from_items_is_fail_open_on_malformed_payload() -> None:
         ),
     ]
 
-    records = _attempt_records_from_items(items)
+    records = attempt_records_from_items(items)
 
     assert [(r.attempt, r.kind, r.outcome, r.retry_at) for r in records] == [
         (0, "server_error", "failed", None),

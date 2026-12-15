@@ -149,7 +149,7 @@ def test_tool_policy_fields(tmp_path: Path) -> None:
     assert read.max_model_output_bytes == 1_000_000
     write = create_write_tool(tmp_path)
     assert write.static_effects == frozenset({ToolEffect.WRITE_WORKSPACE})
-    assert write.idempotent and not write.concurrency_safe
+    assert not write.idempotent and write.prepare_write is not None and not write.concurrency_safe
     bash = create_bash_tool(tmp_path)
     assert bash.static_effects == frozenset({ToolEffect.EXECUTE_PROCESS, ToolEffect.NETWORK})
     assert not bash.idempotent and not bash.concurrency_safe
