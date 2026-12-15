@@ -73,17 +73,31 @@ def test_attachment_round_trip_preserves_exact_data_identity() -> None:
 
 
 @pytest.mark.parametrize(("name", "data", "message"), [
-    ("scan.pdf", b"valid UTF-8", "Supported UTF-8"),
+    ("scan.pdf", b"%PDF-1.7\n%\xff", "valid UTF-8"),
+    ("sheet.xlsx", b"PK\x03\x04", "binary control"),
+    ("image.png", b"\x89PNG", "valid UTF-8"),
     ("plain.txt", b"\xff", "valid UTF-8"),
     ("binary.txt", b"main\x00tail", "valid UTF-8"),
     ("../outside.txt", b"x", "filename"),
     ("drive\\fake.txt", b"x", "filename"),
     ("newline\n.txt", b"x", "filename"),
-    ("oversize.log", b"x", "Supported UTF-8"),
+    ("unsupported.log", b"x", "unsupported attachment type.*Supported filenames"),
 ])
 def test_attachment_rejects_unsupported_inputs(name: str, data: bytes, message: str) -> None:
     with pytest.raises(ValueError, match=message):
         attachment_ref(name, data)
+
+
+@pytest.mark.parametrize(("name", "media"), [
+    ("scan.pdf", "text/plain"), ("draft.docx", "text/plain"), ("photo.PNG", "text/plain"),
+    ("book.xlsx", "text/tab-separated-values"), ("book.xlsm", "text/tab-separated-values"),
+])
+def test_extracted_text_preserves_original_filename(name: str, media: str) -> None:
+    data = "列\t值\n一\t二".encode()
+    reference = attachment_ref(name, data)
+    assert (reference.name, reference.media_type) == (name, media)
+    assert read_attachments([reference.payload()]) == (reference,)
+    assert attachment_text(reference, data).endswith(data.decode())
 
 
 def test_attachment_limits_and_untrusted_receipts() -> None:

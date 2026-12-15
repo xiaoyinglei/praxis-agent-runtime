@@ -92,6 +92,7 @@ from praxis.core.locks import WorkspaceWriteLock, validate_thread_id
 from praxis.core.memory import MemoryDriver, memory_scope_matches, read_memory_state
 from praxis.core.permission import network_verdict, web_execution_verdict
 from praxis.core.recovery import sweep, sweep_orphan_command_jobs
+from praxis.core.request import discovery_tool
 from praxis.core.session import AsyncCloser, Session
 from praxis.core.verification import verification_check
 from praxis.process_identity import may_own_process, probe_process_group
@@ -149,6 +150,7 @@ from praxis.protocol.policy import (
 )
 from praxis.protocol.retry import RetryPolicy
 from praxis.protocol.sandbox import ProcessSignaler, ToolExecContext
+from praxis.protocol.session import SessionOptions
 from praxis.protocol.skills import SkillCatalog
 from praxis.protocol.tools import Tool, ToolContentBlock, ToolEffect, ToolResult, ToolSource
 from praxis.protocol.workspaces import (
@@ -471,6 +473,8 @@ def _default_tools(
     store: Store,
     *,
     isolated_commands: bool = False,
+    external_read_dirs: tuple[str, ...] = (),
+    desktop_approval: bool = False,
 ) -> tuple[tuple[Tool, ...], PublicHttpClient]:
     """T20 默认工具表(15 builtin)与配套 web client。
 
@@ -489,13 +493,13 @@ def _default_tools(
     authorize = make_web_authorizer(lambda: session_holder[0].permissions)
     client = PublicHttpClient(authorize=authorize, limits=limits)
     tools: tuple[Tool, ...] = (
-        create_read_tool(root),
-        create_write_tool(root),
+        create_read_tool(root, external_read_dirs=external_read_dirs),
+        create_write_tool(root, allow_external=desktop_approval),
         create_bash_tool(root, sessions=sessions, isolated=isolated_commands),
         create_manage_command_tool(sessions),
-        create_list_files_tool(root),
+        create_list_files_tool(root, external_read_dirs=external_read_dirs),
         create_search_text_tool(root),
-        create_inspect_data_file_tool(root),
+        create_inspect_data_file_tool(root, external_read_dirs=external_read_dirs),
         create_apply_patch_tool(root),
         create_update_plan_tool(),
         create_run_python_tool(root, sessions=sessions, isolated=isolated_commands),
@@ -939,6 +943,9 @@ def _operator_tools(
         try:
             if selector == "preview_id" and _verification_preview_is_current(delivery, version):
                 return version
+            if selector == "checkpoint_id" and journal.owned_checkpoint(version).trigger == "turn_review":
+                # A review pins an immutable candidate. Later live edits do not change what was tested.
+                return version
             if baseline is not None and _checkpoint_is_current(
                 checkpoints, baseline, require_complete_tree=selector == "current",
             ):
@@ -1089,11 +1096,12 @@ def build_session(
     mode: PermissionMode | None = None,
     thread_id: str | None = None,
     tools: Sequence[Tool] | None = None,
-    max_steps: int = 50,
+    max_steps: int | None = None,
     budget: Limits = UNLIMITED,
     hooks: HookSetup | None = None,
     skills_catalog: SkillCatalog | None = None,
     extra_tools: Sequence[Tool] = (),
+    defer_extensions: bool = False,
     integrations: Sequence[AsyncCloser] = (),
     db_path: Path | None = None,
     unit_costs: CostMicros | None = None,
@@ -1112,6 +1120,8 @@ def build_session(
     approval_reviewer: ApprovalReviewer | None = None,
     approval_review_model: str | None = None,
     model_api_key: str | None = None,
+    external_read_dirs: tuple[str, ...] = (),
+    desktop_approval: bool = False,
     _child_spawn: _ChildSpawn | None = None,
 ) -> Session:
     """装配一个 Session:唯一组合根。CLI/TUI/host 一律经 sdk.open_session 走到这里。
@@ -1206,9 +1216,13 @@ def build_session(
         CompletionPolicy.model_validate(dict(completion_policy))
         if isinstance(completion_policy, Mapping) else completion_policy
     )
-    if selected_completion is not None and not isinstance(selected_completion, CompletionPolicy):
-        raise TypeError("completion_policy must be a CompletionPolicy or mapping")
-    enable_delivery = enable_delivery or selected_completion is not None
+    # The SDK spelling and the CLI flag both configure the persisted step budget.
+    if max_steps is not None:
+        if budget.steps is not None and budget.steps != max_steps:
+            raise ValueError("max_steps conflicts with budget.steps")
+        budget = replace(budget, steps=max_steps)
+    options = SessionOptions(budget, enable_memory, enable_delivery, selected_completion, defer_extensions)
+    enable_delivery = options.enable_delivery
     enable_subagents = enable_subagents or (
         selected_completion is not None and selected_completion.integrate_write_children
     )
@@ -1221,6 +1235,8 @@ def build_session(
     if approval_reviewer is None:
         approval_reviewer = configured_approval_reviewer(config_store, model=approval_review_model)
     root = Path(workspace).resolve()
+    if desktop_approval and mode == "bypass":
+        external_read_dirs = ("/",)
     # R-FINAL-C1 / R-FINAL-I2:resume 入口经 resume_turn_id 读回 turn binding,
     # 重建跨进程存活的装配身份——子身份(workspace_mode/工作区根/父库路由/
     # read_only 收窄)与 memory 启用态。spawn 把这些事实钉进 binding(agents.py),
@@ -1260,6 +1276,7 @@ def build_session(
                             db_path = location.db_path
                             thread_id = location.thread_id
                             validate_thread_id(thread_id)
+                            defer_extensions = resume_turn.binding.get("defer_extensions") is True
                             resume_maintenance = resume_turn.binding.get("memory_maintenance") is True
                             enable_delivery = enable_delivery or resume_turn.binding.get("enable_delivery") is True
                             stored_completion = completion_from_binding(resume_turn.binding)
@@ -1396,7 +1413,8 @@ def build_session(
             web_limits = load_web_limits()
             tool_seq, web_client = _default_tools(
                 root, sessions, artifact_store, resolved_skills, session_holder, web_limits, store,
-                isolated_commands=enable_delivery,
+                isolated_commands=enable_delivery, external_read_dirs=external_read_dirs,
+                desktop_approval=desktop_approval,
             )
         def build_browser_tools() -> tuple[tuple[Tool, ...], AsyncCloser | None]:
             browser_plugin = browser_plugin_store()
@@ -1455,6 +1473,10 @@ def build_session(
                     f"tool name {name!r} from extra tools collides with {origin}"
                 )
             tool_map[name] = extra
+        if defer_extensions and any(t.source is ToolSource.MCP for t in tool_map.values()):
+            if "discover_tools" in tool_map:
+                raise ValueError("discover_tools collides with another configured tool")
+            tool_map["discover_tools"] = discovery_tool(tool_map)
         # T6:agent 五件套(enable_subagents=True)。manager 需要 parent=Session
         # 引用,只能在 Session 之后构造——工具面经 holder 闭包延迟绑定(与
         # web authorizer 的 session_holder 同先例)。重名与 extra_tools 同纪律。
@@ -1562,6 +1584,8 @@ def build_session(
             ceilings=effective_ceilings,
             # T6/T12:编排与 memory 只读工具的 session 域 allow(仅内存域)。
             session_rules=(*agent_session_rules, *memory_session_rules),
+            external_read_dirs=external_read_dirs,
+            desktop_approval=desktop_approval,
         )
         def reload_permissions(*, host: bool = False) -> PermissionContext:
             declared = resolve_declared_policy(root, None)
@@ -1683,7 +1707,6 @@ def build_session(
             tool_map,
             permissions,
             resolved_thread,
-            max_steps,
             reasoning_effort=reasoning_effort,
             model_alias=resolved_spec.model_id if resolved_spec is not None else None,
             approval_reviewer=approval_reviewer,
@@ -1722,6 +1745,7 @@ def build_session(
             checkpoints=checkpoints,
             operator_tools=operator_tools,
             enable_delivery=enable_delivery,
+            defer_extensions=defer_extensions,
             completion_policy=selected_completion,
             completion_evaluator=completion_evaluator,
         )

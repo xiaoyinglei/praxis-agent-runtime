@@ -1,8 +1,99 @@
 import AppKit
+import Darwin
+import ImageIO
 import UniformTypeIdentifiers
+import Vision
 import WebKit
 
+private struct AttachmentImportError: LocalizedError {
+    let message: String
+    var errorDescription: String? { message }
+}
+
+private func canonicalPath(_ path: String) -> String? {
+    guard let buffer = path.withCString({ realpath($0, nil) }) else { return nil }
+    defer { free(buffer) }
+    return String(cString: buffer)
+}
+
+private struct ConversationScope {
+    let workspace: String
+    let thread: String
+    private let key: String
+
+    init?(_ message: [String: Any]) {
+        guard let path = message["workspace"] as? String, path.hasPrefix("/"),
+              let thread = message["thread"] as? String, !thread.isEmpty else { return nil }
+        self.workspace = path
+        self.thread = thread
+        self.key = "externalReadDirectories.\(thread):\(canonicalPath(path) ?? path)"
+    }
+
+    var directories: [String] {
+        get { UserDefaults.standard.stringArray(forKey: key) ?? [] }
+        nonmutating set { UserDefaults.standard.set(newValue, forKey: key) }
+    }
+}
+
+private final class AttachmentWebView: WKWebView {
+    var receiveDrop: (([URL], [NSFilePromiseReceiver]) -> Void)?
+    var showDrop: ((Bool) -> Void)?
+    private static var fileTypes: [NSPasteboard.PasteboardType] {
+        [.fileURL] + NSFilePromiseReceiver.readableDraggedTypes.map { NSPasteboard.PasteboardType(rawValue: $0) }
+    }
+
+    func enableAttachmentDrops() {
+        registerForDraggedTypes(Self.fileTypes)
+    }
+
+    private func accepts(_ sender: NSDraggingInfo) -> Bool {
+        sender.draggingPasteboard.availableType(from: Self.fileTypes) != nil
+    }
+
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        guard accepts(sender) else { return super.draggingEntered(sender) }
+        showDrop?(true)
+        return .copy
+    }
+
+    override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
+        accepts(sender) ? .copy : super.draggingUpdated(sender)
+    }
+
+    override func draggingExited(_ sender: NSDraggingInfo?) {
+        showDrop?(false)
+        super.draggingExited(sender)
+    }
+
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        importDragPasteboard(sender.draggingPasteboard) || super.performDragOperation(sender)
+    }
+
+    func importDragPasteboard(_ pasteboard: NSPasteboard) -> Bool {
+        guard pasteboard.availableType(from: Self.fileTypes) != nil, let receiveDrop else { return false }
+        showDrop?(false)
+        let urls = pasteboard.readObjects(
+            forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]
+        ) as? [URL] ?? []
+        let promises = urls.isEmpty
+            ? pasteboard.readObjects(forClasses: [NSFilePromiseReceiver.self], options: nil)
+                as? [NSFilePromiseReceiver] ?? []
+            : []
+        receiveDrop(urls, promises)
+        return true
+    }
+
+    override func prepareForDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        accepts(sender) || super.prepareForDragOperation(sender)
+    }
+}
+
 final class Workbench: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKScriptMessageHandler {
+    private static let imageExtensions: Set<String> = ["png", "jpg", "jpeg", "heic", "heif", "webp", "tiff", "tif"]
+    private static let textExtensions = ["txt", "md", "csv", "tsv", "json"]
+    private static let documentExtensions = ["xlsx", "xlsm", "docx", "pdf"]
+    private static let maxSourceBytes = 8 * 1024 * 1024
+    private static let maxTextBytes = 64 * 1024
     private var window: NSWindow?
     private var webView: WKWebView?
     private var pickedSkillDirectory: String?
@@ -58,20 +149,25 @@ final class Workbench: NSObject, NSApplicationDelegate, WKNavigationDelegate, WK
         }
 
         let screen = NSScreen.main?.visibleFrame.size ?? NSSize(width: 1440, height: 900)
-        let width = min(1440, max(850, screen.width - 36))
-        let height = min(900, max(610, screen.height - 36))
-        let web = WKWebView(frame: NSRect(x: 0, y: 0, width: width, height: height), configuration: config)
+        let width = min(1440, max(720, screen.width - 36))
+        let height = min(860, max(480, screen.height - 64))
+        let web = AttachmentWebView(frame: NSRect(x: 0, y: 0, width: width, height: height), configuration: config)
+        if liveMode {
+            web.receiveDrop = { [weak self] urls, promises in self?.beginAttachmentDrop(urls, promises: promises) }
+            web.showDrop = { [weak self] active in
+                self?.deliverToWeb("document.body.classList.toggle('attachment-drop-active', active)", arguments: ["active": active])
+            }
+            web.enableAttachmentDrops()
+        }
         web.navigationDelegate = self
         webView = web
 
         let main = NSWindow(contentRect: web.frame,
-                            styleMask: [.titled, .closable, .resizable, .miniaturizable, .fullSizeContentView],
+                            styleMask: [.titled, .closable, .resizable, .miniaturizable],
                             backing: .buffered, defer: false)
         main.title = liveMode ? "Praxis 工作台" : "Praxis 工作台预览"
-        main.titleVisibility = .hidden
-        main.titlebarAppearsTransparent = true
         main.backgroundColor = NSColor(srgbRed: 0.953, green: 0.933, blue: 0.898, alpha: 1)
-        main.minSize = NSSize(width: 850, height: 610)
+        main.contentMinSize = NSSize(width: 720, height: 480)
         main.isReleasedWhenClosed = false
         main.contentView = web
         main.center()
@@ -96,6 +192,12 @@ final class Workbench: NSObject, NSApplicationDelegate, WKNavigationDelegate, WK
                  decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
         let url = action.request.url
         let entry = webRoot.appendingPathComponent("index.html")
+        if liveMode, action.navigationType == .linkActivated, let url,
+           let scheme = url.scheme?.lowercased(), ["https", "http"].contains(scheme), url.host != nil {
+            NSWorkspace.shared.open(url)
+            decisionHandler(.cancel)
+            return
+        }
         decisionHandler(url?.isFileURL == true && url?.path == entry.path ? .allow : .cancel)
     }
 
@@ -136,34 +238,65 @@ final class Workbench: NSObject, NSApplicationDelegate, WKNavigationDelegate, WK
                 guard response == .OK, let url = picker.url else { return }
                 self?.deliverToWeb("window.workbenchWorkspaceChosen(path)", arguments: ["path": url.path])
             }
-        case "choose-attachment":
-            guard liveMode, let window else { return }
+        case "external-directories":
+            guard liveMode, let scope = ConversationScope(payload) else { return }
+            showExternalDirectories(scope)
+        case "choose-external-directory":
+            guard liveMode, let window, let scope = ConversationScope(payload) else { return }
             let picker = NSOpenPanel()
-            picker.allowedContentTypes = ["txt", "md", "csv", "tsv", "json"].compactMap { UTType(filenameExtension: $0) }
-            picker.canChooseDirectories = false
-            picker.canChooseFiles = true
-            picker.allowsMultipleSelection = false
-            picker.prompt = "添加附件"
+            picker.canChooseDirectories = true
+            picker.canChooseFiles = false
+            picker.prompt = "授权读取"
+            picker.message = "所选文件夹只授权给当前会话。会话可以读取其中的原文件。"
             picker.beginSheetModal(for: window) { [weak self] response in
                 guard let self else { return }
-                do {
-                    guard response == .OK, let url = picker.url else {
-                        deliverToWeb("window.workbenchAttachmentChosen(null)")
-                        return
-                    }
-                    let values = try url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
-                    guard values.isRegularFile == true, let size = values.fileSize, size <= 65_536 else {
-                        throw CocoaError(.fileReadTooLarge)
-                    }
-                    let handle = try FileHandle(forReadingFrom: url)
-                    defer { try? handle.close() }
-                    let data = try handle.read(upToCount: 65_537) ?? Data()
-                    guard data.count <= 65_536 else { throw CocoaError(.fileReadTooLarge) }
-                    deliverToWeb("window.workbenchAttachmentChosen({name, data})",
-                                 arguments: ["name": url.lastPathComponent, "data": data.base64EncodedString()])
-                } catch {
-                    deliverToWeb("window.workbenchAttachmentChosen(null, '请选取不超过 64 KiB 的文本附件。')")
+                guard response == .OK, let url = picker.url else {
+                    showExternalDirectories(scope)
+                    return
                 }
+                guard let selected = canonicalPath(url.path) else {
+                    showExternalDirectories(scope, message: "无法访问所选文件夹。")
+                    return
+                }
+                guard selected != "/" else {
+                    showExternalDirectories(scope, message: "请选择一个具体的文件夹。")
+                    return
+                }
+                if selected == scope.workspace || selected.hasPrefix(scope.workspace + "/") {
+                    showExternalDirectories(scope, message: "这个文件夹已在当前工作区内。")
+                    return
+                }
+                if !scope.directories.contains(selected) {
+                    scope.directories = scope.directories + [selected]
+                }
+                showExternalDirectories(scope)
+            }
+        case "revoke-external-directory":
+            guard liveMode, let scope = ConversationScope(payload), let path = payload["path"] as? String else { return }
+            scope.directories = scope.directories.filter { $0 != path }
+            showExternalDirectories(scope)
+        case "choose-attachment":
+            guard liveMode, let window else { return }
+            let remaining = min(4, max(0, payload["remaining"] as? Int ?? 4))
+            guard remaining > 0 else {
+                deliverToWeb("window.workbenchAttachmentChosen(null, '每轮最多添加 4 个附件。')")
+                return
+            }
+            let picker = NSOpenPanel()
+            picker.allowedContentTypes = (Self.textExtensions + Self.documentExtensions + Self.imageExtensions.sorted()).compactMap {
+                UTType(filenameExtension: $0)
+            }
+            picker.canChooseDirectories = false
+            picker.canChooseFiles = true
+            picker.allowsMultipleSelection = remaining > 1
+            picker.prompt = "添加附件"
+            picker.message = "可选择 Excel、Word、PDF、图片或文本，最多 \(remaining) 个。"
+            picker.beginSheetModal(for: window) { [weak self] response in
+                guard response == .OK else {
+                    self?.deliverToWeb("window.workbenchAttachmentChosen(null)")
+                    return
+                }
+                self?.importAttachments(picker.urls, remaining: remaining)
             }
         case "choose-skill-directory", "choose-model-dotenv":
             guard liveMode, let window else { return }
@@ -173,7 +306,7 @@ final class Workbench: NSObject, NSApplicationDelegate, WKNavigationDelegate, WK
             picker.canChooseDirectories = !credentials
             picker.showsHiddenFiles = credentials
             picker.allowsMultipleSelection = false
-            picker.message = credentials ? "选择名为 .env 的本机凭据文件。" :
+            picker.message = credentials ? "选择模型凭据文件 .env。" :
                 "选择包含 SKILL.md 的目录，或选择存放多个 Skill 的父目录。"
             picker.prompt = credentials ? "使用 .env" : "添加 Skill 目录"
             if let suggested = payload["suggested"] as? String, suggested.hasPrefix("/") {
@@ -220,6 +353,12 @@ final class Workbench: NSObject, NSApplicationDelegate, WKNavigationDelegate, WK
                 pickedSkillDirectory = nil
             }
             request["review_model"] = flashReviewEnabled ? "deepseek-flash" : ""
+            request["desktop_approval"] = true
+            request.removeValue(forKey: "external_read_dirs")
+            if ["submit", "resume", "decide", "mode"].contains(request["op"] as? String ?? ""),
+               let scope = ConversationScope(request) {
+                request["external_read_dirs"] = scope.directories
+            }
             do {
                 try runtime.send(request)
             } catch {
@@ -235,6 +374,173 @@ final class Workbench: NSObject, NSApplicationDelegate, WKNavigationDelegate, WK
         default:
             return
         }
+    }
+
+    private func showExternalDirectories(_ scope: ConversationScope, message: String = "") {
+        deliverToWeb("window.workbenchExternalDirectoriesChanged(workspace, thread, directories, message)", arguments: [
+            "workspace": scope.workspace, "thread": scope.thread, "directories": scope.directories, "message": message
+        ])
+    }
+
+    private func beginAttachmentDrop(_ urls: [URL], promises: [NSFilePromiseReceiver]) {
+        webView?.callAsyncJavaScript("return window.workbenchBeginAttachmentDrop()", arguments: [:], in: nil,
+                                     in: .page) { [weak self] result in
+            guard let self, case .success(let value) = result, let remaining = value as? Int, remaining > 0 else { return }
+            if !urls.isEmpty {
+                importAttachments(urls, remaining: remaining)
+            } else {
+                receiveAttachmentPromises(promises, remaining: remaining)
+            }
+        }
+    }
+
+    private func receiveAttachmentPromises(_ promises: [NSFilePromiseReceiver], remaining: Int) {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("praxis-drop-" + UUID().uuidString, isDirectory: true)
+        guard !promises.isEmpty, promises.count <= remaining else {
+            deliverToWeb("window.workbenchAttachmentChosen(null, '请选择可导入的文件，留意附件数量上限。')")
+            return
+        }
+        do {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,
+                                                    attributes: [.posixPermissions: 0o700])
+        } catch {
+            deliverToWeb("window.workbenchAttachmentChosen(null, '无法接收拖入的文件。')")
+            return
+        }
+        let queue = OperationQueue()
+        queue.maxConcurrentOperationCount = 1
+        queue.isSuspended = true
+        var pending = 0
+        var files: [URL] = []
+        var failed = false
+        var finished = false // Accessed only on the main queue.
+        for promise in promises {
+            promise.receivePromisedFiles(atDestination: directory, operationQueue: queue) { [weak self] url, error in
+                if error == nil { files.append(url) } else { failed = true }
+                pending -= 1
+                guard pending == 0 else { return }
+                let received = files
+                let transferFailed = failed
+                DispatchQueue.main.async {
+                    guard !finished else { return }
+                    finished = true
+                    if transferFailed || self == nil {
+                        try? FileManager.default.removeItem(at: directory)
+                        self?.deliverToWeb("window.workbenchAttachmentChosen(null, '来源应用未能提供完整文件。')")
+                    } else {
+                        self?.importAttachments(received, remaining: remaining, cleanup: directory)
+                    }
+                }
+            }
+            pending += promise.fileNames.count
+        }
+        if pending == 0 {
+            finished = true
+            try? FileManager.default.removeItem(at: directory)
+            deliverToWeb("window.workbenchAttachmentChosen(null, '来源应用未能提供文件。')")
+        } else {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 60) { [weak self] in
+                guard !finished else { return }
+                finished = true
+                queue.cancelAllOperations()
+                try? FileManager.default.removeItem(at: directory)
+                self?.deliverToWeb("window.workbenchAttachmentChosen(null, '等待来源应用提供文件超时。')")
+            }
+        }
+        queue.isSuspended = false
+    }
+
+    private func importAttachments(_ urls: [URL], remaining: Int, cleanup: URL? = nil) {
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            defer { if let cleanup { try? FileManager.default.removeItem(at: cleanup) } }
+            do {
+                let files = try Self.prepareAttachments(urls, remaining: remaining)
+                DispatchQueue.main.async {
+                    self?.deliverToWeb("window.workbenchAttachmentChosen(files)", arguments: ["files": files])
+                }
+            } catch {
+                let reason = (error as? AttachmentImportError)?.message ?? "无法读取附件，请确认文件仍可访问。"
+                DispatchQueue.main.async {
+                    self?.deliverToWeb("window.workbenchAttachmentChosen(null, reason)", arguments: ["reason": reason])
+                }
+            }
+        }
+    }
+
+    private static func prepareAttachments(_ urls: [URL], remaining: Int) throws -> [[String: String]] {
+        guard !urls.isEmpty, urls.count <= remaining else {
+            throw AttachmentImportError(message: "此次最多可选 \(remaining) 个附件。")
+        }
+        var totalBytes = 0
+        return try urls.map { url in
+            let name = url.lastPathComponent
+            let extensionName = url.pathExtension.lowercased()
+            let image = imageExtensions.contains(extensionName)
+            let largeFile = image || documentExtensions.contains(extensionName)
+            guard largeFile || textExtensions.contains(extensionName) else {
+                throw AttachmentImportError(message: "当前不支持「\(name)」的文件格式。")
+            }
+            let limit = largeFile ? maxSourceBytes : maxTextBytes
+            let values = try url.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey])
+            guard values.isRegularFile == true else {
+                throw AttachmentImportError(message: "请选择普通文件「\(name)」。")
+            }
+            let sizeMessage = "「\(name)」超过大小限制（\(largeFile ? "8 MiB" : "64 KiB")）。"
+            guard let size = values.fileSize, size <= limit else {
+                throw AttachmentImportError(message: sizeMessage)
+            }
+            let file = try FileHandle(forReadingFrom: url)
+            defer { try? file.close() }
+            let data = try file.read(upToCount: limit + 1) ?? Data()
+            guard data.count <= limit else { throw AttachmentImportError(message: sizeMessage) }
+            totalBytes += data.count
+            guard totalBytes <= 16 * 1024 * 1024 else {
+                throw AttachmentImportError(message: "一次导入的文件总大小最多为 16 MiB。")
+            }
+            if image {
+                let recognized = try recognizedImage(data, name: name)
+                return ["name": name, "kind": "image-text", "data": recognized.base64EncodedString()]
+            }
+            return ["name": name, "data": data.base64EncodedString()]
+        }
+    }
+
+    private static func recognizedImage(_ data: Data, name: String) throws -> Data {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [String: Any],
+              let width = properties[kCGImagePropertyPixelWidth as String] as? Int,
+              let height = properties[kCGImagePropertyPixelHeight as String] as? Int,
+              width > 0, height > 0, width <= 40_000_000 / height,
+              let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
+            throw AttachmentImportError(message: "无法读取「\(name)」，请检查图片格式，或将图片缩小到 4000 万像素以内。")
+        }
+        let orientation = (properties[kCGImagePropertyOrientation as String] as? UInt32)
+            .flatMap(CGImagePropertyOrientation.init(rawValue:)) ?? .up
+        let handler = VNImageRequestHandler(cgImage: image, orientation: orientation)
+        let textRequest = VNRecognizeTextRequest()
+        textRequest.recognitionLevel = .accurate
+        if let supported = try? textRequest.supportedRecognitionLanguages() {
+            let languages = ["zh-Hans", "en-US"].filter(supported.contains)
+            if !languages.isEmpty { textRequest.recognitionLanguages = languages }
+        }
+        let classification = VNClassifyImageRequest()
+        try? handler.perform([textRequest])
+        try? handler.perform([classification])
+        let lines = (textRequest.results ?? []).compactMap { $0.topCandidates(1).first?.string }
+        let categories = (classification.results ?? []).filter { $0.confidence >= 0.35 }.prefix(3)
+            .map(\.identifier)
+        var sections = [String]()
+        if !lines.isEmpty { sections.append("图片文字\n" + lines.joined(separator: "\n")) }
+        if !categories.isEmpty { sections.append("图片类别（自动识别）\n" + categories.joined(separator: "、")) }
+        guard !sections.isEmpty else {
+            throw AttachmentImportError(message: "「\(name)」未识别出文字或图片类别。请尝试更清晰的图片。")
+        }
+        let result = Data(sections.joined(separator: "\n\n").utf8)
+        guard result.count > maxTextBytes else { return result }
+        let note = "\n[图片识别文本已截断。]"
+        let prefix = result.prefix(maxTextBytes - note.utf8.count - 3)
+        return Data((String(decoding: prefix, as: UTF8.self) + note).utf8)
     }
 
     private func deliverToWeb(_ code: String, arguments: [String: Any] = [:]) {
@@ -284,6 +590,18 @@ final class Workbench: NSObject, NSApplicationDelegate, WKNavigationDelegate, WK
         deliverToWeb("window.workbenchOpenSettings()")
     }
 
+    @objc private func openSettingsPage(_ sender: NSMenuItem) {
+        guard let page = sender.representedObject as? String else { return }
+        deliverToWeb("window.workbenchOpenSettings(page)", arguments: ["page": page])
+    }
+
+    private func settingsMenuItem(_ title: String, page: String) -> NSMenuItem {
+        let item = NSMenuItem(title: title, action: #selector(openSettingsPage(_:)), keyEquivalent: "")
+        item.target = self
+        item.representedObject = page
+        return item
+    }
+
     private func installMenus() {
         let menu = NSMenu()
         NSApp.mainMenu = menu
@@ -294,6 +612,11 @@ final class Workbench: NSObject, NSApplicationDelegate, WKNavigationDelegate, WK
             let settings = NSMenuItem(title: "设置…", action: #selector(openSettings(_:)), keyEquivalent: ",")
             settings.target = self
             app.submenu?.addItem(settings)
+            app.submenu?.addItem(settingsMenuItem("开始使用…", page: "start"))
+            app.submenu?.addItem(.separator())
+            app.submenu?.addItem(settingsMenuItem("个人资料…", page: "profile"))
+            app.submenu?.addItem(settingsMenuItem("用量…", page: "usage"))
+            app.submenu?.addItem(.separator())
             let review = NSMenuItem(title: "用 Flash 自动审查", action: #selector(toggleFlashReview(_:)), keyEquivalent: "")
             review.target = self
             review.state = flashReviewEnabled ? .on : .off
@@ -311,6 +634,15 @@ final class Workbench: NSObject, NSApplicationDelegate, WKNavigationDelegate, WK
             ("剪切", "cut:", "x"), ("复制", "copy:", "c"), ("粘贴", "paste:", "v"), ("全选", "selectAll:", "a")
         ] {
             edit.submenu?.addItem(withTitle: title, action: NSSelectorFromString(action), keyEquivalent: key)
+        }
+        if liveMode {
+            let extensions = NSMenuItem()
+            let extensionsMenu = NSMenu(title: "扩展")
+            extensions.submenu = extensionsMenu
+            for (title, page) in [("插件…", "plugins"), ("MCP 连接…", "mcp"), ("Skills…", "skills"), ("浏览器…", "browser")] {
+                extensionsMenu.addItem(settingsMenuItem(title, page: page))
+            }
+            menu.addItem(extensions)
         }
         let windows = NSMenuItem()
         menu.addItem(windows)

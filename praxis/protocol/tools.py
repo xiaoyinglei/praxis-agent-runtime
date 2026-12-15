@@ -28,6 +28,7 @@ from jsonschema.validators import validator_for  # type: ignore[import-untyped]
 from referencing import Registry
 from referencing.exceptions import Unresolvable
 
+from praxis.protocol.items import Item
 from praxis.protocol.json import JsonValue, freeze_json, thaw_json
 from praxis.protocol.permission import Decision, PermissionContext
 from praxis.protocol.sandbox import ToolExecContext
@@ -265,6 +266,8 @@ class ToolCall:
     tool_name: str
     arguments: Mapping[str, JsonValue]
     window_seq: int | None = None
+    retry_of: Item | None = None
+    request_basis: Mapping[str, JsonValue] | None = None
 
     def __post_init__(self) -> None:
         _require_non_empty_string(self.tool_call_id, field_name="tool_call_id")
@@ -504,6 +507,9 @@ class Tool:
     source: ToolSource = ToolSource.BUILTIN
     approval_binding: str | None = None
     recover_result: Callable[[str], ToolResult | None] | None = None
+    # Observe a conditional mutation under the workspace lease, without changing files.
+    prepare_write: Callable[[Mapping[str, JsonValue], ResolvedUse, int], Mapping[str, JsonValue] | None] | None = None
+    restore_write: Callable[[Mapping[str, JsonValue], Mapping[str, JsonValue], int], None] | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.definition, ToolDefinition):

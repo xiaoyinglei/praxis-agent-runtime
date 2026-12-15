@@ -216,9 +216,12 @@ def last_status_reason_tx(conn: sqlite3.Connection, turn: Turn) -> str | None:
 
 def write_status_tx(
     conn: sqlite3.Connection, turn: Turn, to: str, *, reason: str, approval_request_seq: int | None = None,
+    budget_dimension: str | None = None,
 ) -> Turn:
     """Update turns.status and append the matching item in the caller's transaction."""
     payload: dict[str, JsonValue] = {"from": turn.status, "to": to, "reason": reason}
+    if budget_dimension is not None:
+        payload["budget_dimension"] = budget_dimension
     if approval_request_seq is not None:
         payload["approval_request_seq"] = approval_request_seq
     if to == "interrupted":

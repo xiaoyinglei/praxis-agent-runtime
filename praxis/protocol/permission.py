@@ -152,6 +152,8 @@ class PermissionContext:
     once_rules: tuple[PolicyRule, ...] = ()
     always_rules: tuple[PolicyRule, ...] = ()
     sandbox: SandboxAvailability = SandboxAvailability(backend=None, available=False)
+    external_read_dirs: tuple[str, ...] = ()
+    desktop_approval: bool = False
 
     def policy_overlays(self) -> tuple[PermissionPolicy, ...]:
         """Return the restrictive session and once layers in precedence order."""

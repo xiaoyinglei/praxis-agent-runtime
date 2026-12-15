@@ -9,29 +9,37 @@ import os
 import stat
 import subprocess
 import sys
-from base64 import b64decode
 from contextlib import closing, contextmanager, nullcontext
 from dataclasses import asdict, dataclass, replace
+from difflib import unified_diff
 from functools import partial
 from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from attachment_import import desktop_attachments
 from dotenv import dotenv_values
+from markdown_it import MarkdownIt
 from settings import (
     browser_setting,
     mcp_setting,
     model_dotenv_directory,
     model_dotenv_setting,
     model_setting,
+    model_speed_choices,
     project_path,
     search_setting,
     skill_setting,
     skills,
+    task_permissions,
+    workspace_usage,
 )
 
 from agent_runtime.budget.pricing import pricing_micros_per_1m
 from agent_runtime.core.llm_registry import ModelRegistry
+from praxis.core.compaction import default_compact_limit
+from praxis.core.context import operator_tool_result
+from praxis.core.verification import verification_check, verification_checks
 from praxis.interfaces.chat import Chat
 from praxis.interfaces.host_process import HostPaths, host_status, launch_host
 from praxis.interfaces.sdk import (
@@ -54,18 +62,22 @@ from praxis.interfaces.sdk import (
     resolve_mcp_config_path,
     resolve_model_credential,
 )
+from praxis.protocol.attachments import MAX_ATTACHMENTS
+from praxis.protocol.delivery import DeliveryConflictError, DeliveryUnavailableError
 from praxis.protocol.floor import host_config_dir
 from praxis.protocol.json import thaw_json
 from praxis.protocol.models import REASONING_EFFORTS, CostMicros
+from praxis.protocol.workspaces import CheckpointError
 from praxis.store.host import host_owns_pause_tx
 
 MODEL = "deepseek-flash"
 DIRECT_MODELS = {MODEL: "DeepSeek Flash", "deepseek-v4-pro": "DeepSeek V4 Pro"}
 ENDPOINT = "https://api.deepseek.com/v1"
-MODES = {"ask", "on-request"}
+MODES = {"ask", "on-request", "never", "bypass"}
 RESUME_PAUSES = {"completion_waiting", "completion_blocked", "budget_contention"}
 DIRECT_CREDENTIAL = "DEEPSEEK_API_KEY"
 MAX_DOTENV_BYTES = 1024 * 1024
+MARKDOWN = MarkdownIt("commonmark", {"html": False}).enable(("table", "strikethrough")).disable("image")
 
 
 @dataclass(frozen=True)
@@ -73,6 +85,8 @@ class PausedSession:
     turn_id: str
     review_model: str
     session: Session
+    external_read_dirs: tuple[str, ...] = ()
+    desktop_approval: bool = False
 
 
 def effective_review_model(selection):
@@ -200,14 +214,25 @@ def credentials_from_file(root, names):
     }
 
 
-def wire_item(item, redact):
+def wire_item(item, redact, *, workspace=None):
     payload = thaw_json(item.payload)
     if item.kind == "model_response":
         payload["reasoning_present"] = bool(payload.pop("reasoning", None) or payload.get("reasoning_content"))
         payload.pop("reasoning_content", None)
         payload["has_text"] = bool(payload.get("content"))
         payload["tool_call_count"] = len(payload.get("tool_calls") or ())
+    if workspace and item.kind == "approval_request" and payload.get("tool_name") == "verify_changes":
+        name = payload.get("arguments", {}).get("check")
+        try:
+            command, _, revision = verification_check(workspace, name)
+        except DeliveryUnavailableError:
+            pass
+        else:
+            if {"kind": "verification_check", "value": f"{name}:{revision}"} in payload.get("targets", []):
+                payload["command_preview"] = command
     payload = json.loads(redact(json.dumps(payload)))
+    if item.kind == "model_response" and isinstance(content := payload.get("content"), str) and content:
+        payload["content_html"] = MARKDOWN.render(redact(content))
     return {
         "seq": item.seq,
         "id": item.item_id,
@@ -216,6 +241,20 @@ def wire_item(item, redact):
         "at": item.created_at,
         "payload": payload,
     }
+
+
+def review_patch(path, before, after, old_mode, new_mode):
+    if before is None or after is None or b"\0" in before or b"\0" in after:
+        return None
+    try:
+        left = StringIO(before.decode("utf-8"), newline="\n").readlines()
+        right = StringIO(after.decode("utf-8"), newline="\n").readlines()
+    except UnicodeDecodeError:
+        return None
+    label = path if path.isprintable() else json.dumps(path, ensure_ascii=True)
+    lines = unified_diff(left, right, f"a/{label}" if old_mode is not None else "/dev/null",
+                         f"b/{label}" if new_mode is not None else "/dev/null")
+    return "".join(line if line.endswith("\n") else line + "\n\\ No newline at end of file\n" for line in lines)
 
 
 def git(root, *args, allowed=(0,)):
@@ -360,6 +399,10 @@ class Bridge:
             "model": turn.binding.get("model_alias") or turn.binding.get("model"),
             "effort": turn.binding.get("reasoning_effort"),
             "reason": self.redact(result.reason or ""),
+            "verification": result.verification,
+            "verification_version": self.redact(result.verification_version or ""),
+            "verification_checks": [self.redact(name) for name in result.verification_checks],
+            "verification_proof_ids": result.verification_proof_ids,
             "status_seq": status_seq,
             "started_at": turn.created_at,
             "updated_at": turn.updated_at,
@@ -367,6 +410,7 @@ class Bridge:
             if result.status.value in {"completed", "failed", "cancelled"}
             else None,
             "requested_mode": requested_mode,
+            "full_access": turn.binding.get("workbench_full_access") is True,
             "reviewing": reviewing,
             "host_owned": host_owned,
             "pending": [
@@ -380,6 +424,11 @@ class Bridge:
                 for item in result.pending_approvals
             ],
             "unknown": result.unknown_calls,
+            "resolutions": [
+                {"state": item.state, "id": item.resolution_id, "call": item.call_id, "window": item.window_seq,
+                 "tool": item.tool_name, "actions": item.actions, "path": self.redact(item.path or "")}
+                for item in result.pending_resolutions
+            ],
             "ready": [item.request_seq for item in session.ready_approvals() if item.turn_id == turn.turn_id],
             "can_resume": result.status.value == "interrupted"
             or (result.status.value == "paused" and result.reason in RESUME_PAUSES),
@@ -417,12 +466,25 @@ class Bridge:
             )
             review = []
             plan = None
+            review_turn = (
+                turn.turn_id
+                if turn and turn.status in {"completed", "failed", "cancelled"}
+                and turn.binding.get("operator_tool") is None
+                else None
+            )
             if turn and ("after" not in req or items):
                 facts = session.store.read_turn_items(turn.turn_id)
                 if turn.binding.get("operator_tool") == "verify_changes":
                     command = next((item for item in facts if item.kind == "operator_request"), None)
                     declared = command.payload.get("tool_calls", ()) if command else ()
-                    source = declared[0].get("arguments", {}).get("source_turn_id") if declared else None
+                    args = declared[0].get("arguments", {}) if declared else {}
+                    source = args.get("source_turn_id")
+                    if checkpoint := args.get("checkpoint_id"):
+                        source = next((
+                            item.turn_id for item in reversed(session.items())
+                            if item.kind == "turn_review"
+                            and item.payload.get("checkpoint", {}).get("checkpoint_id") == checkpoint
+                        ), None)
                     if isinstance(source, str):
                         try:
                             primary = session.status(source)
@@ -430,6 +492,7 @@ class Bridge:
                             primary = None
                         if primary and primary.thread_id == thread:
                             facts = session.store.read_turn_items(source) + facts
+                            review_turn = source
                             turn_info["model"] = primary.binding.get("model_alias") or primary.binding.get("model")
                 plan = latest_plan(facts)
                 for item in facts:
@@ -443,7 +506,7 @@ class Bridge:
                         "approval_review",
                         "summary",
                     }:
-                        record = wire_item(item, self.redact)
+                        record = wire_item(item, self.redact, workspace=root)
                         if item.kind in {"model_response", "summary"}:
                             record["payload"] = {
                                 key: value
@@ -453,15 +516,65 @@ class Bridge:
                         review.append(record)
             draft_revision, draft = session.draft_snapshot()
             return {
-                "items": [wire_item(item, self.redact) for item in items],
+                "items": [wire_item(item, self.redact, workspace=root) for item in items],
                 "has_more": has_more,
                 "edge": edge,
                 "busy": (root, thread) in self.tasks,
                 "turn": turn_info,
                 "plan": asdict(plan) if plan else None,
                 "review": review,
+                "review_turn": review_turn,
                 "draft_revision": draft_revision,
                 "draft": self.draft_view(draft),
+            }
+
+    def turn_diff(self, root, thread, mode, turn_id):
+        with self.controls(root, thread, mode) as session:
+            snapshot, changes, partial_coverage = session.review_turn(turn_id)
+            attempts = []
+            matches = None
+            if snapshot:
+                for item in session.items():
+                    if item.kind != "operator_request" or item.turn_id is None:
+                        continue
+                    calls = item.payload.get("tool_calls", ())
+                    args = calls[0].get("arguments", {}) if calls else {}
+                    if args.get("checkpoint_id") != snapshot.checkpoint_id:
+                        continue
+                    result = operator_tool_result(session.store.read_turn_items(item.turn_id), "verify_changes")
+                    if result:
+                        verdict = session.result(item.turn_id, compare_workspace=matches is None)
+                        if verdict.workspace_matches_verification is not None:
+                            matches = verdict.workspace_matches_verification
+                        attempts.append({
+                            **wire_item(result, self.redact), "check": self.redact(args["check"]),
+                            "verification": verdict.verification,
+                        })
+            files = []
+            remaining = 1_000_000
+            for file in changes:
+                patch = review_patch(file.path, file.before, file.after, file.before_mode, file.after_mode)
+                if patch is not None:
+                    patch = self.redact(patch)
+                    size = len(patch.encode("utf-8"))
+                    if size > remaining:
+                        patch = None
+                    else:
+                        remaining -= size
+                files.append({
+                    "path": self.redact(file.path), "patch": patch, "limited": patch is None,
+                    "before_mode": file.before_mode, "after_mode": file.after_mode,
+                })
+            try:
+                configured = [self.redact(name) for name in verification_checks(root)]
+            except DeliveryUnavailableError:
+                configured = []
+            return {
+                "turn": turn_id, "files": files, "checks": attempts, "partial": partial_coverage,
+                "workspace_matches_verification": matches,
+                "configured_checks": configured,
+                "snapshot": snapshot.checkpoint_id if snapshot else None,
+                "unsupported": len(snapshot.unsupported) if snapshot else 0,
             }
 
     @staticmethod
@@ -568,6 +681,9 @@ class Bridge:
         rows = []
         for choice in entries.values():
             problem, _ = self.model_access(choice, resolved, workspace, bundled)
+            spec = choice.entry.spec if choice.entry else (
+                self.direct_entry(choice.model_id).spec if choice.is_direct else None
+            )
             rows.append(
                 {
                     "id": choice.model_id,
@@ -581,6 +697,12 @@ class Bridge:
                     "available": problem is None,
                     "reason": problem,
                     "legacy_default": choice.legacy_default,
+                    "context_tokens": spec.context_window_tokens if spec else None,
+                    "output_tokens": spec.max_output_tokens if spec else None,
+                    "compact_tokens": spec.auto_compact_token_limit if spec else None,
+                    "default_compact_tokens": default_compact_limit(spec) if spec else None,
+                    "speed_choices": model_speed_choices(spec),
+                    "speed": spec.provider_options.get("service_tier") if spec else None,
                 }
             )
         return rows
@@ -616,7 +738,10 @@ class Bridge:
             raise
         return store
 
-    def model_session(self, root, thread, mode, turn, model, effort, *, review_model=None, bundle=None):
+    def model_session(
+        self, root, thread, mode, turn, model, effort, *, review_model=None, bundle=None, external_read_dirs=(),
+        desktop_approval=False,
+    ):
         if turn:
             with self.controls(root, thread, mode) as controls:
                 binding = controls.status(turn).binding
@@ -639,6 +764,8 @@ class Bridge:
                 resume_turn_id=turn,
                 reasoning_effort=effort,
                 approval_review_model="",
+                external_read_dirs=external_read_dirs,
+                desktop_approval=desktop_approval,
                 **integration,
             )
         if turn:
@@ -684,6 +811,8 @@ class Bridge:
                 approval_reviewer=reviewer,
                 approval_review_model="",
                 model_api_key=credential,
+                external_read_dirs=external_read_dirs,
+                desktop_approval=desktop_approval,
                 **integration,
             )
         finally:
@@ -692,6 +821,10 @@ class Bridge:
             store.close()
 
     def direct_config(self, model):
+        return self.model_store(self.direct_entry(model))
+
+    @staticmethod
+    def direct_entry(model):
         connection = ConnectionEntry("workbench-deepseek-direct", "openai-compatible", ENDPOINT, DIRECT_CREDENTIAL)
         spec = ModelSpec(
             model,
@@ -699,7 +832,7 @@ class Bridge:
             max_output_tokens=65_536,
             tokenizer_model="deepseek-v4-official" if model == MODEL else None,
         )
-        return self.model_store(ModelEntry(spec, connection, revision=0))
+        return ModelEntry(spec, connection, revision=0)
 
     def direct_credential(self):
         credential = resolve_model_credential(DIRECT_CREDENTIAL, ENDPOINT)
@@ -750,10 +883,19 @@ class Bridge:
         key = (root, thread)
         try:
             background = req.get("background") is True and op not in {"verify", "mode"}
+            desktop_approval = req.get("desktop_approval") is True and not background and op != "verify"
+            directories = req.get("external_read_dirs", [])
+            if not isinstance(directories, list) or not all(
+                isinstance(path, str) and Path(path).is_absolute() and "\0" not in path for path in directories
+            ):
+                raise ValueError("外部目录授权无效。")
+            external_read_dirs = tuple(directories) if not background and op != "verify" else ()
             review_model = effective_review_model((req["review_model"] or "") if "review_model" in req else None)
             cached = self.paused_sessions.pop(key, None) if op != "verify" else None
             if cached is not None:
-                if not background and cached.turn_id == turn and cached.review_model == review_model:
+                if (not background and cached.turn_id == turn and cached.review_model == review_model
+                        and cached.external_read_dirs == external_read_dirs
+                        and cached.desktop_approval == desktop_approval):
                     session = cached.session
                     session.set_permission_mode(mode)
                 else:
@@ -762,11 +904,15 @@ class Bridge:
                 session = await asyncio.to_thread(open_session_controls, root, thread_id=thread, mode=mode)
             elif session is None:
                 mcp_options = {}
+                if external_read_dirs:
+                    mcp_options["external_read_dirs"] = external_read_dirs
+                if desktop_approval:
+                    mcp_options["desktop_approval"] = True
                 if resolve_mcp_config_path(root) is not None:
                     policy = resolve_declared_policy(root, None)
                     bundle = await connect_mcp_servers(root, policy=policy)
                     self.mcp_statuses[root] = bundle.statuses
-                    mcp_options = {"bundle": bundle}
+                    mcp_options["bundle"] = bundle
                 session = await asyncio.to_thread(
                     self.model_session,
                     root,
@@ -780,7 +926,7 @@ class Bridge:
                 )
             self.running_sessions[(root, thread)] = session
             starting_mode = self.starting_modes.pop((root, thread), None)
-            if starting_mode and session.active_turn_id is None and not turn:
+            if starting_mode and mode != "bypass" and session.active_turn_id is None and not turn:
                 session.set_permission_mode(starting_mode, at_next_dispatch=True)
             chat = Chat(session, background=background)
             if op == "submit":
@@ -805,17 +951,26 @@ class Bridge:
             elif op == "resume":
                 operation = partial(
                     chat.perform,
-                    partial(chat.resume, turn, confirm=req.get("confirm") is True, reconcile=req.get("reconcile")),
+                    partial(
+                        chat.resume, turn, confirm=req.get("confirm") is True,
+                        reconcile=req.get("reconcile"), resolutions=req.get("resolutions"),
+                    ),
                 )
             elif op == "mode":
                 if session.status_seq(turn) != req["pause"]:
                     raise ValueError("审批暂停位置已变化，请重新核对原请求。")
                 operation = partial(chat.perform, partial(session.resume, turn))
             else:
-                operation = partial(session.verify_changes, req["check"], current=True, source_turn_id=turn)
+                checkpoint = req.get("checkpoint")
+                operation = (
+                    partial(session.verify_changes, req["check"], checkpoint_id=checkpoint)
+                    if checkpoint else partial(session.verify_changes, req["check"], current=True, source_turn_id=turn)
+                )
             result = await self.observe(operation, session, root, thread)
             if not background and op != "verify" and getattr(result, "status", None) == "paused":
-                self.paused_sessions[key] = PausedSession(result.turn_id, review_model, session)
+                self.paused_sessions[key] = PausedSession(
+                    result.turn_id, review_model, session, external_read_dirs, desktop_approval,
+                )
                 session = None
                 bundle = None  # The paused Session still owns its MCP connections.
         except Exception as exc:
@@ -843,7 +998,7 @@ class Bridge:
         op = req["op"]
         if op in {"plugin-status", "plugin-install", "plugin-enable", "plugin-disable"}:
             return await asyncio.to_thread(browser_setting, op)
-        if op in {"model-check", "model-check-existing", "model-save", "model-default"}:
+        if op in {"model-check", "model-check-existing", "model-save", "model-default", "model-task-save"}:
             return await model_setting(self, req, project_path(req["workspace"]) if req.get("workspace") else None)
         if op == "approval-review-status":
             enabled = req.get("review_model") == MODEL
@@ -881,6 +1036,12 @@ class Bridge:
             root = project_path(req["workspace"]) if req.get("workspace") else None
             return await asyncio.to_thread(self.model_rows, root)
         root = project_path(req["workspace"])
+        if op in {"task-permissions", "task-permissions-save"}:
+            if op == "task-permissions-save" and any(location == root for location, _ in self.tasks):
+                raise ValueError("请在当前任务结束后再保存工作区权限。")
+            return await asyncio.to_thread(task_permissions, root, req)
+        if op == "workspace-usage":
+            return await asyncio.to_thread(workspace_usage, root)
         if op == "skills":
             return await asyncio.to_thread(skills, root)
         if op in {
@@ -908,7 +1069,7 @@ class Bridge:
             return await asyncio.to_thread(host_status, paths)
         thread = req.get("thread", "workbench-index")
         mode = req.get("mode", "ask")
-        if mode not in MODES:
+        if mode not in MODES or (mode == "bypass" and req.get("desktop_approval") is not True):
             raise ValueError("不支持此审批模式。")
         if req.get("review_model") not in (None, "", MODEL):
             raise ValueError("不支持此审查模型。")
@@ -924,6 +1085,8 @@ class Bridge:
             return await asyncio.to_thread(self.view, req, root, thread, mode)
         if op == "diff":
             return await asyncio.to_thread(workspace_diff, root)
+        if op == "turn_diff":
+            return await asyncio.to_thread(self.turn_diff, root, thread, mode, req["turn"])
         if op == "artifact":
             with self.controls(root, thread, mode) as session:
                 seq = require_int(req["seq"], "证据序号", 1)
@@ -933,6 +1096,8 @@ class Bridge:
                     raise ValueError("证据条目不存在。")
                 metadata = item.payload.get("metadata") or {}
                 digest = metadata.get("artifact_digest")
+                if item.payload.get("tool_name") == "verify_changes":
+                    digest = metadata.get("log_digest")
                 if not isinstance(digest, str):
                     raise ValueError("这条证据没有独立工件。")
                 data = ArtifactStore(root / ".praxis" / "artifacts").get(digest, max_bytes=2_000_000)
@@ -945,12 +1110,15 @@ class Bridge:
                 prior = session.draft()
                 attachments = prior.attachments if prior and prior.editable else ()
                 if op == "attach":
-                    data = req["data"]
-                    if not isinstance(data, str) or len(data) > 87_384:
-                        raise ValueError("每个附件最多 64 KiB。")
+                    files = req.get("files", [req])
+                    if not isinstance(files, list) or not files or not all(isinstance(file, dict) for file in files):
+                        raise ValueError("请选择有效的附件。")
+                    if len(files) + len(attachments) > MAX_ATTACHMENTS:
+                        raise ValueError("每轮最多添加 4 个附件。")
+                    prepared = await asyncio.to_thread(desktop_attachments, files)
                     attachments = (
                         *attachments,
-                        session.add_attachment(req["name"], b64decode(data, validate=True)),
+                        *(session.add_attachment(name, data) for name, data in prepared),
                     )
                 elif op == "detach":
                     index = require_int(req.get("index"), "附件序号")
@@ -986,6 +1154,8 @@ class Bridge:
                 await cached.session.aclose()
             return {"outcome": outcome}
         if op == "mode":
+            if mode in {"never", "bypass"}:
+                raise ValueError("完全访问权限可在下一轮开始前切换。")
             if not req.get("pause"):
                 running = self.running_sessions.get((root, thread))
                 if running and running.active_turn_id:
@@ -1005,6 +1175,8 @@ class Bridge:
                     raise ValueError("后台任务沿用工作区的审批设置。")
                 req = {**req, "background": True}
         background = req.get("background") is True and op not in {"verify", "mode"}
+        if background and mode == "bypass":
+            raise ValueError("完全访问权限仅适用于本机前台会话。")
         if background:
             status = await asyncio.to_thread(host_status, HostPaths.resolve(root, None))
             if status["state"] != "running":
@@ -1027,11 +1199,13 @@ class Bridge:
         with nullcontext(running) if busy else self.controls(root, thread, mode) as session:
             if op == "submit":
                 revision = require_int(req.get("revision"), "草稿版本")
-                previous_revision, _ = session.draft_snapshot()
+                previous_revision, prior = session.draft_snapshot()
                 if revision != previous_revision:
                     raise ValueError("草稿版本已变化，请重新载入。")
-                if not isinstance(req.get("text"), str) or not req["text"].strip():
-                    raise ValueError("请输入任务。")
+                if not isinstance(req.get("text"), str) or (
+                    not req["text"].strip() and not (prior and prior.editable and prior.attachments)
+                ):
+                    raise ValueError("请输入任务或添加附件。")
                 if any(
                     session.recent_turns(limit=1, status=status) for status in ("running", "paused", "interrupted")
                 ):
@@ -1039,6 +1213,14 @@ class Bridge:
             else:
                 turn = req["turn"]
                 active = self.turn_view(session, session.status(turn), locally_running=busy)
+                if op in {"mode", "resume", "decide"} and (mode == "bypass") != active["full_access"]:
+                    raise ValueError("请在当前轮次结束后再切换完全访问权限。")
+                if op == "verify" and "checkpoint" in req:
+                    checkpoint = session.review_checkpoint(turn)
+                    if checkpoint is None or checkpoint.checkpoint_id != req["checkpoint"]:
+                        raise ValueError("审阅快照已变化，请重新打开本轮变更。")
+                    if checkpoint.unsupported:
+                        raise ValueError("审阅快照有无法保存的文件，不能用于验证。")
                 if op == "decide":
                     request = require_int(req.get("request"), "审批请求", 1)
                     pause = require_int(req.get("pause"), "审批暂停点", 1)
@@ -1077,7 +1259,7 @@ class Bridge:
         try:
             result = await self.handle(req)
             send({"id": req["id"], "result": result})
-        except (KeyError, TypeError, ValueError, OSError) as exc:
+        except (CheckpointError, DeliveryConflictError, KeyError, TypeError, ValueError, OSError) as exc:
             send({"id": req["id"], "error": self.redact(str(exc))})
         except Exception as exc:
             send({"id": req["id"], "error": type(exc).__name__})

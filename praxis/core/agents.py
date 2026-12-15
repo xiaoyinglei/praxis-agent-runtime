@@ -61,10 +61,18 @@ from typing import TYPE_CHECKING, Any, Final, Protocol
 from uuid import uuid4
 
 from praxis.core.approvals import pending_approval_summaries
-from praxis.core.budget import BUDGET_CAS_ATTEMPTS, BudgetTracker, FamilyBudgetSnapshot, fold_turn_facts
-from praxis.core.execution import resolve_execution_location, resolve_execution_location_tx
+from praxis.core.budget import (
+    BUDGET_CAS_ATTEMPTS,
+    BudgetTracker,
+    FamilyBudgetSnapshot,
+    close_model_claims,
+    fold_turn_facts,
+)
+from praxis.core.compensation import close_unresolved, unknown_tool_results
+from praxis.core.events import EventBus
+from praxis.core.execution import resolve_execution_location, resolve_execution_location_tx, workspace_identity
 from praxis.core.locks import ThreadBusy, ThreadExecutionLock, WorkspaceWriteLock, thread_execution_lock
-from praxis.core.statemachine import TRANSITIONS, TurnStatus
+from praxis.core.statemachine import TRANSITIONS, TurnStatus, transition
 from praxis.protocol.agents import (
     AGENT_TOOL_NAMES,
     CHILD_ASSEMBLY_KEY,
@@ -96,8 +104,16 @@ from praxis.protocol.workspaces import (
     WorkspaceInspection,
     WorkspaceMode,
 )
-from praxis.store.log import ItemEntry, Store, append_items_tx, last_control_seq_tx, read_thread_allocations_tx
-from praxis.store.turns import create_turn_tx, get_turn, get_turn_tx
+from praxis.store.log import (
+    ItemEntry,
+    Store,
+    append_items_tx,
+    last_control_seq_tx,
+    read_thread_allocations_tx,
+    read_turn_items_tx,
+    turn_has_item_tx,
+)
+from praxis.store.turns import Turn, create_turn_tx, get_turn, get_turn_tx
 
 if TYPE_CHECKING:
     from praxis.core.session import Session
@@ -247,10 +263,76 @@ def cascade_for_tx(conn: sqlite3.Connection, parent_thread_id: str, parent_turn_
     return cascaded
 
 
+def cancel_turn(
+    store: Store, bus: EventBus, workspace: Path, thread_id: str, turn_id: str,
+    *, parent_turn_id: str | None, task: asyncio.Task[Any] | None,
+) -> str:
+    """Use one cancellation protocol for roots and children, even after a restart."""
+    request = ItemEntry(ItemKind.CANCEL_REQUEST, cancel_request_payload(source="user", parent_turn_id=parent_turn_id))
+
+    def current(conn: sqlite3.Connection) -> Turn:
+        turn = get_turn_tx(conn, turn_id)
+        if turn is None:
+            raise ValueError(f"unknown turn_id: {turn_id!r}")
+        if turn.thread_id != thread_id:
+            raise ValueError(f"turn {turn_id!r} belongs to a different thread ({turn.thread_id!r})")
+        return turn
+
+    def record(conn: sqlite3.Connection) -> TurnStatus:
+        status = TurnStatus(current(conn).status)
+        if not TRANSITIONS[status]:
+            raise ValueError(f"turn {turn_id!r} is {status.value}; terminal turns cannot be cancelled")
+        if not turn_has_item_tx(conn, turn_id, ItemKind.CANCEL_REQUEST):
+            append_items_tx(conn, thread_id, turn_id, [request])
+        return status
+
+    def settle(conn: sqlite3.Connection, turn: Turn) -> None:
+        if (
+            turn.thread_id != thread_id
+            or resolve_execution_location_tx(conn, turn, store.db_path).workspace != workspace
+        ):
+            raise ValueError("cancellation belongs to a different execution workspace")
+        items = read_turn_items_tx(conn, turn_id)
+        entries, _ = close_unresolved(items, {}, text_for="cancelled")
+        entries.extend(close_model_claims(items))
+        if not any(item.kind == ItemKind.CANCEL_REQUEST for item in items):
+            entries.insert(0, request)
+        if entries:
+            append_items_tx(conn, thread_id, turn_id, entries)
+        cascade_for_tx(conn, thread_id, turn_id)
+
+    def settle_idle() -> bool:
+        turn = store.snapshot(current)
+        idle = (TurnStatus.PAUSED, TurnStatus.INTERRUPTED)
+        if turn.status not in idle:
+            return False
+        if resolve_execution_location(store, turn).workspace != workspace:
+            raise ValueError("cancellation belongs to a different execution workspace")
+        try:
+            ownership = thread_execution_lock(workspace, thread_id)
+        except ThreadBusy:
+            return False
+        with ownership:
+            if store.snapshot(current).status not in idle:
+                return False
+            transition(store, bus, turn_id, TurnStatus.CANCELLED, reason="cancelled_by_user", prepare=settle)
+            return True
+
+    if settle_idle():
+        return "cancelled"
+    status = store.transact(record)
+    if status is TurnStatus.RUNNING and task is not None and not task.done():
+        task.cancel()
+        return "signalled"
+    if status in (TurnStatus.PAUSED, TurnStatus.INTERRUPTED) and settle_idle():
+        return "cancelled"
+    return "queued"
+
+
 def children_summary(store: Store, thread_id: str, turn_id: str) -> tuple[ChildSummary, ...]:
     """父 turn 的 children 状态注记(Session._execute 完成后并入 TurnResult)。"""
     summaries: list[ChildSummary] = []
-    for ref in _allocation_refs(store.read_items(thread_id), turn_id):
+    for ref in _allocation_refs(store.read_turn_items(turn_id), turn_id):
         turn = get_turn(store, ref.child_root_turn_id)
         state: ChildStateLabel = (
             _STATUS_TO_LABEL.get(turn.status, "running") if turn is not None else "running"
@@ -263,26 +345,6 @@ def children_summary(store: Store, thread_id: str, turn_id: str) -> tuple[ChildS
             )
         )
     return tuple(summaries)
-
-
-def _latest_unknown_calls(items: Sequence[Item]) -> tuple[str, ...]:
-    """最新一条 tool_result 仍为 outcome_unknown 的 call_id(最后结果胜)。
-
-    与 Session.result 的展示口径同向;wait 对已关闭子 Session 的跨进程重建
-    也走这一份读侧折叠(不依赖子 Session 实例存活)。
-    """
-    latest: dict[str, tuple[int, str]] = {}
-    for item in items:
-        if item.kind != ItemKind.TOOL_RESULT:
-            continue
-        call_id = item.payload.get("call_id")
-        status = item.payload.get("status")
-        if not isinstance(call_id, str) or not isinstance(status, str):
-            continue
-        current = latest.get(call_id)
-        if current is None or item.seq >= current[0]:
-            latest[call_id] = (item.seq, status)
-    return tuple(cid for cid, (_seq, status) in latest.items() if status == "outcome_unknown")
 
 
 # ---------------------------------------------------------------------------
@@ -537,6 +599,7 @@ class SubagentManager:
             "parent_turn_id": parent_turn_id,
             "root_turn_id": child_root_turn_id,
             "depth": depth + 1,
+            "workspace_identity": workspace_identity(Path(child_workspace)),
         }
         # R-FINAL-C1:子装配身份钉进子根 turn binding——跨进程/CLI 裸 resume
         # 经 build_child_session 等价装配重建子身份(ceiling/persist_always/
@@ -737,40 +800,13 @@ class SubagentManager:
         )
 
     def request_cancel(self, child_thread_id: str) -> str:
-        """请求取消子 turn:落 cancel_request(source=user),返回收敛路径。
-
-        与 Session.request_cancel 同语义:本进程 driver 正在执行该子 →
-        注入取消("signalled");否则仅落 item("queued",子执行者步边界收敛)。
-        终态子抛 ValueError;不取执行锁、不写 turn 状态。
-
-        ㉒ 窄竞态(读 RUNNING 后子恰终结):cancel 可能落在 driver 的
-        teardown 窗口——_drive 的 shield 收尾保证子 Session 关闭不被打断,
-        这里无需取锁复查(复查本身也是 TOCTOU)。
-        """
+        """Cancel an active driver or settle a paused child under its own thread claim."""
         ref = self._ref_for(child_thread_id)
-        turn = get_turn(self._store, ref.child_root_turn_id)
-        if turn is None:
-            raise ValueError(f"child root turn {ref.child_root_turn_id!r} not found")
-        status = TurnStatus(turn.status)
-        if not TRANSITIONS[status]:
-            raise ValueError(
-                f"child turn {ref.child_root_turn_id!r} is {status.value}; terminal turns cannot be cancelled"
-            )
-        self._store.append_items(
-            ref.child_thread_id,
-            ref.child_root_turn_id,
-            [
-                ItemEntry(
-                    kind=ItemKind.CANCEL_REQUEST,
-                    payload=cancel_request_payload(source="user", parent_turn_id=ref.parent_turn_id),
-                )
-            ],
-        )
         driver = self._drivers.get(child_thread_id)
-        if status is TurnStatus.RUNNING and driver is not None and not driver.task.done():
-            driver.task.cancel()
-            return "signalled"
-        return "queued"
+        return cancel_turn(
+            self._store, EventBus(), Path(ref.workspace), ref.child_thread_id, ref.child_root_turn_id,
+            parent_turn_id=ref.parent_turn_id, task=driver.task if driver else None,
+        )
 
     async def aclose(self) -> None:
         """Stop local child drivers and wait for their Sessions to release ownership."""
@@ -934,7 +970,7 @@ class SubagentManager:
             state=state,
             conclusion=conclusion,
             pending_approvals=pending_approval_summaries(items, policy_revision=revision),
-            unknown_calls=_latest_unknown_calls(items),
+            unknown_calls=tuple(unknown_tool_results(items)),
             steps_used=facts.steps,
             cost_used=facts.cost_micros,
             workspace=ref.workspace,

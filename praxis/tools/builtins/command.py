@@ -144,6 +144,12 @@ def _error_result(*, code: str, message: str, session_id: str | None = None) -> 
     )
 
 
+ISOLATED_COMMAND_HELP = (
+    " Delivery mode runs offline in an isolated copy without .git. Command edits stay in a candidate bundle. "
+    "Use native file tools for workspace edits and preview_changes for the actual Git delivery."
+)
+
+
 def isolated_process_workspace(context: ToolExecContext) -> Path:
     """Select the candidate given to this already-approved dispatch."""
     if (
@@ -387,10 +393,12 @@ def create_bash_tool(
                 "with sandbox_refused — use the read/write tools for file edits instead. "
                 "The subprocess receives only a minimal environment: host environment "
                 "variables and credentials are not visible to it. Commands run offline by default. "
-                "Use network_domains to ask for exact destinations before running a foreground command. "
-                "Set yield_time_seconds to return while a long command keeps running in "
+                + ("" if isolated else (
+                    "Use network_domains to ask for exact destinations before running a foreground command. "
+                ))
+                + "Set yield_time_seconds to return while a long command keeps running in "
                 "the background; the result then carries a session_id for manage_command."
-                + (" Delivery mode writes to an isolated candidate for inspection." if isolated else "")
+                + (ISOLATED_COMMAND_HELP if isolated else "")
             ),
             input_schema={
                 "type": "object",

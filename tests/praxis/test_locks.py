@@ -35,7 +35,10 @@ def test_lockfile_lives_under_praxis_locks(tmp_path: Path) -> None:
 
 def test_lock_creates_missing_dir_tree(tmp_path: Path) -> None:
     ws = tmp_path / "fresh" / "workspace"
-    with thread_execution_lock(ws, "t"):
+    with pytest.raises(FileNotFoundError):
+        thread_execution_lock(ws, "t")
+    assert not ws.exists()
+    with thread_execution_lock(ws, "t", create_workspace=True):
         assert (ws / ".praxis" / "locks" / "t.lock").is_file()
 
 

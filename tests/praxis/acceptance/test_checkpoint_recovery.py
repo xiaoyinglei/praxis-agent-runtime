@@ -40,6 +40,7 @@ from tests.praxis.acceptance.test_kill9_resume import (
     _kill9,
     _open_store,
     _prepare,
+    _response,
     _start_child,
     _wait_for,
 )
@@ -96,12 +97,15 @@ def test_checkpoint_is_bound_to_the_approved_write_and_survives_reopening(tmp_pa
     target = workspace / "note.txt"
     target.write_text("original", encoding="utf-8")
     adapter = ScriptedAdapter([
+        _response(_tool_resp("before", "read", {"path": target.name})),
         ModelResponse(
             content="",
             tool_calls=(ModelToolCall("update", "write", {"path": "note.txt", "content": "edited"}),),
             usage=Usage(1, 1),
             finish_reason="tool_calls",
         ),
+        _response(_tool_resp("current", "read", {"path": target.name})),
+        _response(_tool_resp("retry", "write", {"path": target.name, "content": "edited"})),
         ModelResponse(content="done", tool_calls=(), usage=Usage(1, 1), finish_reason="stop"),
     ])
     policy = PermissionPolicy(tools=(ToolRule(pattern="write", decision="ask"),))
@@ -116,11 +120,22 @@ def test_checkpoint_is_bound_to_the_approved_write_and_survives_reopening(tmp_pa
             # The checkpoint must describe the authorized pre-write state even if
             # a user saves another version while the approval is waiting.
             target.write_text("saved while waiting", encoding="utf-8")
-            result = await session.resume(paused.turn_id, approval={"update": "allow"})
+            again = await session.resume(paused.turn_id, approval={"update": "allow"})
+            assert again.status is TurnStatus.PAUSED and again.pending_approvals[0].call_id == "retry"
+            assert target.read_text(encoding="utf-8") == "saved while waiting"
+            rejected, = [i for i in session.items() if i.kind == ItemKind.TOOL_RESULT
+                         and i.payload["call_id"] == "update"]
+            assert rejected.payload["error_code"] == "write_conflict"
+            result = await session.resume(paused.turn_id, approval={"retry": "allow"})
             assert result.status is TurnStatus.COMPLETED
             assert target.read_text(encoding="utf-8") == "edited"
-            checkpoint, = session.checkpoints()
-            call = next(item for item in session.items() if item.kind == ItemKind.TOOL_CALL)
+            checkpoints = session.checkpoints()
+            assert [entry.checkpoint_id for entry in checkpoints] == [
+                i.payload["checkpoint"]["checkpoint_id"] for i in session.items()
+                if i.kind == ItemKind.TOOL_CALL and i.payload["tool_name"] == "write"
+            ]
+            checkpoint = checkpoints[-1]
+            call, = [i for i in session.items() if i.kind == ItemKind.TOOL_CALL and i.payload["call_id"] == "retry"]
             assert call.payload["checkpoint"]["checkpoint_id"] == checkpoint.checkpoint_id
             return checkpoint.checkpoint_id
         finally:
@@ -129,7 +144,10 @@ def test_checkpoint_is_bound_to_the_approved_write_and_survives_reopening(tmp_pa
     checkpoint_id = asyncio.run(drive())
     control = open_session_controls(workspace, thread_id="checkpoint", read_only=True)
     try:
-        assert tuple(item.checkpoint_id for item in control.checkpoints()) == (checkpoint_id,)
+        assert tuple(item.checkpoint_id for item in control.checkpoints()) == tuple(
+            i.payload["checkpoint"]["checkpoint_id"] for i in control.items()
+            if i.kind == ItemKind.TOOL_CALL and i.payload["tool_name"] == "write"
+        )
         preview = asyncio.run(control.checkpoint_preview(checkpoint_id))
         change, = preview.changes
         assert change.path == "note.txt"

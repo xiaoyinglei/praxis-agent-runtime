@@ -11,10 +11,11 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from sqlite3 import Connection, Row
 
+from praxis.protocol.call_history import matches_window_fact
 from praxis.protocol.delivery import APPLY_BUNDLE_TOOL, file_changes, file_image
 from praxis.protocol.hooks import HookOutcome, fold_hook_items
 from praxis.protocol.items import Item, ItemKind
-from praxis.protocol.models import reconstruct_tool_calls
+from praxis.protocol.models import declared_tool_calls
 from praxis.protocol.tools import ToolCall
 
 TOOL_STATE_KINDS = (
@@ -48,7 +49,14 @@ def initialize_tool_state(conn: Connection, decode: Callable[[Row], Item]) -> No
     """Backfill old databases once, atomically and before serving execution."""
     conn.execute("BEGIN IMMEDIATE")
     try:
-        if conn.execute("SELECT 1 FROM store_metadata WHERE key = ?", (_STATE_KEY,)).fetchone() is None:
+        version = conn.execute("SELECT value FROM store_metadata WHERE key = ?", (_STATE_KEY,)).fetchone()
+        if version is not None and version[0] not in ("1", "2"):
+            raise ValueError("unsupported tool state projection version")
+        if version is None or version[0] == "1":
+            # Rebuild derived rows only. The source log remains immutable.
+            for table in ("tool_windows", "tool_cancellations", "tool_approval_bindings", "tool_pending_requests",
+                          "tool_skill_activations", "tool_hooks", "tool_preimages"):
+                conn.execute(f"DELETE FROM {table}")
             placeholders = ",".join("?" for _ in TOOL_STATE_KINDS)
             rows = conn.execute(
                 f"SELECT * FROM items WHERE turn_id IS NOT NULL AND json_valid(payload)"
@@ -57,7 +65,7 @@ def initialize_tool_state(conn: Connection, decode: Callable[[Row], Item]) -> No
             )
             for row in rows:
                 apply_tool_fact(conn, decode(row))
-            conn.execute("INSERT INTO store_metadata(key, value) VALUES (?, '1')", (_STATE_KEY,))
+            conn.execute("INSERT OR REPLACE INTO store_metadata(key, value) VALUES (?, '2')", (_STATE_KEY,))
         conn.execute("COMMIT")
     except BaseException:
         conn.execute("ROLLBACK")
@@ -84,25 +92,33 @@ def apply_tool_fact(conn: Connection, item: Item) -> None:
     elif not isinstance(payload, Mapping):
         return
     elif item.kind in (ItemKind.MODEL_RESPONSE, ItemKind.OPERATOR_REQUEST):
-        calls = reconstruct_tool_calls(payload.get("tool_calls"))
-        if calls is not None and (item.kind != ItemKind.OPERATOR_REQUEST or len(calls) == 1):
+        calls = declared_tool_calls(item)
+        if calls is not None:
             conn.executemany(
                 "INSERT OR IGNORE INTO tool_windows(turn_id, call_id, window_seq, tool_name) VALUES (?, ?, ?, ?)",
                 ((turn_id, call.call_id, item.seq, call.name) for call in calls),
             )
     elif item.kind in (ItemKind.TOOL_CALL, ItemKind.TOOL_RESULT):
-        if isinstance(call_id := payload.get("call_id"), str):
-            raw_window = payload.get("window_seq")
-            if raw_window is None:
-                previous = read_declared_call_tx(conn, turn_id, call_id, None)
-                raw_window = previous.window_seq if previous is not None else None
-            if raw_window is not None and _window_key(raw_window) is not None:
-                column = "dispatch_item_id" if item.kind == ItemKind.TOOL_CALL else "result_seq"
-                value = item.item_id if item.kind == ItemKind.TOOL_CALL else item.seq
-                conn.execute(
-                    f"UPDATE tool_windows SET {column} = ? WHERE turn_id = ? AND call_id = ? AND window_seq = ?",
-                    (value, turn_id, call_id, raw_window),
-                )
+        call_id, window = payload.get("call_id"), payload.get("window_seq")
+        if not isinstance(call_id, str) or (window is not None and _window_key(window) is None):
+            return
+        prior = read_declared_call_tx(conn, turn_id, call_id, window if type(window) is int else None)
+        if prior is None:
+            if window is not None:
+                return
+        elif prior.window_seq >= item.seq or not matches_window_fact(item, prior.tool_name, prior.dispatch_item_id):
+            return
+        elif item.kind == ItemKind.TOOL_CALL:
+            conn.execute(
+                """UPDATE tool_windows SET dispatch_item_id = ?, result_seq = NULL
+                   WHERE turn_id = ? AND call_id = ? AND window_seq = ?""",
+                (item.item_id, turn_id, call_id, prior.window_seq),
+            )
+        else:
+            conn.execute(
+                "UPDATE tool_windows SET result_seq = ? WHERE turn_id = ? AND call_id = ? AND window_seq = ?",
+                (item.seq, turn_id, call_id, prior.window_seq),
+            )
         if item.kind == ItemKind.TOOL_RESULT:
             _apply_tool_result(conn, item)
     elif item.kind == ItemKind.HOOK_INVOCATION:
@@ -166,6 +182,27 @@ def _apply_tool_result(conn: Connection, item: Item) -> None:
     metadata = payload.get("metadata")
     if not isinstance(metadata, Mapping):
         return
+    if tool_name not in ("invoke_skill", "read", *_FILE_MUTATORS):
+        return
+    dispatch = payload.get("dispatch_item_id")
+    if not isinstance(dispatch, str):
+        return
+    # Only receipts attributable to an earlier builtin dispatch may activate skills or affect write preconditions.
+    call_id = payload.get("call_id")
+    window = payload.get("window_seq")
+    if not isinstance(call_id, str) or (window is not None and _window_key(window) is None):
+        return
+    verified = conn.execute(
+        """SELECT json_extract(payload, '$.recovery.path') FROM items
+           WHERE item_id = ? AND turn_id = ? AND thread_id = ? AND seq < ?
+           AND kind = 'tool_call' AND json_valid(payload)
+           AND json_extract(payload, '$.source') = 'builtin'
+           AND json_extract(payload, '$.call_id') IS ? AND json_extract(payload, '$.tool_name') IS ?
+           AND json_extract(payload, '$.window_seq') IS ?""",
+        (dispatch, item.turn_id, item.thread_id, item.seq, call_id, tool_name, window),
+    ).fetchone()
+    if verified is None:
+        return
     if tool_name == "invoke_skill" and payload.get("status") == "ok" and payload.get("is_error") is not True:
         if isinstance(skill_id := metadata.get("skill_id"), str) and skill_id:
             fingerprint = metadata.get("fingerprint")
@@ -174,23 +211,6 @@ def _apply_tool_result(conn: Connection, item: Item) -> None:
                    ON CONFLICT(turn_id, skill_id) DO UPDATE SET fingerprint=excluded.fingerprint""",
                 (item.turn_id, skill_id, fingerprint if isinstance(fingerprint, str) else None),
             )
-        return
-    if tool_name not in ("read", *_FILE_MUTATORS) or not isinstance(dispatch := payload.get("dispatch_item_id"), str):
-        return
-    # Only receipts attributable to an earlier builtin dispatch may affect write preconditions.
-    call_id = payload.get("call_id")
-    window = payload.get("window_seq")
-    if not isinstance(call_id, str) or (window is not None and _window_key(window) is None):
-        return
-    verified = conn.execute(
-        """SELECT 1 FROM items WHERE item_id = ? AND turn_id = ? AND thread_id = ? AND seq < ?
-           AND kind = 'tool_call' AND json_valid(payload)
-           AND json_extract(payload, '$.source') = 'builtin'
-           AND json_extract(payload, '$.call_id') IS ? AND json_extract(payload, '$.tool_name') IS ?
-           AND json_extract(payload, '$.window_seq') IS ?""",
-        (dispatch, item.turn_id, item.thread_id, item.seq, call_id, tool_name, window),
-    ).fetchone()
-    if verified is None:
         return
     changes: list[tuple[str, tuple[str, int] | None]] = []
     if tool_name == "read":
@@ -202,6 +222,8 @@ def _apply_tool_result(conn: Connection, item: Item) -> None:
             changes.append((path, image))
     else:
         changes.extend((path, after) for path, _before, after in file_changes(metadata))
+        if metadata.get("not_applied_by_recovery") is True and isinstance(verified[0], str):
+            changes.append((verified[0], None))
     for path, after in changes:
         if after is None:
             conn.execute("DELETE FROM tool_preimages WHERE turn_id = ? AND path = ?", (item.turn_id, path))

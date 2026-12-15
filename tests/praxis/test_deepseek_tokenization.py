@@ -35,7 +35,7 @@ _SPEC = ModelSpec(
 
 
 @pytest.mark.parametrize("case,expected", [("english", 34), ("chinese", 402), ("tools", 538), ("multiturn", 54)])
-def test_direct_deepseek_matches_measured_prompt_tokens(tmp_path: Path, case: str, expected: int) -> None:
+def test_direct_deepseek_matches_measured_prompt_tokens(case: str, expected: int) -> None:
     messages: list[ModelMessage]
     tools: list[ToolDefinition] = []
     if case == "english":
@@ -50,7 +50,9 @@ def test_direct_deepseek_matches_measured_prompt_tokens(tmp_path: Path, case: st
             ModelMessage("system", "You are a terse workspace agent. Use tools when asked."),
             ModelMessage("user", "Output the numbers 1 to 20, one per line, with no explanation."),
         ]
-        tools = [create_read_tool(tmp_path).definition]
+        # Freeze the measured endpoint request even when today's tool documentation changes.
+        fixture = Path(__file__).parent / "fixtures" / "deepseek_read_2d0c1d30.json"
+        tools = [ToolDefinition(**json.loads(fixture.read_text(encoding="utf-8")))]
     else:
         messages = [
             ModelMessage("system", "Be succinct"),
@@ -100,22 +102,26 @@ def test_deepseek_budget_claim_uses_full_prompt_before_dispatch(tmp_path: Path, 
     )
     store.ensure_thread("budget-thread")
     create_turn(store, turn_id="budget-turn", thread_id="budget-thread", binding={})
-    # Normal dispatch holds 10% of the turn budget for recovery.
+    # First limit L where L - floor(L / 10) covers the live prompt and output.
+    measured = measure_request(request)
+    assert measured.source == "prompt_template"
+    needed = measured.count + 24
+    first_allowed = needed + (needed - 1) // 9
     below = BudgetTracker(
-        store=store, thread_id="budget-thread", turn_id="budget-turn", root_limits=Limits(tokens=623),
+        store=store, thread_id="budget-thread", turn_id="budget-turn", root_limits=Limits(tokens=first_allowed - 1),
         unit_costs=None, measure_input=_measure_budget_input,
     )
     with pytest.raises(ModelDispatchRefusedError, match="budget"):
         below.start_model(request)
     assert not any(item.kind == ItemKind.MODEL_BUDGET_DISPATCH for item in store.read_turn_items("budget-turn"))
     allowed = BudgetTracker(
-        store=store, thread_id="budget-thread", turn_id="budget-turn", root_limits=Limits(tokens=624),
+        store=store, thread_id="budget-thread", turn_id="budget-turn", root_limits=Limits(tokens=first_allowed),
         unit_costs=None, measure_input=_measure_budget_input,
     )
     assert allowed.start_model(request) is not None
     claim, = (item for item in store.read_turn_items("budget-turn") if item.kind == ItemKind.MODEL_BUDGET_CLAIM)
     assert (claim.payload["input_tokens"], claim.payload["tokens"], claim.payload["source"]) == (
-        538, 562, "prompt_template",
+        measured.count, needed, "prompt_template",
     )
 
 

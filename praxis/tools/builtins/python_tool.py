@@ -30,7 +30,6 @@ import contextlib
 import os
 import platform
 import signal
-import sys
 import tempfile
 import time
 from collections.abc import Mapping
@@ -55,10 +54,15 @@ from praxis.protocol.tools import (
     json_schema_input,
 )
 from praxis.tools.builtins.child_env import child_env, scratch_dir_for
-from praxis.tools.builtins.command import CommandSessionError, isolated_process_workspace, start_isolated_command
+from praxis.tools.builtins.command import (
+    ISOLATED_COMMAND_HELP,
+    CommandSessionError,
+    isolated_process_workspace,
+    start_isolated_command,
+)
 from praxis.tools.builtins.filesystem import PENDING_TOOL_CALL_ID
 from praxis.tools.builtins.paths import checked_path
-from praxis.tools.builtins.process import await_main_exit, finish_drain, signal_group
+from praxis.tools.builtins.process import await_main_exit, finish_drain, sandbox_python_executable, signal_group
 
 if TYPE_CHECKING:
     from contextlib import AbstractAsyncContextManager
@@ -434,7 +438,7 @@ def create_run_python_tool(
                     message=f"script_path is not a file inside the workspace: {script}",
                 )
         prefix = spec.argv_prefix if spec is not None else ()
-        argv = (*prefix, sys.executable, "-I", "-B", str(script))
+        argv = (*prefix, sandbox_python_executable(), "-I", "-B", str(script))
         env = child_env(scratch, execution_workspace)
         scratch_handed_off = False
 
@@ -499,7 +503,7 @@ def create_run_python_tool(
                 "the permission policy; this tool has no workspace_write or network "
                 "flags, so permissions cannot be widened from tool arguments. Use "
                 "the read/write tools for file edits."
-                + (" Delivery mode writes to an isolated candidate for inspection." if isolated else "")
+                + (ISOLATED_COMMAND_HELP if isolated else "")
             ),
             input_schema={
                 "type": "object",

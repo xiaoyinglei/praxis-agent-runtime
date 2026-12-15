@@ -24,6 +24,9 @@ class PlanStep:
     step: str
     status: PlanStatus
 
+    def render(self) -> str:
+        return f"- {self.step_id} ({self.status}): {self.step}"
+
 
 @dataclass(frozen=True, slots=True)
 class PlanSnapshot:

@@ -38,7 +38,7 @@ from praxis.protocol.workspaces import (
 _DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 _FILE = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
 _OID = re.compile(r"[a-f0-9]{40}")
-_TRIGGERS = ("pre_write", "rewind_anchor", "verification")
+_TRIGGERS = ("pre_write", "rewind_anchor", "verification", "turn_review")
 _MODES = ("100644", "100755", "120000")
 _REFS = "refs/checkpoints/"
 _REWIND_DIR = Path(".praxis/rewind")
@@ -53,7 +53,7 @@ _GIT_ENV = {
 }
 
 type _Mode = Literal["100644", "100755", "120000"]
-type _Trigger = Literal["pre_write", "rewind_anchor", "verification"]
+type _Trigger = Literal["pre_write", "rewind_anchor", "verification", "turn_review"]
 type _Version = tuple[int, int, int, int, int, int]
 type _PathStatus = Literal["applied", "not_applied", "conflict", "unknown"]
 
@@ -512,8 +512,11 @@ class ShadowCheckpoints:
             files, directories, tuple(sorted(protected)), tuple(sorted(unsupported)), tuple(sorted(empty_directories)),
         )
 
-    def _file_blobs(self, root: int, inventory: _Inventory) -> dict[str, WorkspaceFileVersion]:
+    def _file_blobs(
+        self, root: int, inventory: _Inventory, *, write: bool = True, real: bool = False,
+    ) -> dict[str, WorkspaceFileVersion]:
         entries: dict[str, WorkspaceFileVersion] = {}
+        flags = ("-w",) if write else ()
         regular = []
         for path, version in inventory.files.items():
             if stat.S_ISLNK(version[2]):
@@ -522,7 +525,8 @@ class ShadowCheckpoints:
                     target = os.fsencode(os.readlink(relative.name, dir_fd=parent))
                     if _lstat(parent, relative.name) != version:
                         raise CheckpointConflictError(f"workspace symlink changed during capture: {path!r}")
-                blob = self._run("hash-object", "-w", "--stdin", data=target).stdout.strip().decode("ascii")
+                hashed = self._run("hash-object", *flags, "--stdin", data=target, real=real)
+                blob = hashed.stdout.strip().decode("ascii")
                 entries[path] = WorkspaceFileVersion("120000", blob, stat.S_IMODE(version[2]))
             else:
                 regular.append(path)
@@ -542,7 +546,8 @@ class ShadowCheckpoints:
                     descriptors.append(fd)
                 feed = b"".join(f"/dev/fd/{fd}\n".encode() for fd in descriptors)
                 blobs = self._run(
-                    "hash-object", "-w", "--no-filters", "--stdin-paths", data=feed, descriptors=tuple(descriptors),
+                    "hash-object", *flags, "--no-filters", "--stdin-paths", data=feed,
+                    descriptors=tuple(descriptors), real=real,
                 ).stdout.decode("ascii").splitlines()
                 if len(blobs) != len(paths):
                     raise CheckpointError("unexpected Git blob count")
@@ -554,17 +559,48 @@ class ShadowCheckpoints:
                     entries[path] = WorkspaceFileVersion(mode, blob, stat.S_IMODE(version[2]))
         return entries
 
-    def _capture(self, root: int) -> _Tree:
+    def _scan_files(
+        self, root: int, *, write: bool, real: bool = False,
+    ) -> tuple[dict[str, WorkspaceFileVersion], _Inventory, bool]:
         self._assert_workspace(root)
         try:
             scope = self._git_scope()
             inventory = self._inventory(root, scope[1], scope[2])
-            entries = self._file_blobs(root, inventory)
+            entries = self._file_blobs(root, inventory, write=write, real=real)
             if self._git_scope() != scope or self._inventory(root, scope[1], scope[2]) != inventory:
                 raise CheckpointConflictError("workspace changed while capturing the current tree")
         except OSError as exc:
             raise CheckpointConflictError(f"cannot capture a stable workspace tree: {exc}") from exc
         self._assert_workspace(root)
+        return entries, inventory, scope[0]
+
+    def matches_verification(self, tree: str, *, checkpoint_id: str | None) -> bool:
+        """Compare eligible files without creating objects, checkpoints or index entries."""
+        if re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", tree) is None:
+            raise CheckpointError("invalid verification tree")
+        if checkpoint_id is not None:
+            self._verify_repository()
+            checkpoint, expected = self._checkpoint(checkpoint_id)
+            if checkpoint.tree != tree or checkpoint.unsupported:
+                raise CheckpointError("incomplete verification checkpoint")
+            with self._read_workspace() as root:
+                current, inventory, _ = self._scan_files(root, write=False)
+            return not inventory.unrepresented and current == expected
+
+        # Git records the executable bit rather than all POSIX permission bits.
+        with self._read_workspace() as root:
+            listing = self._run("--no-replace-objects", "ls-tree", "-r", "-z", tree, real=True).stdout
+            current, inventory, in_git = self._scan_files(root, write=False, real=True)
+        if not in_git or inventory.unrepresented:
+            return False
+        actual = {
+            f"{entry.mode} blob {entry.blob_id}\t".encode() + os.fsencode(path)
+            for path, entry in current.items()
+        }
+        return actual == set(listing.split(b"\0")[:-1])
+
+    def _capture(self, root: int) -> _Tree:
+        entries, inventory, in_git = self._scan_files(root, write=True)
         feed = b"".join(
             f"{version.mode} {version.blob_id}\t".encode() + os.fsencode(path) + b"\0"
             for path, version in entries.items()
@@ -574,7 +610,7 @@ class ShadowCheckpoints:
             self._run("read-tree", "--empty", index=index)
             self._run("update-index", "-z", "--index-info", data=feed, index=index)
             tree = self._run("write-tree", index=index).stdout.strip().decode("ascii")
-        return _Tree(tree, entries, inventory, scope[0])
+        return _Tree(tree, entries, inventory, in_git)
 
     def _save(self, capture: _Tree, trigger: _Trigger, origin_id: str) -> WorkspaceCheckpoint:
         if trigger not in _TRIGGERS or not isinstance(origin_id, str) or not origin_id:
@@ -642,6 +678,39 @@ class ShadowCheckpoints:
     def get(self, checkpoint_id: str) -> WorkspaceCheckpoint:
         self._verify_repository()
         return self._checkpoint(checkpoint_id)[0]
+
+    def file_contents(
+        self, checkpoint_id: str, files: Mapping[str, tuple[str, int] | None], *, max_bytes: int,
+    ) -> dict[str, bytes | None]:
+        """Read attributed files only after matching their recorded digests and permissions."""
+        self._verify_repository()
+        checkpoint, entries = self._checkpoint(checkpoint_id)
+        exclusions = (*checkpoint.protected, *checkpoint.unsupported)
+        contents: dict[str, bytes | None] = {}
+        for path, expected in files.items():
+            _relative(path)
+            if any(_overlap(path, excluded) for excluded in exclusions):
+                raise CheckpointConflictError(f"path is outside the snapshot: {path!r}")
+            version = entries.get(path)
+            if expected is None and version is None:
+                contents[path] = b""
+                continue
+            if expected is None or version is None or version.permissions != expected[1] or version.mode == "120000":
+                raise CheckpointConflictError(f"snapshot does not match recorded edit: {path!r}")
+            if _OID.fullmatch(version.blob_id) is None:
+                raise CheckpointConflictError(f"snapshot does not match recorded file type: {path!r}")
+            # Verify potentially large blobs without allocating their full contents in the bridge.
+            with tempfile.TemporaryFile() as blob:
+                self._run("--no-replace-objects", "cat-file", "blob", version.blob_id, output=blob.fileno())
+                blob.seek(0)
+                if hashlib.file_digest(blob, "sha256").hexdigest() != expected[0]:
+                    raise CheckpointConflictError(f"snapshot does not match recorded edit: {path!r}")
+                if blob.tell() > max_bytes:
+                    contents[path] = None
+                else:
+                    blob.seek(0)
+                    contents[path] = blob.read(max_bytes)
+        return contents
 
     @contextmanager
     def materialize(self, checkpoint_id: str, *, scratch: Path | None = None) -> Iterator[Path]:

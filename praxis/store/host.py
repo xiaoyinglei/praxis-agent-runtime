@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import os
+import stat
+from pathlib import Path
 from sqlite3 import Connection, Row
 
-from praxis.protocol.host import HostJob, HostJobConflictError, HostJobState, HostOperation
+from praxis.protocol.host import HostJob, HostJobConflictError, HostJobInvalidError, HostJobState, HostOperation
 from praxis.protocol.items import ItemKind
 
 _JOB_COLUMNS = "job_id, request_key, operation, thread_id, workspace, turn_id, state, rejection"
@@ -40,9 +43,43 @@ def list_jobs_tx(
     return tuple(_to_job(row) for row in rows)
 
 
+def _location_stat(path: Path, *, directory: bool) -> os.stat_result:
+    label = "workspace" if directory else "database"
+    try:
+        info = path.stat(follow_symlinks=False)
+    except OSError as exc:
+        raise HostJobInvalidError(f"queued {label} is unavailable") from exc
+    if not (stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode)):
+        raise HostJobInvalidError(f"queued {label} has changed type")
+    return info
+
+
+def _identity(info: os.stat_result) -> str:
+    return f"{info.st_dev}:{info.st_ino}"
+
+
+def check_job_location_tx(conn: Connection, job: HostJob, db_path: Path) -> os.stat_result:
+    root = _location_stat(Path(job.workspace), directory=True)
+    row = conn.execute(
+        "SELECT workspace_identity, database_identity FROM host_job_locations WHERE job_id = ?",
+        (job.job_id,),
+    ).fetchone()
+    if row is None:
+        # Older resume requests still have a Turn binding checked by the caller.
+        if job.operation == "resume":
+            return root
+        raise HostJobInvalidError("legacy start has no workspace identity, submit a new request")
+    if row[0] != _identity(root):
+        raise HostJobInvalidError("queued workspace has been replaced")
+    if row[1] != _identity(_location_stat(db_path, directory=False)):
+        raise HostJobInvalidError("queued database has been replaced")
+    return root
+
+
 def enqueue_job_tx(
     conn: Connection,
     *,
+    db_path: Path,
     request_key: str,
     operation: HostOperation,
     thread_id: str,
@@ -51,11 +88,17 @@ def enqueue_job_tx(
     payload: str,
     payload_hash: str,
 ) -> HostJob:
+    workspace_id = _identity(_location_stat(Path(workspace), directory=True))
+    database_id = _identity(_location_stat(db_path, directory=False))
     row = conn.execute(
         "INSERT INTO host_jobs (request_key, operation, thread_id, workspace, turn_id, payload,"
         f" payload_hash, state) VALUES (?, ?, ?, ?, ?, ?, ?, 'queued') RETURNING {_JOB_COLUMNS}",
         (request_key, operation, thread_id, workspace, turn_id, payload, payload_hash),
     ).fetchone()
+    conn.execute(
+        "INSERT INTO host_job_locations(job_id, workspace_identity, database_identity) VALUES (?, ?, ?)",
+        (row["job_id"], workspace_id, database_id),
+    )
     return _to_job(row)
 
 

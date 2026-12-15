@@ -97,6 +97,9 @@ CREATE TABLE IF NOT EXISTS host_jobs(
   state TEXT NOT NULL CHECK(state IN ('queued', 'accepted', 'finished', 'rejected')),
   rejection TEXT);
 CREATE INDEX IF NOT EXISTS host_jobs_state_order ON host_jobs(state, job_id);
+CREATE TABLE IF NOT EXISTS host_job_locations(
+  job_id INTEGER PRIMARY KEY REFERENCES host_jobs(job_id),
+  workspace_identity TEXT NOT NULL, database_identity TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS host_jobs_executed_turn
   ON host_jobs(turn_id) WHERE state IN ('accepted', 'finished');
 CREATE INDEX IF NOT EXISTS host_paused_turn_order ON turns(turn_id) WHERE status = 'paused';
@@ -289,6 +292,15 @@ def read_thread_items_tx(
         sql += " LIMIT ?"
         params.append(limit)
     return [item_from_row(row) for row in conn.execute(sql, params)]
+
+
+def read_receipt_turn_tx(conn: sqlite3.Connection, thread_id: str, item_id: str) -> list[Item]:
+    """Load the receipt's declaration and dispatch history, scoped to its owning Turn."""
+    row = conn.execute(
+        "SELECT turn_id FROM items WHERE item_id = ? AND thread_id = ? AND kind = 'tool_result'",
+        (item_id, thread_id),
+    ).fetchone()
+    return read_turn_items_tx(conn, row[0]) if row and row[0] is not None else []
 
 
 def read_items_at_sequences_tx(conn: sqlite3.Connection, thread_id: str, sequences: Sequence[int]) -> list[Item]:

@@ -25,6 +25,12 @@ _MEDIA_BY_SUFFIX = {
     ".csv": "text/csv",
     ".tsv": "text/tab-separated-values",
     ".json": "application/json",
+    # Desktop imports carry extracted text under the original filename.
+    ".xlsx": "text/tab-separated-values",
+    ".xlsm": "text/tab-separated-values",
+    ".docx": "text/plain",
+    ".pdf": "text/plain",
+    **dict.fromkeys((".png", ".jpg", ".jpeg", ".heic", ".heif", ".webp", ".tiff", ".tif"), "text/plain"),
 }
 _DIGEST = re.compile(r"[0-9a-f]{64}")
 _FIELDS = frozenset({"digest", "name", "media_type", "size"})
@@ -42,7 +48,7 @@ def _media_type(name: str) -> str:
     media = _MEDIA_BY_SUFFIX.get(PurePath(name).suffix.lower())
     if media is None:
         formats = ", ".join(_MEDIA_BY_SUFFIX)
-        raise ValueError(f"unsupported attachment type for {name!r}. Supported UTF-8 formats are {formats}")
+        raise ValueError(f"unsupported attachment type for {name!r}. Supported filenames: {formats}")
     return media
 
 

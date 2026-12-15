@@ -243,7 +243,7 @@ class OllamaAdapter:
         if not req.serialized_json:
             raise ValueError("ollama stream requires a request built by build_request")
         usage = Usage(0, 0, source="estimated")
-        finish_reason = "stop"
+        finish_reason = ""  # A usable answer requires an explicit done frame.
         saw_frame = False
         tool_index = 0
         async with self._client.stream(

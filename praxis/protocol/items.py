@@ -47,6 +47,10 @@ class ItemKind(StrEnum):
     COMPLETION_FEEDBACK = "completion_feedback"
     CHAT_DRAFT = "chat_draft"
     WORKSPACE_BUNDLE = "workspace_bundle"
+    TURN_REVIEW = "turn_review"
+    WRITE_STARTED = "write_started"
+    WRITE_PREPARED = "write_prepared"
+    WRITE_RESTORE = "write_restore"
 
 
 @dataclass(frozen=True, slots=True)

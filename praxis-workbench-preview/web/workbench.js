@@ -181,6 +181,7 @@ function renderHeader(thread) {
   const workspace = workspaceFor(thread);
   $("path").innerHTML = icon("folder") + `<span>${html(workspace.directory)}</span><span class="path-sep">/</span><span>${html(workspace.note)}</span>`;
   $("title").textContent = thread.title;
+  $("title").title = thread.title;
   $("status").innerHTML = statusMarkup(thread);
   $("branch").innerHTML = workspace.branch ? icon("branch") + html(workspace.branch) : "";
   $("inspector-toggle").hidden = thread.inspector;
@@ -214,10 +215,16 @@ function renderEvent(item, thread) {
   if (LIVE && item.raw && !["message", "stream"].includes(item.type)) return renderRuntimeItem(item, thread);
   if (item.type === "message" || item.type === "stream") {
     const user = item.role === "user";
+    const attachments = user ? item.raw?.payload.attachments : null;
+    const files = attachments?.length
+      ? `<div class="message-attachments">${attachments.map(({name}) => `<span>${html(name)}</span>`).join("")}</div>`
+      : "";
     const body = item.type === "stream"
       ? `<div class="assistant-message"><span class="live-copy"></span></div>`
-      : user ? `<div class="user-message">${html(item.text)}</div>`
-        : `<div class="assistant-message">${LIVE ? liveMessageBody(item.text, item.id) : item.text.split("\n\n").map(paragraph => `<p>${html(paragraph)}</p>`).join("")}</div>`;
+      : user ? `<div class="user-message">${html(item.text)}${files}</div>`
+        : item.raw?.payload.content_html
+          ? `<div class="assistant-message markdown-body">${item.raw.payload.content_html}</div>`
+          : `<div class="assistant-message">${LIVE ? liveMessageBody(item.text, item.id) : item.text.split("\n\n").map(paragraph => `<p>${html(paragraph)}</p>`).join("")}</div>`;
     return `<div class="message-head"><span class="avatar ${user ? "" : "agent"}">${user ? "你" : icon("mark")}</span><span>${user ? "你" : "Praxis"}</span><time>${html(item.time)}</time></div>${body}${item.code ? codebox("Python", item.code, thread.id + "-" + item.id) : ""}`;
   }
   if (item.type === "evidence") {
@@ -269,7 +276,16 @@ function updateEvent(node, item, thread) {
     node.innerHTML = renderEvent(item, thread);
   }
   if (item.type === "stream") node.querySelector(".live-copy").textContent = item.text;
+  decorateMarkdownCode(node);
   node.dataset.revision = revision;
+}
+function decorateMarkdownCode(node) {
+  node.querySelectorAll(".markdown-body pre > code").forEach((code, index) => {
+    const id = node.id + "-markdown-" + index;
+    const wrapper = document.createElement("div");
+    wrapper.innerHTML = codebox(code.className.replace(/^language-/u, "") || "代码", code.textContent, id);
+    code.parentElement.replaceWith(wrapper.firstElementChild);
+  });
 }
 function renderTimeline(thread, {reset = false, countUnread = false} = {}) {
   if (reset) timeline.replaceChildren();
@@ -402,6 +418,7 @@ function renderPanel(thread) {
   if (!thread.inspector) return;
   const tabs = $("tabs");
   const panel = $("panel");
+  $("inspector").classList.toggle("review-wide", LIVE && thread.view === "changes");
   tabs.innerHTML = reviewTabs.map(([view, text]) =>
     `<button class="tab" id="tab-${view}" role="tab" aria-controls="panel" aria-selected="${thread.view === view}" tabindex="${thread.view === view ? "0" : "-1"}" data-tab="${view}">${text}</button>`).join("");
   panel.setAttribute("aria-labelledby", "tab-" + thread.view);
@@ -416,15 +433,16 @@ function renderComposer(thread) {
   $("scenario").disabled = pending;
   $("send").disabled = pending || !draft.value.trim();
   $("stop").hidden = thread.stage !== "running";
-  const automaticNote = LIVE
-    ? ("规则允许的操作直接执行。Flash 自动审查" +
-      (window.praxisFlashReviewEnabled ? "已开启，符合条件时才会代审。" : "已关闭，可在设置中开启。"))
-    : "规则允许的操作自动继续，其余仍可请求审批。";
+  const idleNote = {
+    manual: "编辑工作区外的文件或使用互联网时先请求批准。",
+    auto: "规则允许的操作直接执行，需要确认的操作会请求批准。",
+    full: "文件与联网工具直接执行，仍受 macOS 和已配置规则约束。",
+  }[thread.mode];
   $("composer-note").textContent = ({
     running: "本轮正在执行，草稿可继续编辑。",
     waiting: "处理本轮请求后，可以发送草稿。",
     interrupted: "恢复未完成轮次后，可以发送草稿。"
-  })[thread.stage] ?? (thread.mode === "auto" ? automaticNote : "修改操作会在原请求上向你确认。");
+  })[thread.stage] ?? idleNote;
   if (LIVE) updateLiveComposer(thread);
 }
 window.workbenchFlashReviewChanged = enabled => {
@@ -440,7 +458,8 @@ window.workbenchFlashReviewChanged = enabled => {
 function focusID(node) {
   if (!node || !node.matches("button")) return null;
   if (node.id) return "#" + CSS.escape(node.id);
-  const attributes = ["workspace", "thread", "tab", "detail", "source", "request", "decision", "recover", "locate", "copy", "back", "stop"];
+  const attributes = ["workspace", "thread", "tab", "detail", "source", "request", "decision", "recover",
+    "locate", "copy", "back", "stop", "diff-scope", "review-turn", "refresh-diff", "revise-hunk", "file-index"];
   const identity = attributes.filter(key => node.hasAttribute("data-" + key))
     .map(key => `[data-${key}="${CSS.escape(node.getAttribute("data-" + key))}"]`).join("");
   if (!identity) return null;
@@ -519,7 +538,9 @@ function selectTab(view, focusTab = false) {
   thread.inspector = true;
   thread.view = view;
   thread.detail = null;
-  if (LIVE && view === "changes" && !thread.diff) void loadLiveDiff(thread);
+  if (LIVE && view === "changes" &&
+      (thread.diffScope === "workspace" ? !thread.diff :
+        thread.turnReview?.turn !== (thread.selectedReviewTurn ?? thread.reviewTurn))) void loadLiveDiff(thread);
   paint({panelTop: true});
   if (focusTab) $("tab-" + view)?.focus({preventScroll: true});
   save();
@@ -684,6 +705,7 @@ document.addEventListener("selectionchange", () => {
       if (item) {
         captureAnchor(thread);
         node.innerHTML = renderEvent(item, thread);
+        decorateMarkdownCode(node);
         restoreAnchor(thread);
       }
       delete node.dataset.pendingFormat;

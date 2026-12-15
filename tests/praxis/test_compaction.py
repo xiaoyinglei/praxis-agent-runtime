@@ -373,6 +373,29 @@ def test_compaction_keeps_unsent_history_and_active_user_input(store: Store) -> 
     assert {huge.seq, active.seq} <= retained
 
 
+@pytest.mark.parametrize("code", [0, 7])
+def test_elided_command_preserves_exit_status_and_evidence_sequence(store: Store, code: int) -> None:
+    items = _seed(store, [
+        ItemEntry(ItemKind.MODEL_RESPONSE, {"tool_calls": [{
+            "call_id": "test", "name": "bash", "arguments": {"command": "run-checks"},
+        }]}),
+        ItemEntry(ItemKind.TOOL_RESULT, {
+            "call_id": "test", "tool_name": "bash", "status": "ok",
+            "metadata": {"exit_code": code, "timed_out": False, "private": "do-not-copy"},
+            "content": [{"type": "text", "data": {"text": LONG_BODY}}],
+        }),
+    ])
+    adapter = _summary_adapter()
+    result = asyncio.run(maybe_compact(
+        store=store, adapter=adapter, thread_id=THREAD, turn_id=TURN, items=items,
+        limit_tokens=1, keep_tail_items=0, measure_tokens=_measure,
+    ))
+    assert result and result.compacted and adapter.last_request
+    prompt = adapter.last_request.messages[0].content
+    assert f"exit_code={code}" in prompt and f"seq:{items[-1].seq}" in prompt
+    assert "do-not-copy" not in prompt and LONG_BODY not in prompt
+
+
 def test_summary_input_keeps_exact_target_and_matching_tool_result_id(store: Store) -> None:
     items = _seed(store, [
         ItemEntry(ItemKind.MODEL_RESPONSE, {"tool_calls": [{
@@ -427,10 +450,14 @@ def test_compaction_of_intervening_turn_keeps_late_receipt_paired(store: Store) 
     assert result is not None and result.compacted
     window = build_context(store.read_items(THREAD), active_turn_id=TURN)
     assert {declaration.seq, receipt.seq} <= {item.seq for item in window}
-    assert [(msg.tool_call_id, msg.content) for msg in to_messages(window) if msg.role == "tool"] == [("late", "late evidence")]
+    assert [(msg.tool_call_id, msg.content) for msg in to_messages(window) if msg.role == "tool"] == [
+        ("late", "late evidence"),
+    ]
 
 
-def test_window_reads_retained_rows_and_concurrent_suffix_after_reopen(store: Store, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_window_reads_retained_rows_and_concurrent_suffix_after_reopen(
+    store: Store, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from praxis.store import log
 
     store.ensure_thread(THREAD)
@@ -737,6 +764,17 @@ def test_model_exception_returns_none_and_writes_nothing(
     assert any("compaction" in record.message.lower() for record in caplog.records)
 
 
+@pytest.mark.parametrize("reason", ["length", "content_filter", "", "tool_calls"])
+def test_incomplete_summary_never_replaces_history(store: Store, reason: str) -> None:
+    before = _seed(store, _basic_history())
+    adapter = ScriptedAdapter([ModelResponse("partial", (), Usage(4, 1), reason)])
+    assert asyncio.run(maybe_compact(
+        store=store, adapter=adapter, thread_id=THREAD, turn_id=TURN, items=before,
+        limit_tokens=10, keep_tail_items=2, measure_tokens=_measure,
+    )) is None
+    assert store.read_items(THREAD) == before
+
+
 def test_empty_summary_returns_none_and_writes_nothing(store: Store, bus: EventBus) -> None:
     before = _seed(store, _basic_history())
 
@@ -808,7 +846,9 @@ def test_resume_projects_latest_saved_plan_after_its_tool_window_is_compacted(st
     deps = _turn_deps(store, bus, workspace, adapter, compact_limit_tokens=None)
     assert asyncio.run(run_turn(deps, TurnState(TURN, THREAD))).status is TurnStatus.COMPLETED
     assert adapter.last_request is not None
-    assert [message.content for message in adapter.last_request.messages if "recorded task plan" in message.content] == [
+    assert [
+        message.content for message in adapter.last_request.messages if "recorded task plan" in message.content
+    ] == [
         "[Latest recorded task plan for this Turn; advisory, verify against current tool evidence]\n"
         "- source (completed): Read evidence once\n- delivery (pending): Validate project files"
     ]
@@ -984,3 +1024,172 @@ def test_compacted_lookup_matches_original_argument_without_matching_plan_prose(
     ])
     assert find_compacted_evidence(store, artifacts, THREAD, "previous", "evidence.txt") == (digest, 3, body)
     assert find_compacted_evidence(store, artifacts, THREAD, "other-turn", "evidence.txt") is None
+
+
+def test_concurrent_receipt_invalidates_summary_but_preserves_live_log(store: Store) -> None:
+    original = _seed(store, _basic_history())
+
+    class LateReceipt(ScriptedAdapter):
+        async def complete(self, req: WireRequest) -> ModelResponse:
+            store.append_items(THREAD, "previous", [ItemEntry(ItemKind.TOOL_RESULT, {
+                "call_id": "c1", "window_seq": 2, "tool_name": "bash", "status": "error",
+            })])
+            return await super().complete(req)
+
+    outcome = asyncio.run(maybe_compact(
+        store=store, adapter=LateReceipt([_response("old receipt")]), thread_id=THREAD,
+        turn_id=TURN, items=original, limit_tokens=10, keep_tail_items=2, measure_tokens=_measure,
+    ))
+    assert outcome is None or not outcome.compacted
+    assert [i.kind for i in store.read_items(THREAD)[len(original):]] == [ItemKind.TOOL_RESULT]
+
+
+def test_reopened_window_orders_retained_plan_before_new_instructions_and_live_tools(store, bus, workspace):
+    store.ensure_thread(THREAD)
+    create_turn(store, turn_id=TURN, thread_id=THREAD, binding={})
+    store.append_items(THREAD, TURN, [
+        ItemEntry(ItemKind.USER_MESSAGE, {"text": "Edit one module"}),
+        ItemEntry(ItemKind.MODEL_RESPONSE, {"tool_calls": [{"call_id": "p", "name": "update_plan", "arguments": {}}]}),
+        ItemEntry(ItemKind.TOOL_RESULT, {
+            "call_id": "p", "window_seq": 2, "tool_name": "update_plan", "status": "ok",
+            "metadata": {"revision": 1, "plan": [{"step_id": "do", "step": "First draft", "status": "in_progress"}]},
+        }),
+        ItemEntry(ItemKind.STEERING, {"text": "Keep both exports"}),
+        ItemEntry(ItemKind.MODEL_RESPONSE, {"tool_calls": [{"call_id": "r", "name": "read", "arguments": {}}]}),
+        ItemEntry(ItemKind.TOOL_RESULT, {"call_id": "r", "window_seq": 5, "tool_name": "read", "status": "ok",
+                                        "content": [{"type": "text", "data": {"text": "Fresh source"}}]}),
+    ])
+    assert asyncio.run(maybe_compact(
+        store=store, adapter=_summary_adapter(), thread_id=THREAD, turn_id=TURN, items=store.read_items(THREAD),
+        limit_tokens=1, keep_tail_items=2, measure_tokens=_measure,
+    )).compacted
+    adapter = ScriptedAdapter([_response("done")])
+    deps = _turn_deps(store, bus, workspace, adapter, compact_limit_tokens=None)
+    assert asyncio.run(run_turn(deps, TurnState(TURN, THREAD))).status is TurnStatus.COMPLETED
+    messages = adapter.last_request.messages
+    assert [m.role for m in messages[-3:]] == ["user", "assistant", "tool"]
+    assert messages[-3].content == "Keep both exports"
+    assert messages[-1].content == "Fresh source"
+    assert sum("First draft" in m.content for m in messages[:-3]) == 1
+
+
+def test_repeated_compaction_carries_effective_file_and_exit_receipts_when_summary_omits_them(store, tmp_path):
+    store.ensure_thread(THREAD)
+    artifacts = ArtifactStore(tmp_path / "archive")
+    store.append_items(THREAD, TURN, [
+        ItemEntry(ItemKind.MODEL_RESPONSE, {"tool_calls": [
+            {"call_id": "w", "name": "write", "arguments": {"content": "PRIVATE", "path": "pkg/code.py"}},
+            {"call_id": "v", "name": "bash", "arguments": {"command": "PRIVATE"}},
+        ]}),
+        ItemEntry(ItemKind.TOOL_RESULT, {"call_id": "w", "tool_name": "write", "status": "ok",
+                                        "metadata": {"file_changes": [{"path": "pkg/code.py"}]}}),
+        ItemEntry(ItemKind.TOOL_RESULT, {"call_id": "v", "tool_name": "bash", "status": "outcome_unknown",
+                                        "metadata": {"exit_code": 0}}),
+        ItemEntry(ItemKind.TOOL_RESULT, {"call_id": "v", "tool_name": "bash", "status": "ok",
+                                        "metadata": {"exit_code": 7, "private": "PRIVATE"}}),
+    ])
+    for _ in range(2):
+        store.append_items(THREAD, TURN, [ItemEntry(ItemKind.MODEL_RESPONSE, {"content": "another step"})])
+        window, _ = store.snapshot(lambda conn: ContextWindow(THREAD).advance(conn, TURN))
+        outcome = asyncio.run(maybe_compact(
+            store=store, adapter=_summary_adapter("some work"), thread_id=THREAD, turn_id=TURN,
+            items=window, limit_tokens=1, keep_tail_items=0, artifacts=artifacts, measure_tokens=_measure,
+        ))
+        assert outcome and outcome.compacted
+    reopened, _ = store.snapshot(lambda conn: ContextWindow(THREAD).advance(conn, TURN))
+    text = "\n".join(m.content for m in to_messages(reopened))
+    assert "seq:2" in text and "pkg/code.py" in text and "seq:4" in text and "exit_code=7" in text
+    assert "seq:3" not in text and "exit_code=0" not in text and "PRIVATE" not in text
+    assert find_compacted_evidence(store, artifacts, THREAD, TURN, "seq:4")[1] == 4
+    assert find_compacted_evidence(store, artifacts, THREAD, TURN, "seq:3") is None
+
+
+def test_receipt_hints_bound_replayed_data_and_exclude_other_turns(store, tmp_path):
+    store.ensure_thread(THREAD)
+    for turn_id in ("previous", TURN):
+        pairs = []
+        for index in range(18):
+            pairs.extend([
+                ItemEntry(ItemKind.MODEL_RESPONSE, {"tool_calls": [
+                    {"call_id": str(index), "name": "write", "arguments": {}},
+                ]}),
+                ItemEntry(ItemKind.TOOL_RESULT, {
+                    "call_id": str(index), "tool_name": "write", "status": "ok",
+                    "metadata": {"file_changes": [{"path": f"{turn_id}/{index}/" + "z" * 500}]},
+                }),
+            ])
+        store.append_items(THREAD, turn_id, pairs)
+    outcome = asyncio.run(maybe_compact(
+        store=store, adapter=_summary_adapter(), thread_id=THREAD, turn_id=TURN, items=store.read_items(THREAD),
+        limit_tokens=1, keep_tail_items=0, artifacts=ArtifactStore(tmp_path / "archive"), measure_tokens=_measure,
+    ))
+    assert outcome and outcome.compacted
+    notes = store.read_items(THREAD)[-2].payload["receipt_notes"]
+    assert 0 < len(notes) < 18 and "72" in notes
+    assert all("previous/" not in note and len(note) < 500 for note in notes.values())
+
+
+def test_summary_uses_goal_as_background_and_keeps_steering_private_to_the_turn(store):
+    store.ensure_thread(THREAD)
+    goal, _, steer = store.append_items(THREAD, TURN, [
+        ItemEntry(ItemKind.USER_MESSAGE, {"text": "Extend the existing format"}),
+        ItemEntry(ItemKind.MODEL_RESPONSE, {"content": "The original specification is available"}),
+        ItemEntry(ItemKind.STEERING, {"text": "Preserve the optional header"}),
+    ])
+    adapter = _summary_adapter()
+    outcome = asyncio.run(maybe_compact(
+        store=store, adapter=adapter, thread_id=THREAD, turn_id=TURN, items=store.read_items(THREAD),
+        limit_tokens=1, keep_tail_items=0, measure_tokens=_measure,
+    ))
+    assert outcome and outcome.compacted
+    prompt = adapter.last_request.messages[0].content
+    assert "Extend the existing format" in prompt and "Preserve the optional header" not in prompt
+    assert "The original specification" in prompt
+    assert store.read_items(THREAD)[-1].payload["covered_seqs"] == (2,)
+    live = build_context(store.read_items(THREAD), active_turn_id=TURN)
+    assert {goal.item_id, steer.item_id} <= {item.item_id for item in live}
+
+
+@pytest.mark.parametrize("tail_size", [2, 3])
+def test_compaction_carries_late_summary_before_more_recent_reads(store, tmp_path, tail_size):
+    store.ensure_thread(THREAD)
+    store.append_items(THREAD, TURN, [
+        ItemEntry(ItemKind.USER_MESSAGE, {"text": "Keep both exports"}),
+        ItemEntry(ItemKind.MODEL_RESPONSE, {"tool_calls": [
+            {"call_id": "w", "name": "write", "arguments": {"path": "api.py"}},
+        ]}),
+        ItemEntry(ItemKind.TOOL_RESULT, {"call_id": "w", "tool_name": "write", "status": "ok",
+                                        "metadata": {"file_changes": [{"path": "api.py"}]}}),
+    ])
+    for name in ("earlier", "latest"):
+        store.append_items(THREAD, TURN, [
+            ItemEntry(ItemKind.MODEL_RESPONSE, {"tool_calls": [
+                {"call_id": name, "name": "read", "arguments": {"path": name}},
+            ]}),
+            ItemEntry(ItemKind.TOOL_RESULT, {"call_id": name, "tool_name": "read", "status": "ok",
+                                            "content": [{"type": "text", "data": {"text": name}}]}),
+        ])
+    artifacts = ArtifactStore(tmp_path / "receipts")
+
+    def compact(tail, text):
+        window, _ = store.snapshot(lambda conn: ContextWindow(THREAD).advance(conn, TURN))
+        adapter = _summary_adapter(text)
+        result = asyncio.run(maybe_compact(
+            store=store, adapter=adapter, thread_id=THREAD, turn_id=TURN, items=window, limit_tokens=1,
+            keep_tail_items=tail, measure_tokens=_measure, artifacts=artifacts,
+        ))
+        assert result and result.compacted
+        return adapter.last_request.messages[0].content
+
+    compact(4, "Both exports were implemented")
+    prompt = compact(tail_size, "Read one more file")
+    assert "Both exports were implemented" in prompt and "tool[earlier]" in prompt
+    assert "tool[latest]" not in prompt
+    assert store.read_items(THREAD)[-1].payload["covered_seqs"] == (4, 5, 8)
+    reopened, _ = store.snapshot(lambda conn: ContextWindow(THREAD).advance(conn, TURN))
+    summary, = [item for item in reopened if item.kind == ItemKind.SUMMARY]
+    assert (summary.payload["covered_from"], summary.payload["covered_to"]) == (2, 5)
+    assert "api.py" in summary.payload["receipt_notes"]["3"]
+    messages = to_messages(reopened)
+    assert [m.role for m in messages] == ["user", "user", "assistant", "tool"]
+    assert messages[-1].tool_call_id == "latest" and messages[-1].content == "latest"

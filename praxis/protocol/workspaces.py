@@ -162,10 +162,19 @@ class WorkspaceFileVersion:
 class WorkspaceCheckpoint:
     checkpoint_id: str
     tree: str
-    trigger: Literal["pre_write", "rewind_anchor", "verification"]
+    trigger: Literal["pre_write", "rewind_anchor", "verification", "turn_review"]
     origin_id: str
     protected: tuple[str, ...]
     unsupported: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class TurnReviewFile:
+    path: str
+    before: bytes | None
+    after: bytes | None
+    before_mode: int | None
+    after_mode: int | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -214,10 +223,17 @@ class WorkspaceCheckpoints(Protocol):
     """Private Git storage for one workspace. Mutations receive its write lease."""
 
     def snapshot(
-        self, workspace_fd: int, *, trigger: Literal["pre_write", "rewind_anchor", "verification"], origin_id: str,
+        self, workspace_fd: int, *, trigger: Literal["pre_write", "rewind_anchor", "verification", "turn_review"],
+        origin_id: str,
     ) -> WorkspaceCheckpoint: ...
 
     def get(self, checkpoint_id: str) -> WorkspaceCheckpoint: ...
+
+    def matches_verification(self, tree: str, *, checkpoint_id: str | None) -> bool: ...
+
+    def file_contents(
+        self, checkpoint_id: str, files: Mapping[str, tuple[str, int] | None], *, max_bytes: int,
+    ) -> dict[str, bytes | None]: ...
 
     def materialize(self, checkpoint_id: str, *, scratch: Path | None = None) -> AbstractContextManager[Path]: ...
 

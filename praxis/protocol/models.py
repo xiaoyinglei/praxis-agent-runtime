@@ -196,6 +196,32 @@ class ModelResponse:
     usage: Usage
     finish_reason: str
     reasoning: str = ""
+    invalid_calls: int = 0
+
+    @property
+    def termination(self) -> str:
+        return response_termination(self.finish_reason, self.content, self.tool_calls, self.invalid_calls)
+
+
+def response_termination(
+    reason: str, content: str, calls: Sequence[ModelToolCall], invalid_calls: int = 0,
+) -> str:
+    """Classify one complete window before either dispatch or answer promotion."""
+    if reason == "length":
+        return "model_output_truncated"
+    if reason == "content_filter":
+        return "model_content_filtered"
+    if reason not in ("stop", "tool_calls"):
+        return "model_stream_incomplete"
+    if invalid_calls or (reason == "tool_calls" and not calls):
+        return "invalid_tool_calls"
+    if calls:
+        if any(not call.call_id.strip() or not call.name.strip() for call in calls):
+            return "invalid_tool_calls"
+        if len({call.call_id for call in calls}) != len(calls):
+            return "duplicate_tool_call_id"
+        return "tools"
+    return "answer" if content.strip() else "empty_model_response"
 
 
 def usage_payload(usage: Usage) -> dict[str, JsonValue]:
@@ -358,6 +384,7 @@ def assemble_model_events(events: Sequence[ModelEvent]) -> ModelResponse:
         usage=usage,
         finish_reason=finish_reason,
         reasoning="".join(reasoning_parts),
+        invalid_calls=dropped + dropped_without_id,
     )
 
 

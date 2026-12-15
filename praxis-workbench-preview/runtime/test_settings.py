@@ -7,6 +7,77 @@ import pytest
 from bridge import Bridge
 
 from praxis.interfaces.sdk import ModelConfigStore
+from praxis.protocol.items import ItemKind
+from praxis.store.log import ItemEntry, Store
+from praxis.store.turns import create_turn
+
+
+def test_workspace_usage_counts_recent_model_receipts_without_creating_a_database(tmp_path):
+    bridge = Bridge(None)
+    request = {"op": "workspace-usage", "workspace": str(tmp_path)}
+    try:
+        empty = asyncio.run(bridge.handle(request))
+        assert empty["recorded_calls"] == 0
+        folder = tmp_path / ".praxis"
+        assert not folder.exists()
+        folder.mkdir()
+        with closing(Store(folder / "praxis.sqlite")) as store:
+            for turn, model in [("normal", "local"), ("fixture", "scripted")]:
+                create_turn(store, turn_id=turn, thread_id="usage", binding={"model": model})
+            provider = {"input_tokens": 120, "output_tokens": 18, "source": "provider"}
+            estimate = {"input_tokens": 40, "output_tokens": 9, "source": "estimated"}
+            store.append_items("usage", "normal", [
+                ItemEntry(ItemKind.MODEL_RESPONSE, {"content": "fixture private content", "usage": provider}),
+                ItemEntry(ItemKind.SUMMARY, {"usage": estimate}),
+                ItemEntry(ItemKind.APPROVAL_REVIEW, {"phase": "started", "usage": provider}),
+                ItemEntry(ItemKind.APPROVAL_REVIEW, {"phase": "finished", "model": "review"}),
+                ItemEntry(ItemKind.MODEL_RESPONSE, {"usage": "unknown"}),
+                ItemEntry(ItemKind.MODEL_RESPONSE, {"usage": provider, "old": True}),
+            ])
+            store.append_items("usage", "fixture", [ItemEntry(ItemKind.MODEL_RESPONSE, {"usage": provider})])
+            store.transact(lambda conn: conn.execute(
+                "UPDATE items SET created_at = 1 WHERE json_extract(payload, '$.old') = 1"
+            ))
+        assert asyncio.run(bridge.handle(request)) == {
+            "days": 30, "input_tokens": 160, "output_tokens": 27,
+            "recorded_calls": 2, "estimated_calls": 1, "unreported_calls": 2,
+        }
+    finally:
+        bridge.temporary_config.cleanup()
+
+
+def test_task_permissions_preserve_existing_rules_and_are_read_by_praxis(tmp_path):
+    from praxis.interfaces.sdk import resolve_declared_policy
+    from praxis.protocol.policy import network_decision, path_access, resolve_policy, tool_decision
+
+    bridge = Bridge(None)
+    request = {"workspace": str(tmp_path)}
+    try:
+        initial = asyncio.run(bridge.handle({**request, "op": "task-permissions"}))
+        assert (initial["profile"], initial["network"], initial["search"]) == ("workspace", True, True)
+        folder = tmp_path / ".praxis"
+        folder.mkdir()
+        (folder / "permissions.json").write_text(json.dumps({
+            "network": {"denied_domains": ["restricted.example"]},
+        }))
+        current = asyncio.run(bridge.handle({**request, "op": "task-permissions"}))
+        asyncio.run(bridge.handle({
+            **request, "op": "task-permissions-save", "revision": current["revision"],
+            "profile": "read-only", "network": False, "search": False,
+        }))
+        policy = resolve_declared_policy(tmp_path, None)
+        resolved = resolve_policy(policy, tmp_path)
+        assert not path_access(resolved, tmp_path / "draft.txt", write=True)
+        assert network_decision(resolved, "https://example.org") == "deny"
+        assert tool_decision(resolved, "web_search") == "deny"
+        assert policy.network.denied_domains == ("restricted.example",)
+        with pytest.raises(ValueError, match="配置已变化"):
+            asyncio.run(bridge.handle({
+                **request, "op": "task-permissions-save", "revision": current["revision"],
+                "profile": "workspace", "network": True, "search": True,
+            }))
+    finally:
+        bridge.temporary_config.cleanup()
 
 
 def test_desktop_model_persists_in_shared_store(tmp_path, monkeypatch):
@@ -20,6 +91,30 @@ def test_desktop_model_persists_in_shared_store(tmp_path, monkeypatch):
     with closing(ModelConfigStore()) as store:
         assert store.default_model() == "local-coder"
         assert store.resolve_spec(None).wire_model_id == "local-coder"
+
+
+def test_task_model_token_defaults_are_persisted_for_runtime(tmp_path, monkeypatch):
+    monkeypatch.setenv("PRAXIS_CONFIG_DIR", str(tmp_path / "config"))
+    bridge = Bridge(None)
+    try:
+        asyncio.run(bridge.handle({
+            "op": "model-save", "provider": "ollama", "model": "local-coder",
+            "base_url": "http://127.0.0.1:11434", "default": True,
+        }))
+        update = {"op": "model-task-save", "model": "local-coder", "context_tokens": 18000, "compact_tokens": 12000}
+        asyncio.run(bridge.handle(update))
+        with closing(ModelConfigStore()) as store:
+            spec = store.resolve_spec(None)
+            assert (spec.context_window_tokens, spec.auto_compact_token_limit) == (18000, 12000)
+        with pytest.raises(ValueError, match="不支持"):
+            asyncio.run(bridge.handle({**update, "speed": "priority"}))
+        with pytest.raises(ValueError, match="预留"):
+            asyncio.run(bridge.handle({**update, "compact_tokens": 18000}))
+        asyncio.run(bridge.handle({**update, "compact_tokens": None}))
+        with closing(ModelConfigStore()) as store:
+            assert store.resolve_spec(None).auto_compact_token_limit is None
+    finally:
+        bridge.temporary_config.cleanup()
 
 
 @pytest.mark.parametrize("op", ["search-save", "search-import"])

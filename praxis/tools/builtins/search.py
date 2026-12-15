@@ -35,7 +35,6 @@ import importlib.metadata
 import json
 import os
 import signal
-import sys
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, cast
@@ -58,7 +57,7 @@ from praxis.protocol.tools import (
 from praxis.tools.builtins.child_env import child_env, scratch_dir_for
 from praxis.tools.builtins.filesystem import PENDING_TOOL_CALL_ID
 from praxis.tools.builtins.paths import bound_workspace_path, workspace_target
-from praxis.tools.builtins.process import await_main_exit, signal_group
+from praxis.tools.builtins.process import await_main_exit, sandbox_python_executable, signal_group
 from praxis.tools.builtins.read_access import permission_declarations
 from praxis.tools.builtins.search_worker import LIMITS
 
@@ -273,7 +272,7 @@ def create_search_text_tool(workspace: Path) -> Tool:
 
         proc = await asyncio.create_subprocess_exec(
             *spec.argv_prefix,
-            sys.executable,
+            sandbox_python_executable(),
             "-I",
             "-B",
             "-c",

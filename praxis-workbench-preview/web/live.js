@@ -1,7 +1,7 @@
 "use strict";
 
 const liveRequests = new Map();
-const livePolling = new Set();
+const livePolling = new Map();
 const liveDrafts = new Map();
 let liveRequestID = 0;
 let modelChoices = [];
@@ -33,7 +33,9 @@ function runtimeRequest(op, thread, fields = {}) {
     }, ["mcp-login", "mcp-reconnect", "model-check", "plugin-install"].includes(op) ? 210000 : 30000);
     liveRequests.set(id, {resolve, reject, timer});
     bridge.postMessage({action: "runtime", request: {
-      id, op, workspace, ...(thread ? {thread: thread.runtimeId, mode: thread.mode === "auto" ? "on-request" : "ask"} : {}),
+      id, op, workspace, ...(thread ? {
+        thread: thread.runtimeId, mode: ({auto: "on-request", full: "bypass"})[thread.mode] || "ask"
+      } : {}),
       ...fields
     }});
   });
@@ -80,6 +82,7 @@ window.workbenchRuntimeStopped = function () {
   }
   liveRequests.clear();
   for (const thread of state.threads) {
+    if (thread.mode === "never") thread.mode = "manual";
     thread.sending = false;
     thread.busy = false;
     thread.temp = null;
@@ -93,7 +96,7 @@ window.workbenchRuntimeStopped = function () {
 
 function liveWindowState() {
   return {...state, threads: state.threads.map(thread => {
-    const {events, turn, plan, review, diff, temp, cursor, hasOlder, busy, sending, loaded,
+    const {events, turn, plan, review, diff, turnReview, turnReviewPending, reviewTurn, temp, cursor, hasOlder, busy, sending, loaded,
       operationError, artifact, modeReview, approvalSubmitting, ...ui} = thread;
     return {...ui, stage: "idle"};
   })};
@@ -119,6 +122,8 @@ function loadModelChoices() {
 
 function bootstrapLive() {
   STATUS.paused = "已暂停";
+  if (state.modeChoice === "never") state.modeChoice = "manual";
+  document.body.classList.add("live-workbench");
   $("window-state").hidden = true;
   $("preview-model-label").hidden = true;
   $("turn-settings").hidden = false;
@@ -133,7 +138,7 @@ function bootstrapLive() {
     <span id="live-progress-phase" class="live-progress-phase" role="status"></span>
     <span id="live-progress-tokens" class="live-progress-tokens mono"></span>
     <time id="live-progress-time" class="live-progress-time mono"></time>
-  </div>`);
+  </div><button id="live-plan-step" class="utility live-plan-step" type="button" data-tab="overview" hidden></button>`);
   document.querySelector(".scenario-label").hidden = true;
   document.querySelectorAll("[data-open-workspace]").forEach(button => { button.hidden = false; });
   for (const thread of state.threads) {
@@ -184,16 +189,14 @@ function showEmptyLive() {
 
 function newLiveThread(workspace, runtimeId) {
   return {...makeThread(workspace.id + "-" + runtimeId, workspace.id, "新会话", clock()),
-    runtimeId, review: [], revision: 0, cursor: 0, loaded: false};
+    runtimeId, mode: state.modeChoice || "auto", inspector: false, review: [], revision: 0, cursor: 0, loaded: false};
 }
 function createLiveThread() {
   const workspace = state.workspaces.find(entry => entry.id === state.workspace);
   if (!workspace) return;
   const thread = newLiveThread(workspace, runtimeID());
-  const current = threadNow();
-  thread.model = current?.model || state.modelChoice;
-  thread.effort = current?.effort || state.effortChoice;
-  thread.mode = current?.mode || state.modeChoice || "manual";
+  thread.model = state.modelChoice;
+  thread.effort = state.effortChoice;
   thread.focus = "editor";
   state.threads.unshift(thread);
   changeThread(thread.id);
@@ -345,9 +348,12 @@ function elapsedText(seconds) {
 }
 
 function liveProgress(thread, now = Date.now()) {
-  if (!thread || !(thread.busy || thread.sending || (thread.temp && !thread.temp.responseSeq))) return null;
+  if (!thread) return null;
   const attempt = thread.temp;
   const turn = thread.turn;
+  if (!(thread.busy || thread.sending || (attempt && !attempt.responseSeq))) {
+    return thread.stage === "waiting" ? {phase: "等待审批", elapsed: turnElapsed(turn, now), waiting: true} : null;
+  }
   const activeTurn = FINAL_TURNS.has(turn?.status) || (attempt?.turn && attempt.turn !== turn?.id) ? null : turn;
   const timing = activeTurn?.reviewing ? {...activeTurn, status: "running"} : activeTurn;
   const elapsed = turnElapsed(timing, now) ?? (attempt ? Math.max(0, Math.floor((now - attempt.started) / 1000)) : null);
@@ -360,7 +366,13 @@ function renderLiveTelemetry(thread) {
   const node = $("live-progress");
   if (!node) return;
   const progress = liveProgress(thread);
+  const step = progress && thread?.plan?.steps?.find(item => item.status === "in_progress");
+  const stepButton = $("live-plan-step");
+  stepButton.hidden = !step;
+  stepButton.textContent = step ? step.step : "";
+  stepButton.title = step ? "查看执行计划" : "";
   node.hidden = !progress;
+  node.classList.toggle("awaiting-approval", Boolean(progress?.waiting));
   const phase = progress?.phase || "";
   const usage = progress?.usage;
   const count = usage ? `${shortTokenCount(usage.input + usage.output)} tokens${usage.source === "estimated" ? " · 估算" : ""}` : "";
@@ -401,11 +413,18 @@ function liveItem(raw) {
 }
 function liveEntries(thread) {
   const hidden = new Set(["chat_draft", "model_budget_claim", "model_budget_dispatch", "model_budget_settled",
-    "approval_review", "approval_decision"]);
-  const entries = thread.events.filter(item => !hidden.has(item.raw.kind) &&
-    (item.raw.kind !== "model_response" || item.text || item.raw.payload.reasoning_present || item.raw.payload.tool_call_count) &&
-    (item.raw.kind !== "model_attempt" || item.raw.payload.outcome === "failed") &&
-    (item.raw.kind !== "turn_status" || !["running", "paused"].includes(item.raw.payload.to)));
+    "approval_review", "approval_decision", "approval_consumed", "turn_review", "operator_request"]);
+  const settled = new Set(thread.events.filter(item => item.raw.kind === "tool_result" &&
+    item.raw.payload.dispatch_item_id).map(item => item.raw.payload.dispatch_item_id));
+  const entries = thread.events.filter(item => {
+    const {kind, payload, id} = item.raw;
+    return !hidden.has(kind) &&
+      (kind !== "model_response" || item.text) &&
+      (kind !== "tool_call" || !settled.has(id) && payload.tool_name !== "update_plan") &&
+      (kind !== "tool_result" || payload.tool_name !== "update_plan" || payload.status !== "ok") &&
+      (kind !== "model_attempt" || payload.outcome === "failed") &&
+      (kind !== "turn_status" || !["running", "paused"].includes(payload.to));
+  });
   if (thread.temp?.text) entries.push(thread.temp);
   return entries;
 }
@@ -462,8 +481,12 @@ function updateLiveState(thread, response, historyOnly = false) {
   if (historyOnly) { thread.hasOlder = response.has_more; return; }
 
   const previousTurn = JSON.stringify(thread.turn);
+  const previousTurnID = thread.turn?.id;
   const previousStage = thread.stage;
   thread.turn = response.turn;
+  if (!thread.loaded || previousTurnID !== response.turn?.id || response.items.length) {
+    thread.reviewTurn = response.review_turn ?? null;
+  }
   if (!thread.loaded || response.items.length) {
     thread.plan = response.plan;
     thread.review = response.review;
@@ -474,6 +497,7 @@ function updateLiveState(thread, response, historyOnly = false) {
   if (!thread.modeReview) {
     if (active?.requested_mode === "ask") thread.mode = "manual";
     if (active?.requested_mode === "on-request") thread.mode = "auto";
+    if (active?.full_access && ["running", "paused", "interrupted"].includes(active.status)) thread.mode = "full";
   }
   thread.stage = thread.sending || response.busy ? "running" : ({
     paused: active?.pending?.length ? "waiting" : "paused", cancelled: "stopped"
@@ -537,22 +561,27 @@ function updateLiveState(thread, response, historyOnly = false) {
     }
     save();
   }
+  if (thread === threadNow() && thread.inspector && thread.view === "changes") {
+    if (thread.diffScope === "workspace" && !thread.diff) void loadLiveDiff(thread);
+    if (thread.diffScope !== "workspace" &&
+        (thread.turnReview?.turn !== (thread.selectedReviewTurn ?? thread.reviewTurn) ||
+          previousStage !== thread.stage && FINAL_TURNS.has(active?.status))) void loadTurnReview(thread);
+  }
 }
 
-async function refreshLiveThread(thread) {
-  if (!thread || livePolling.has(thread.id)) return;
-  livePolling.add(thread.id);
-  try {
-    const savedAnchor = thread.follow ? null : /^item-(\d+)$/.exec(thread.anchor?.id || "");
-    const options = thread.loaded ? {after: thread.cursor} : savedAnchor ? {around: Number(savedAnchor[1])} : {};
-    const response = await runtimeRequest("view", thread, options);
+function refreshLiveThread(thread) {
+  if (!thread) return;
+  if (livePolling.has(thread.id)) return livePolling.get(thread.id);
+  const savedAnchor = thread.follow ? null : /^item-(\d+)$/.exec(thread.anchor?.id || "");
+  const options = thread.loaded ? {after: thread.cursor} : savedAnchor ? {around: Number(savedAnchor[1])} : {};
+  const pending = runtimeRequest("view", thread, options).then(response => {
     updateLiveState(thread, response);
-  } catch (error) {
+  }).catch(error => {
     if (thread.operationError !== error.message && thread === threadNow()) toast(error.message);
     thread.operationError = error.message;
-  } finally {
-    livePolling.delete(thread.id);
-  }
+  }).finally(() => livePolling.delete(thread.id));
+  livePolling.set(thread.id, pending);
+  return pending;
 }
 async function loadOlder(thread) {
   if (!thread.events.length) return;
@@ -603,6 +632,12 @@ function approvalReviewSummary({review, reviewing, current}) {
 }
 function evidenceTitle(raw) {
   const p = raw.payload;
+  if (raw.kind === "tool_result" && p.tool_name === "verify_changes") {
+    const name = p.metadata?.check || "快照检查";
+    const outcome = p.status === "ok" && p.metadata?.exit_code === 0 ? "通过"
+      : p.status === "denied" ? "未执行" : "失败";
+    return `${name} · ${outcome}`;
+  }
   return p.tool_name || raw.kind;
 }
 function approvalEffects(effects) {
@@ -615,6 +650,33 @@ function runtimeLink(raw) {
   const label = evidenceTitle(raw);
   return `<button class="evidence-link" data-detail="runtime" data-source="item-${raw.seq}"><span class="start">${icon(kind)}</span><span>${html(label)} · #${raw.seq}</span><span class="end">${icon("arrow")}</span></button>`;
 }
+function approvalPreview(raw) {
+  const p = raw.payload;
+  const args = p.arguments || {};
+  const [label, value] = ({
+    write: ["将写入的文件内容", args.content],
+    apply_patch: ["请求应用的补丁", args.patch],
+    bash: ["将运行的命令", args.command],
+    run_python: [args.code != null ? "将运行的 Python 代码" : "将运行的脚本", args.code ?? args.script_path],
+    verify_changes: ["将运行的检查命令", p.command_preview],
+  })[p.tool_name] || [];
+  if (typeof value !== "string") return "";
+  return `<details class="approval-preview" open><summary>${label}</summary><pre>${html(value || "（空文件）")}</pre></details>`;
+}
+function approvalTarget(raw, thread) {
+  const p = raw.payload;
+  if (p.tool_name === "verify_changes") {
+    const args = p.arguments || {};
+    const snapshot = args.checkpoint_id;
+    return ["检查", args.check, snapshot && "快照 " + snapshot.slice(0, 10)].filter(Boolean).join(" · ");
+  }
+  const root = workspaceFor(thread)?.path;
+  return [p.tool_name, ...(p.targets || []).map(target => {
+    const value = target.path || target.url || target.host || target.value || "";
+    const prefix = root ? root + "/" : "";
+    return prefix && value.startsWith(prefix) ? value.slice(prefix.length) : value;
+  })].filter(Boolean).join(" · ");
+}
 function renderRuntimeItem(item, thread) {
   const raw = item.raw;
   const p = raw.payload;
@@ -626,20 +688,18 @@ function renderRuntimeItem(item, thread) {
     const source = decision?.payload.source === "model" ? "自动审查" : "人工";
     const canDecide = current && !decision && (!thread.busy || reviewing);
     const disabled = thread.approvalSubmitting === item.seq ? "disabled" : "";
-    const switchMode = thread.turn?.host_owned ? "" : reviewing ? "manual" : thread.mode === "manual" ? "auto" : "";
+    const switchMode = thread.turn?.host_owned || thread.mode === "full" ? "" :
+      reviewing ? "manual" : thread.mode === "manual" ? "auto" : "";
     const retryReview = canDecide && !thread.busy && thread.mode === "auto" && !thread.turn.host_owned &&
       window.praxisFlashReviewEnabled && p.reviewable === true && stoppedByReviewLimit(state.review);
     const retryButton = retryReview ? `<button class="action primary" data-resume ${fields}>继续自动审查</button>` : "";
     const decisionLabel = verdict ? `${source}${verdict === "allow" ? "已允许本次请求" : "已拒绝本次请求"}` : "";
     return `<div class="request"><div class="card-header">${icon("shield")} 工具执行审批 <span class="card-ref">请求 #${item.seq}</span></div>
       <p class="card-copy">${html(approvalEffects(p.effects) || p.reason || "运行权限确认")}</p>
-      <code class="request-line live-request-line">${html(p.tool_name)} ${html((p.targets || []).map(target => {
-        const value = target.path || target.url || target.host || target.value || "";
-        const prefix = workspaceFor(thread).path + "/";
-        return value.startsWith(prefix) ? value.slice(prefix.length) : value;
-      }).filter(Boolean).join(" · "))}</code>
+      <code class="request-line live-request-line">${html(approvalTarget(raw, thread))}</code>
+      ${current ? approvalPreview(raw) : ""}
       ${approvalReviewSummary(state)}
-      <div class="card-actions">${canDecide ? `${retryButton}<button class="action${retryReview ? "" : " primary"}" data-decision="allow" ${fields} ${disabled}>${reviewing ? "人工允许本次" : "仅本次允许"}</button><button class="action" data-decision="deny" ${fields} ${disabled}>拒绝</button>${switchMode ? `<button id="approval-mode-${item.seq}" class="action soft" data-approval-mode="${switchMode}" ${fields} ${disabled}>${reviewing ? "切到人工审批" : "切到按风险审批"}</button>` : ""}` :
+      <div class="card-actions">${canDecide ? `${retryButton}<button class="action${retryReview ? "" : " primary"}" data-decision="allow" ${fields} ${disabled}>${reviewing ? "人工允许本次" : "仅本次允许"}</button><button class="action" data-decision="deny" ${fields} ${disabled}>拒绝</button>${switchMode ? `<button id="approval-mode-${item.seq}" class="action soft" data-approval-mode="${switchMode}" ${fields} ${disabled}>${reviewing ? "切到请求批准" : "切到帮我批准"}</button>` : ""}` :
         verdict ? `<span class="decision">${decisionLabel}</span>` :
           rechecked ? '<span class="decision">已按新模式重新判断</span>' : ""}<button class="action soft" data-detail="runtime" data-source="${item.id}">请求详情 ${icon("arrow")}</button></div></div>`;
   }
@@ -648,18 +708,16 @@ function renderRuntimeItem(item, thread) {
       ? '<button class="action soft" data-open-search-settings>配置网页搜索</button>' : "";
     return `<div class="panel-card live-evidence-row">${runtimeLink(raw)}${setup}</div>`;
   }
-  if (raw.kind === "model_response") {
-    const activity = [p.reasoning_present && "已完成推理", p.tool_call_count > 0 && `准备了 ${p.tool_call_count} 个工具调用`]
-      .filter(Boolean).join(" · ");
-    return `<div class="live-model-step">${icon("mark")} <span>${activity}</span><time>${item.time}</time></div>`;
-  }
   if (raw.kind === "turn_status") {
     const status = p.to;
-    const metrics = `<div id="turn-usage-${item.seq}" class="live-terminal-usage" hidden></div>`;
-    if (status === "completed") return `<div class="result-card"><div class="card-header">${icon("check")} 轮次已完成</div>${metrics}<button class="action" data-tab="changes">审查文件变更</button></div>`;
+    const verification = thread.events.some(row => row.turn === item.turn && row.raw.kind === "operator_request" &&
+      row.raw.payload.tool_calls?.[0]?.name === "verify_changes");
+    const metrics = verification ? "" : `<div id="turn-usage-${item.seq}" class="live-terminal-usage" hidden></div>`;
+    const review = verification ? "" : `<button class="action" data-review-turn="${html(item.turn)}">审查文件变更</button>`;
+    if (status === "completed") return `<div class="result-card"><div class="card-header">${icon("check")} ${verification ? "检查已完成" : "轮次已完成"}</div>${metrics}${review}</div>`;
     if (status === "failed" || status === "interrupted" || status === "cancelled") {
-      const label = {failed: "轮次失败", interrupted: "执行已中断", cancelled: "执行已取消"}[status];
-      return `<div class="failure-card"><div class="card-header">${icon("alert")} ${label}</div><p class="card-copy">${html(p.reason || "")}</p>${metrics}</div>`;
+      const label = {failed: verification ? "检查失败" : "轮次失败", interrupted: "执行已中断", cancelled: "执行已取消"}[status];
+      return `<div class="failure-card"><div class="card-header">${icon("alert")} ${label}</div><p class="card-copy">${html(p.reason || "")}</p>${metrics}${status !== "interrupted" ? review : ""}</div>`;
     }
   }
   if (raw.kind === "approval_decision") return "";
@@ -783,52 +841,114 @@ function livePanel(thread) {
     .map(raw => raw.kind === "approval_request"
       ? `<button class="evidence-link" data-detail="runtime" data-source="item-${raw.seq}"><span class="start">${icon("shield")}</span><span>审批记录 · #${raw.seq}</span><span class="end">${icon("arrow")}</span></button>`
       : runtimeLink(raw)).join("");
-  return `${currentUsagePanel(thread)}<section class="panel-section">${heading("log", "执行计划", steps.length ? `${complete} / ${steps.length}` : "")}${plan}</section>
+  const turn = thread.turn;
+  const verdict = {pending: "待验证", passed: "通过", failed: "未通过", unknown: "结果未知"}[turn?.verification];
+  const verification = verdict ? `<section class="panel-section">${heading("check", "版本验收", verdict)}
+    <div class="panel-card"><p>${html((turn.verification_checks || []).join("、"))}</p>
+    ${turn.verification_version ? `<p class="mono">${html(turn.verification_version)}</p>` : ""}
+    ${turn.verification_proof_ids?.length ? `<details><summary>查看回执编号</summary><p class="mono">${turn.verification_proof_ids.map(html).join("<br>")}</p></details>` : ""}</div>
+  </section>` : "";
+  return `${currentUsagePanel(thread)}<section class="panel-section">${heading("log", "执行计划", steps.length ? `${complete} / ${steps.length}` : "")}${plan}</section>${verification}
     <section class="panel-section">${heading("stack", "工具与网页证据")}${evidence ? `<div class="panel-card">${evidence}</div>` : '<p class="description">本轮暂无工具结果。</p>'}</section>
     ${totalPanel}`;
 }
 
 function liveChanges(thread) {
-  const diff = thread.diff;
-  const tests = thread.review.filter(item => item.kind === "tool_result" && (
-    item.payload.tool_name === "verify_changes" ||
-    ["bash", "run_python", "manage_command"].includes(item.payload.tool_name)));
-  const rows = diff?.files?.map((file, index) =>
-    `<button class="evidence-link" data-detail="worktree-diff" data-source="${index}" title="${html(file.path)}"><span class="start">${icon("file")}</span><span class="mono">${html(file.path)}</span><span class="end">${icon("arrow")}</span></button>`).join("");
-  return `<section class="panel-section">${heading("file", "当前工作区 Diff", diff?.total ? diff.total + " 个文件" : "")}
-    <p class="description">以 Git HEAD 为基准，包含工作区原有改动。${diff?.head ? " 基点 " + html(diff.head.slice(0, 10)) + "。" : ""}</p>
-    <button class="action" data-refresh-diff>刷新 Diff</button>
-    ${diff?.error ? `<p class="description">${html(diff.error)}</p>` : rows ? `<div class="panel-card live-diff-list">${rows}</div>` : '<p class="description">暂无已读取的文件变更。</p>'}
+  const workspace = thread.diffScope === "workspace";
+  const diff = workspace ? thread.diff : thread.turnReview;
+  const current = thread.selectedReviewTurn ?? thread.reviewTurn;
+  const files = workspace || diff?.turn === current ? diff?.files : null;
+  const checks = workspace || diff?.turn !== current ? [] : (diff?.checks || []);
+  const available = Boolean(diff?.snapshot && !diff.unsupported && diff.turn === current);
+  const blocked = thread.busy || thread.sending || ["running", "waiting", "interrupted", "paused"].includes(thread.stage);
+  const scoped = `<div class="change-scopes" role="group" aria-label="改动范围">
+    <button class="action" aria-pressed="${!workspace}" data-diff-scope="turn">本轮改动</button>
+    <button class="action" aria-pressed="${workspace}" data-diff-scope="workspace">整个工作区</button>
+  </div>`;
+  const rows = files?.map((file, index) =>
+    `<button class="evidence-link" data-detail="${workspace ? "worktree-diff" : "turn-diff-file"}" data-source="${index}" title="${html(file.path)}"><span class="start">${icon("file")}</span><span class="mono">${html(file.path)}</span><span class="end">${icon("arrow")}</span></button>`).join("");
+  return `<section class="panel-section">${scoped}
+    <p class="description">${workspace
+      ? "与 Git HEAD 比较，包含工作区原有改动。"
+      : `仅展示本轮有记录的文件编辑。${diff?.snapshot ? ` 快照 <span class="mono">${html(diff.snapshot.slice(0, 10))}</span>` : ""}`}</p>
+    ${workspace || current ? '<button class="action" data-refresh-diff>重新读取</button>' : ""}
+    ${diff?.error ? `<p class="description" role="status">${html(diff.error)}</p>` : rows ? `<div class="panel-card live-diff-list">${rows}</div>`
+      : `<p class="description">${!workspace && !current ? "本轮结算后可审阅文件。"
+        : diff?.loading || !diff ? "正在读取文件变更…" : "没有可归属的文件变更。"}</p>`}
+    ${!workspace && diff?.partial ? '<p class="description">本轮含命令或外部工具，未归属的文件改动可在整个工作区查看。</p>' : ""}
+    ${!workspace && diff?.unsupported ? '<p class="description">快照存在无法保存的条目，验证不可用。</p>' : ""}
     ${diff?.files?.length < diff?.total ? '<p class="description">列表只显示前 80 个文件。</p>' : ""}</section>
-    <section class="panel-section">${heading("flask", "测试与命令结果")}${tests.length ?
-    `<div class="panel-card">${tests.map(runtimeLink).join("")}</div>` : '<p class="description">本轮暂无测试与命令记录。</p>'}
-    ${thread.turn && !thread.busy && !["waiting", "interrupted", "paused"].includes(thread.stage)
-      ? '<button class="action live-diff-list" data-detail="verify">运行已配置的检查</button>' : ""}</section>`;
+    ${workspace ? "" : `<section class="panel-section">${heading("flask", "快照验证")}
+      ${diff?.workspace_matches_verification === false ? '<p class="description">当前工作区与已通过检查的快照有差异。</p>' : ""}
+      ${checks.length ? `<div class="panel-card">${checks.map(item => {
+        const {status, metadata} = item.payload;
+        const passed = item.verification === "passed";
+        const label = {passed: "通过", failed: "未通过", pending: "待验证"}[item.verification] ||
+          (status === "denied" ? "未执行" : "结果未知");
+        return `<button class="evidence-link" data-detail="runtime" data-source="item-${item.seq}">
+          <span class="start">${icon(passed ? "check" : "alert")}</span>
+          <span>${html(item.check)} · ${label}
+            ${metadata?.exit_code != null ? ` · 退出码 ${html(metadata.exit_code)}` : ""}</span>
+          <span class="end">${icon("arrow")}</span></button>`;
+      }).join("")}</div>` : '<p class="description">尚无检查结果。</p>'}
+      ${available && diff.configured_checks?.length ? `<button class="action live-diff-list" data-detail="verify" ${blocked ? "disabled" : ""}>运行配置的检查</button>`
+        : available ? '<p class="description">可在工作区的 .praxis/delivery_checks.json 登记检查。</p>' : ""}
+    </section>`}`;
+}
+
+function diffHunks(patch) {
+  return (patch || "").split(/\n(?=@@ )/u).filter(part => part.startsWith("@@ ")).map(part => part.replace(/\n$/u, ""));
+}
+
+function diffLines(patch) {
+  return patch.split("\n").map(line =>
+    `<div class="${line.startsWith("+") ? "plus" : line.startsWith("-") ? "minus" : ""}">${html(line)}</div>`).join("");
 }
 
 function liveDetail(thread) {
   const {key, source} = thread.detail;
   const back = `<button class="utility" data-back>${icon("back")} 返回</button>`;
   if (key === "reconcile") {
-    const rows = thread.turn.unknown.map((call, index) => `<label class="live-check"><span class="mono">${html(call)}</span>
+    const labels = {confirm_ok: "已执行成功", confirm_failed: "执行失败",
+      keep_current: "保留当前状态，不重试", restore_original: "恢复已核实的原文件"};
+    const rows = thread.turn.resolutions?.length ? thread.turn.resolutions.map((item, index) =>
+      `<label class="live-check"><span class="mono">${html(item.tool)} · ${html(item.call)} · ${html(item.path || "")} ${item.window == null ? "" : "窗口 " + html(String(item.window))}</span>
+      <select id="reconcile-${index}"><option value="">${item.actions.length ? "暂不处理" : "请检查原工作区"}</option>${item.actions.map(action =>
+        `<option value="${html(action)}">${html(labels[action] || action)}</option>`).join("")}</select></label>`).join("") :
+      thread.turn.unknown.map((call, index) => `<label class="live-check"><span class="mono">${html(call)}</span>
       <select id="reconcile-${index}"><option value="">选择实际结果</option><option value="ok">已执行成功</option><option value="failed">执行失败</option></select></label>`).join("");
     return back + `<h3 class="detail-title">核对工具执行结果</h3><p class="description">先检查文件或工具现场，再告诉 Praxis 每个调用的实际结果。</p>${rows}<button class="action primary" data-reconcile>提交结果并继续</button>`;
   }
   if (key === "verify") {
-    return back + `<h3 class="detail-title">运行已配置的检查</h3><p class="description">输入 Praxis 工作区中登记的检查名称，检查会由本机内核执行。</p><label class="live-check">检查名称<input id="check-name" type="text" autocomplete="off"></label>
+    const snapshot = thread.turnReview?.snapshot;
+    if (!snapshot) return back;
+    const options = thread.turnReview.configured_checks.map(name => `<option value="${html(name)}">${html(name)}</option>`).join("");
+    return back + `<h3 class="detail-title">运行已配置的检查</h3><p class="description">检查会在快照 <span class="mono">${html(snapshot.slice(0, 10))}</span> 的隔离副本中运行。</p><label class="live-check">检查<select id="check-name">${options}</select></label>
       <button class="action primary" data-verify>运行检查</button>`;
   }
-  if (key === "worktree-diff") {
-    const file = thread.diff?.files[Number(source)];
+  if (key === "worktree-diff" || key === "turn-diff-file") {
+    const review = key === "turn-diff-file";
+    const file = (review ? thread.turnReview : thread.diff)?.files[Number(source)];
     if (!file) return back;
     const copy = "live-diff-" + source;
     copies.set(copy, file.patch);
-    return back + `<h3 class="detail-title">工作区文件 Diff</h3><p class="description mono">${html(file.path)}</p>${file.limited ? '<p class="description">文件大小或类型超出窗口预览范围。</p>' : ""}
-    ${file.patch ? `<button class="utility" data-copy="${copy}">${icon("copy")} 复制 Diff</button><div class="diff">${file.patch.split("\n").map(line =>
-      `<div class="${line.startsWith("+") ? "plus" : line.startsWith("-") ? "minus" : ""}">${html(line)}</div>`).join("")}</div>` : ""}`;
+    const hunks = review ? diffHunks(file.patch) : [];
+    const mode = review && file.before_mode !== file.after_mode && file.before_mode != null && file.after_mode != null
+      ? `<p class="description">文件权限 ${file.before_mode.toString(8)} → ${file.after_mode.toString(8)}</p>` : "";
+    const type = review && file.before_mode == null ? " · 新增" : review && file.after_mode == null ? " · 删除" : "";
+    return back + `<h3 class="detail-title">${review ? "本轮文件 Diff" : "工作区文件 Diff"}${type}</h3>
+    <p class="description mono">${html(file.path)}</p>${mode}${file.limited ? '<p class="description">文件大小或类型超出窗口预览范围。</p>' : ""}
+    ${file.patch ? `<button class="utility" data-copy="${copy}">${icon("copy")} 复制 Diff</button>
+      ${hunks.length ? hunks.map((hunk, index) => {
+        const boundary = hunk.indexOf("\n");
+        return `<div class="review-hunk"><div class="hunk-head"><code>${html(hunk.slice(0, boundary))}</code>
+          <button class="utility" data-revise-hunk="${index}" data-file-index="${source}">请 Agent 修改</button></div>
+          <div class="diff">${diffLines(hunk.slice(boundary + 1))}</div></div>`;
+      }).join("") : `<div class="diff">${diffLines(file.patch)}</div>`}` : ""}`;
   }
   const item = thread.events.find(row => row.id === source)?.raw ||
-    thread.review.find(raw => "item-" + raw.seq === source);
+    thread.review.find(raw => "item-" + raw.seq === source) ||
+    thread.turnReview?.checks?.find(raw => "item-" + raw.seq === source);
   if (!item) return back + '<p class="description">原条目尚未载入，可先浏览较早记录。</p>';
   const p = item.payload;
   const name = p.tool_name || item.kind;
@@ -857,16 +977,36 @@ function liveDetail(thread) {
     ${approval ? approvalReviewSummary(approval) : ""}
     ${arguments_ ? codebox("请求参数", JSON.stringify(arguments_, null, 2), "arguments-" + item.seq) : ""}
     ${content ? codebox("工具输出", content, "tool-" + item.seq) : ""}
-    ${meta.artifact_digest ? `<button class="action" data-artifact="${item.seq}">读取完整工件</button>` : ""}
-    ${thread.artifact?.seq === item.seq ? codebox("工件", thread.artifact.text, "artifact-" + item.seq) : ""}
+    ${meta.artifact_digest || meta.log_digest ? `<button class="action" data-artifact="${item.seq}">${meta.log_digest ? "查看检查日志" : "读取完整工件"}</button>` : ""}
+    ${thread.artifact?.seq === item.seq ? codebox(meta.log_digest ? "检查日志" : "工件", thread.artifact.text, "artifact-" + item.seq) : ""}
     <details class="runtime-record"><summary>原始 Item</summary><pre>${html(JSON.stringify(p, null, 2))}</pre></details>
     ${$(source) ? `<button class="action" data-locate="${source}">定位到时间线</button>` : ""}`;
 }
 
 async function loadLiveDiff(thread) {
+  if (thread.diffScope !== "workspace") return loadTurnReview(thread, true);
+  if (thread.diff?.loading) return;
+  thread.diff = {...thread.diff, loading: true};
   try { thread.diff = await runtimeRequest("diff", thread); }
   catch (error) { thread.diff = {error: error.message}; }
   if (thread === threadNow()) paint();
+}
+async function loadTurnReview(thread, force = false) {
+  const turn = thread.selectedReviewTurn ?? thread.reviewTurn;
+  if (!turn || thread.turnReviewPending?.turn === turn ||
+      (!force && thread.turnReview?.turn === turn && !thread.turnReview.snapshot)) return;
+  const request = {turn};
+  thread.turnReviewPending = request;
+  if (thread.turnReview?.turn !== turn) thread.turnReview = {turn, loading: true};
+  try {
+    const result = await runtimeRequest("turn_diff", thread, {turn});
+    if (thread.turnReviewPending === request) thread.turnReview = result;
+  } catch (error) {
+    if (thread.turnReviewPending === request) thread.turnReview = {turn, error: error.message};
+  } finally {
+    if (thread.turnReviewPending === request) thread.turnReviewPending = null;
+    if (thread === threadNow()) paint();
+  }
 }
 function updateLiveComposer(thread) {
   renderLiveTelemetry(thread);
@@ -875,16 +1015,21 @@ function updateLiveComposer(thread) {
   draft.disabled = false;
   const blocked = ["running", "waiting", "interrupted", "paused"].includes(thread.stage);
   const background = workspaceFor(thread)?.background === true;
-  $("mode").disabled = Boolean(thread.modeReview || background || thread.turn?.host_owned);
+  $("mode").disabled = Boolean(thread.modeReview || background || thread.turn?.host_owned ||
+    (blocked && thread.mode === "full"));
+  $("mode").querySelector('[value="full"]').disabled = blocked && thread.mode !== "full";
   updateTurnControls(thread);
   renderDraftInputs(thread);
   const model = selectedModel(thread);
-  $("send").disabled = blocked || !draft.value.trim() || !thread.loaded || thread.draftConflict ||
+  const hasInput = draft.value.trim() || thread.attachments?.length;
+  $("send").disabled = blocked || !hasInput || !thread.loaded || thread.draftConflict || attachmentThread === thread ||
     (!background && (!model || model.available === false));
   const resume = thread.turn && (thread.turn.can_resume || thread.turn.ready.length || thread.turn.unknown.length);
   const footer = $("composer-note");
   if (thread.draftConflict) {
     footer.innerHTML = '内核草稿已更新。 <button class="utility" data-keep-draft>保留此窗口的草稿</button>';
+  } else if (attachmentThread === thread) {
+    footer.textContent = "正在添加附件…";
   } else if (thread.turn?.reviewing) {
     footer.textContent = "自动审批正在审查，可以先编辑草稿。";
   } else if (blocked && !thread.busy && !thread.sending && resume) {
@@ -947,7 +1092,14 @@ async function liveOperation(thread, op, fields) {
     const background = op === "submit" ? workspaceFor(thread)?.background === true :
       thread.turn?.host_owned === true || thread.backgroundTurn === true;
     await runtimeRequest(op, thread, {...fields, background});
-    if (op === "submit") { thread.backgroundTurn = background; save(); }
+    if (op === "submit") {
+      thread.backgroundTurn = background;
+      thread.selectedReviewTurn = null;
+      thread.turnReview = null;
+      thread.turnReviewPending = null;
+      if (["verify", "turn-diff-file"].includes(thread.detail?.key)) thread.detail = null;
+      save();
+    }
     void refreshLiveThread(thread);
   } catch (error) {
     thread.sending = false;
@@ -984,7 +1136,7 @@ async function submitLive() {
     const model = selectedModel(thread);
     if (!workspaceFor(thread)?.background && (!model || model.available === false)) return;
     const levels = model?.efforts || [];
-    const effort = levels.includes(thread.effort) ? thread.effort : (levels.includes("high") ? "high" : levels[0]);
+    const effort = selectedEffort(thread, levels);
     thread.submission = {text, afterRevision: thread.revision};
     save();
     await liveOperation(thread, "submit", {text, revision: thread.revision, model: model?.id, effort});
@@ -998,6 +1150,11 @@ function handleLiveAction(data, button) {
   }
   if ("newLive" in data) { createLiveThread(); return true; }
   if (data.threadMenu) { openThreadMenu(data.threadMenu, button); return true; }
+  if (data.threadDirs) {
+    $("thread-actions").hidden = true;
+    openDirectoryAccess(state.threads.find(entry => entry.id === data.threadDirs));
+    return true;
+  }
   if (data.trashThread) { trashThread(data.trashThread); return true; }
   if (data.restoreThread) { restoreTrashedThread(data.restoreThread); return true; }
   if ("trashToggle" in data) {
@@ -1024,8 +1181,30 @@ function handleLiveAction(data, button) {
     if (thread.turn?.status === "running" || thread.turn?.reviewing) {
       void runtimeRequest("cancel", thread, {turn: thread.turn.id}).catch(error => toast(error.message));
     }
+  } else if ("reviewTurn" in data) {
+    thread.selectedReviewTurn = data.reviewTurn;
+    thread.diffScope = "turn";
+    selectTab("changes");
+  } else if (data.diffScope) {
+    thread.diffScope = data.diffScope;
+    if (data.diffScope === "turn") thread.selectedReviewTurn = null;
+    selectTab("changes");
   } else if ("refreshDiff" in data) {
     void loadLiveDiff(thread);
+  } else if ("reviseHunk" in data) {
+    const review = thread.turnReview;
+    const file = review?.files[Number(data.fileIndex)];
+    const hunk = diffHunks(file?.patch)[Number(data.reviseHunk)];
+    if (hunk) {
+      const context = `请修改以下代码。\n文件 ${file.path}\n审阅快照 ${review.snapshot.slice(0, 10)}\n\n${hunk}\n\n修改要求\n`;
+      thread.draft = draft.value ? draft.value.trimEnd() + "\n\n" + context : context;
+      thread.caret = [thread.draft.length, thread.draft.length, "none"];
+      thread.focus = "editor";
+      restoreEditor(thread);
+      queueLiveDraft(thread);
+      renderComposer(thread);
+      save();
+    }
   } else if (data.artifact) {
     void (async () => {
       try {
@@ -1035,21 +1214,25 @@ function handleLiveAction(data, button) {
       } catch (error) { toast(error.message); }
     })();
   } else if ("verify" in data) {
-    const check = $("check-name").value.trim();
-    if (check) {
+    const check = $("check-name").value;
+    const review = thread.turnReview;
+    if (check && review?.snapshot && !review.unsupported) {
       selectTab("changes");
-      void liveOperation(thread, "verify", {turn: thread.turn.id, check});
+      void liveOperation(thread, "verify", {turn: review.turn, check, checkpoint: review.snapshot});
     }
   } else if ("keepDraft" in data) {
     thread.draftConflict = false;
     queueLiveDraft(thread);
     renderComposer(thread);
   } else if ("reconcile" in data) {
-    const reconcile = Object.fromEntries(thread.turn.unknown.map((call, i) => [call, $("reconcile-" + i).value]));
-    if (Object.values(reconcile).some(value => !value)) return true;
+    const precise = Boolean(thread.turn.resolutions?.length);
+    const ids = precise ? thread.turn.resolutions.map(item => item.id) : thread.turn.unknown;
+    const choices = ids.map((id, i) => [id, $("reconcile-" + i).value]);
+    const answers = Object.fromEntries(choices.filter(([, value]) => value));
+    if (!Object.keys(answers).length || (!precise && choices.some(([, value]) => !value))) return true;
     selectTab("overview");
     void liveOperation(thread, "resume", {turn: thread.turn.id, pause: thread.turn.status_seq,
-      confirm: thread.turn.status === "interrupted", reconcile});
+      confirm: thread.turn.status === "interrupted", [precise ? "resolutions" : "reconcile"]: answers});
   } else {
     return false;
   }
@@ -1062,12 +1245,16 @@ function selectedModel(thread) {
     modelChoices.find(option => option.available !== false);
 }
 
+function selectedEffort(thread, levels) {
+  return [thread?.effort, state.effortChoice, "high"].find(level => levels.includes(level)) || levels[0];
+}
+
 function updateTurnControls(thread) {
   const model = $("model-trigger");
   const effort = $("effort-slider");
   const selected = selectedModel(thread);
   const levels = selected?.efforts || [];
-  const level = levels.includes(thread?.effort) ? thread.effort : levels.includes("high") ? "high" : levels[0];
+  const level = selectedEffort(thread, levels);
   const stop = Math.max(0, levels.indexOf(level));
   const last = Math.max(0, levels.length - 1);
   const background = thread && workspaceFor(thread)?.background;
@@ -1206,10 +1393,15 @@ async function selectLiveMode(value) {
   const previous = thread.mode;
   const turn = thread.turn;
   thread.mode = value;
-  if (thread.stage === "idle" || ["completed", "failed", "stopped", "interrupted"].includes(thread.stage)) {
-    state.modeChoice = value;
-    updateLiveComposer(thread);
+  if (thread.stage === "idle" || ["completed", "failed", "stopped"].includes(thread.stage)) {
+    if (value !== "full") state.modeChoice = value;
+    renderComposer(thread);
     save();
+    return;
+  }
+  if (previous === "full" || value === "full") {
+    thread.mode = previous;
+    renderComposer(thread);
     return;
   }
   const approvalPause = turn?.status === "paused" && turn.reason === "approval_required";
@@ -1255,11 +1447,13 @@ function openThreadMenu(id, anchor, point) {
   const thread = state.threads.find(entry => entry.id === id && !entry.trashedAt);
   if (!thread) return;
   const menu = $("thread-actions");
-  if (!menu.hidden && menu.querySelector("button")?.dataset.trashThread === id) {
+  if (!menu.hidden && menu.querySelector("[data-trash-thread]")?.dataset.trashThread === id) {
     menu.hidden = true;
     return;
   }
-  menu.innerHTML = `<button role="menuitem" data-trash-thread="${html(id)}">${icon("trash")} 删除会话</button>`;
+  menu.innerHTML = `${workspaceFor(thread)?.background ? "" :
+    `<button role="menuitem" data-thread-dirs="${html(id)}">${icon("folder")} 管理已授权目录</button>`}
+    <button role="menuitem" data-trash-thread="${html(id)}">${icon("trash")} 删除会话</button>`;
   menu.hidden = false;
   const bounds = anchor.getBoundingClientRect();
   const x = point?.x ?? bounds.right - menu.offsetWidth;

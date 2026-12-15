@@ -56,11 +56,13 @@ import csv
 import hashlib
 import json
 import math
+import os
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, time
+from io import BufferedReader, TextIOWrapper
 from pathlib import Path
-from typing import Any, Literal, cast
+from typing import Any, BinaryIO, Literal, cast
 
 import pymupdf
 from openpyxl import load_workbook
@@ -81,7 +83,7 @@ from praxis.protocol.tools import (
     ToolValidationError,
     json_schema_input,
 )
-from praxis.tools.builtins.paths import bound_workspace_path, workspace_target
+from praxis.tools.builtins.paths import bound_workspace_path, open_regular_file, read_target
 
 # run() 返回的占位 call id 与 filesystem.py 同一管道约定(protocol 要求非空)。
 PENDING_TOOL_CALL_ID = "pending"
@@ -161,7 +163,7 @@ _INSPECT_INPUT_SCHEMA: dict[str, Any] = {
             "type": "string",
             "minLength": 1,
             "maxLength": 4_096,
-            "description": "Workspace-relative .xlsx/.xlsm/.csv/.tsv/.json/.pdf file.",
+            "description": "Workspace-relative or authorized absolute .xlsx/.xlsm/.csv/.tsv/.json/.pdf file.",
         },
         "max_rows": {
             "type": "integer",
@@ -237,7 +239,7 @@ def _validate_inspect_input(arguments: Mapping[str, JsonValue]) -> Mapping[str, 
     return args
 
 
-def create_inspect_data_file_tool(workspace: Path) -> Tool:
+def create_inspect_data_file_tool(workspace: Path, *, external_read_dirs: tuple[str, ...] = ()) -> Tool:
     validate_input = _validate_inspect_input
 
     async def run(
@@ -260,14 +262,14 @@ def create_inspect_data_file_tool(workspace: Path) -> Tool:
     def resolve_use(arguments: Mapping[str, JsonValue]) -> ResolvedUse:
         return ResolvedUse(
             effects=frozenset({ToolEffect.READ_WORKSPACE}),
-            targets=(workspace_target(workspace, cast("str", arguments["path"])),),
+            targets=(read_target(workspace, cast("str", arguments["path"]), external_read_dirs),),
         )
 
     return Tool(
         definition=ToolDefinition(
             name="inspect_data_file",
             description=(
-                "Inspect a workspace spreadsheet (.xlsx/.xlsm), PDF, CSV, TSV, or JSON "
+                "Inspect an authorized spreadsheet (.xlsx/.xlsm), PDF, CSV, TSV, or JSON "
                 "file without returning raw binary bytes. The result includes a "
                 "runtime-computed SHA-256 plus raw worksheet/CSV/TSV grids, extracted PDF "
                 "text, or a JSON preview. Grid rows preserve titles, units, repeated/multiple "
@@ -338,17 +340,21 @@ def _inspect_data_file(target: Path, requests: Mapping[str, JsonValue]) -> _Insp
     path_value = cast("str", requests["path"])
     file_format = _format_from_path(target)
     try:
-        info = target.stat()
+        with open_regular_file(target) as source:
+            return _inspect_open_file(source, target.name, file_format, requests)
     except FileNotFoundError:
         return _not_found(path_value, file_format)
     except OSError as exc:
         return _failure(
             file_format, 0, "", f"data inspection failed: {_bounded_error(exc)}"
         )
-    if not target.is_file():
-        return _not_found(path_value, file_format)
 
-    size_bytes = info.st_size
+
+def _inspect_open_file(
+    source: BufferedReader, name: str, file_format: _Format, requests: Mapping[str, JsonValue],
+) -> _Inspection:
+    path_value = cast("str", requests["path"])
+    size_bytes = os.fstat(source.fileno()).st_size
     if size_bytes > _MAX_INSPECTABLE_BYTES:
         return _failure(
             file_format,
@@ -380,17 +386,16 @@ def _inspect_data_file(target: Path, requests: Mapping[str, JsonValue]) -> _Insp
 
     digest = ""
     try:
-        digest = _file_sha256(target)
+        digest = hashlib.file_digest(source, "sha256").hexdigest()
+        source.seek(0)
         if file_format in ("xlsx", "xlsm"):
-            return _inspect_workbook(target, path_value, requests, file_format, size_bytes, digest)
-        if file_format == "csv":
-            return _inspect_delimited(target, path_value, requests, "csv", size_bytes, digest)
-        if file_format == "tsv":
-            return _inspect_delimited(target, path_value, requests, "tsv", size_bytes, digest)
+            return _inspect_workbook(source, path_value, requests, file_format, size_bytes, digest)
+        if file_format in ("csv", "tsv"):
+            return _inspect_delimited(source, name, path_value, requests, file_format, size_bytes, digest)
         if file_format == "pdf":
-            return _inspect_pdf(target, path_value, requests, size_bytes, digest)
+            return _inspect_pdf(source, path_value, requests, size_bytes, digest)
         if file_format == "json":
-            return _inspect_json(target, path_value, requests, size_bytes, digest)
+            return _inspect_json(source, path_value, requests, size_bytes, digest)
     except Exception as exc:  # noqa: BLE001 — 解析异常一律归一为 data_inspection_failed
         return _failure(file_format, size_bytes, digest, _bounded_error(exc))
     # 编程错误不是用户级数据失败:放在 try 之外,让它炸到 _call_runner 归 tool_error。
@@ -398,7 +403,7 @@ def _inspect_data_file(target: Path, requests: Mapping[str, JsonValue]) -> _Insp
 
 
 def _inspect_workbook(
-    target: Path,
+    source: BinaryIO,
     path_value: str,
     requests: Mapping[str, JsonValue],
     file_format: Literal["xlsx", "xlsm"],
@@ -410,7 +415,7 @@ def _inspect_workbook(
     max_sheets = _int_argument(requests, "max_sheets", 20)
     request_start_row = _int_argument(requests, "start_row", 1)
     request_start_column = _int_argument(requests, "start_column", 1)
-    workbook = load_workbook(target, read_only=True, data_only=False, keep_links=False)
+    workbook = load_workbook(source, read_only=True, data_only=False, keep_links=False)
     try:
         sheet_names = list(workbook.sheetnames)
         next_sheet: int | None = None
@@ -478,7 +483,8 @@ def _inspect_workbook(
 
 
 def _inspect_delimited(
-    target: Path,
+    source: BinaryIO,
+    name: str,
     path_value: str,
     requests: Mapping[str, JsonValue],
     file_format: Literal["csv", "tsv"],
@@ -487,7 +493,7 @@ def _inspect_delimited(
 ) -> _Inspection:
     delimiter = "\t" if file_format == "tsv" else ","
     _raise_csv_field_limit()
-    with target.open("r", encoding="utf-8-sig", newline="") as stream:
+    with TextIOWrapper(source, encoding="utf-8-sig", newline="") as stream:
         sample = stream.read(_CSV_SNIFF_CHARACTERS)
         stream.seek(0)
         if file_format == "csv" and sample:
@@ -496,7 +502,7 @@ def _inspect_delimited(
             except csv.Error:
                 pass
         preview = _preview_grid(
-            target.name,
+            name,
             csv.reader(stream, delimiter=delimiter, strict=True),
             requests,
             excel=False,
@@ -519,7 +525,7 @@ def _inspect_delimited(
 
 
 def _inspect_pdf(
-    target: Path,
+    source: BinaryIO,
     path_value: str,
     requests: Mapping[str, JsonValue],
     size_bytes: int,
@@ -527,7 +533,10 @@ def _inspect_pdf(
 ) -> _Inspection:
     max_pages = _int_argument(requests, "max_pages", 10)
     max_characters = _int_argument(requests, "max_characters", 8_000)
-    document: Any = pymupdf.open(target)  # type: ignore[no-untyped-call]
+    data = source.read(size_bytes + 1)
+    if len(data) != size_bytes:
+        raise ValueError("PDF changed while being read")
+    document: Any = pymupdf.open(stream=data, filetype="pdf")  # type: ignore[no-untyped-call]
     try:
         if document.needs_pass:
             raise ValueError("encrypted PDF requires a password")
@@ -574,14 +583,14 @@ def _inspect_pdf(
 
 
 def _inspect_json(
-    target: Path,
+    source: BinaryIO,
     path_value: str,
     requests: Mapping[str, JsonValue],
     size_bytes: int,
     digest: str,
 ) -> _Inspection:
     max_characters = _int_argument(requests, "max_characters", 8_000)
-    with target.open("r", encoding="utf-8-sig") as stream:
+    with TextIOWrapper(source, encoding="utf-8-sig") as stream:
         value = json.load(stream)
     json_type = _json_type(value)
     json_keys = sorted(str(key) for key in value) if isinstance(value, dict) else []
@@ -864,14 +873,6 @@ def _cell_text(value: object) -> str:
     else:
         rendered = str(value)
     return rendered
-
-
-def _file_sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        while chunk := stream.read(1024 * 1024):
-            digest.update(chunk)
-    return digest.hexdigest()
 
 
 def _raise_csv_field_limit() -> None:

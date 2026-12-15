@@ -479,6 +479,7 @@ def test_spawn_wait_end_to_end_via_pipeline(workspace: Path) -> None:
             assert "ctx facts" in str(messages[0].payload["text"])
             assert "child task" in str(messages[0].payload["text"])
             assert result.children_summary[0].state == "done"
+            assert parent.result(result.turn_id).children_summary == result.children_summary
         finally:
             await parent.aclose()
 
@@ -662,6 +663,38 @@ def test_child_limit_reached_via_real_pipeline(workspace: Path) -> None:
             payload = _result_items(parent.store, result.turn_id, "spawn_subagent")[0]
             assert payload["error_code"] == "child_limit_reached"
             assert "concurrent" in str(payload["error_message"])
+        finally:
+            await parent.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_paused_child_cancel_releases_slot_with_one_request(workspace: Path) -> None:
+    async def scenario() -> None:
+        child = {"child_thread_id": "PLACEHOLDER"}
+        script = ScriptedAdapter([
+            _resp("", (("spawn", "spawn_subagent", {"task": "limited", "max_steps": 1}),)),
+            _resp("", (("read", "read", {"path": "missing"}),)),
+            _resp("", (("wait", "wait_subagent", {**child, "timeout": 5}),)),
+            _resp("", (("cancel", "cancel_subagent", child),)),
+            _resp("", (("again", "cancel_subagent", child),)),
+            _resp("", (("next", "spawn_subagent", {"task": "new child"}),)),
+            _resp("child done"), _resp("parent done"),
+        ])
+        stores: list[Store] = []
+        parent = open_session(
+            workspace, _ChildIdRewritingAdapter(script, lambda: stores[0], "parent"),
+            thread_id="parent", enable_subagents=True, subagent_limits={"max_concurrent": 1},
+        )
+        stores.append(parent.store)
+        try:
+            result = await parent.submit("cancel an idle child")
+            assert _result_items(parent.store, result.turn_id, "wait_subagent")[0]["metadata"]["state"] == "paused"
+            allocations = [i for i in parent.items() if i.kind == ItemKind.CHILD_ALLOCATION]
+            child_items = parent.store.read_items(allocations[0].payload["child_thread_id"])
+            assert len([i for i in child_items if i.kind == ItemKind.CANCEL_REQUEST]) == 1
+            assert get_turn(parent.store, allocations[0].payload["child_root_turn_id"]).status == "cancelled"
+            assert len(allocations) == 2 and result.status == "completed"
         finally:
             await parent.aclose()
 

@@ -34,6 +34,8 @@ from praxis.core.permission import (
     safety_floor,
     sandbox_auto,
     tool_callback,
+    web_approval_scope,
+    web_execution_verdict,
 )
 from praxis.protocol.floor import host_private_paths
 from praxis.protocol.permission import (
@@ -272,6 +274,21 @@ def test_step2_network_ask(ws, web_tool):
     assert ask_rules(web_tool, url_use("https://ok.com/x"), ctx).is_ask
     allow_ctx = make_ctx(ws, policy=PermissionPolicy(network=NetworkPolicy(decision="allow")))
     assert ask_rules(web_tool, url_use("https://ok.com/x"), allow_ctx) is None
+
+
+def test_desktop_approval_modes_apply_to_the_network_callback(ws, web_tool):
+    url = "https://example.com"
+    policy = PermissionPolicy(network=NetworkPolicy(decision="allow", denied_domains=("blocked.example",)))
+    manual = replace(make_ctx(ws, policy=policy, mode="ask"), desktop_approval=True)
+    automatic = replace(manual, mode="on-request")
+    full = replace(manual, mode="bypass")
+    assert decide(web_tool, url_use(url), manual).is_ask
+    assert web_execution_verdict(manual, url) == "ask"
+    with web_approval_scope(frozenset({url})):
+        assert web_execution_verdict(manual, url) == "allow"
+    assert decide(web_tool, url_use(url), automatic).is_allow
+    assert decide(web_tool, url_use(url), full).is_allow
+    assert decide(web_tool, url_use("https://blocked.example"), full).is_deny
 
 
 def test_step2_network_default_is_ask(ws, web_tool):

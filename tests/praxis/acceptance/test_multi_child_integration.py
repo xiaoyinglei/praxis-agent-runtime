@@ -270,11 +270,13 @@ def test_two_write_children_parallel_adjacent_files_both_integrate(repo: Path, s
         arrivals: list[str] = []
         marked = {
             "[child-a]": [
+                _resp("", (("base1", "read", {"path": "a.txt"}),)),
                 _resp("", (("b1", "child_barrier", {}),)),
                 _resp("", (("e1", "write", {"path": "a.txt", "content": "child-a\n"}),)),
                 _resp("done a"),
             ],
             "[child-b]": [
+                _resp("", (("base2", "read", {"path": "b.txt"}),)),
                 _resp("", (("b2", "child_barrier", {}),)),
                 _second_child_edit(second_child_editor, "b.txt"),
                 _resp("done b"),
@@ -327,11 +329,13 @@ def test_two_write_children_same_line_second_conflicts_bytes_preserved(repo: Pat
         arrivals: list[str] = []
         marked = {
             "[child-a]": [
+                _resp("", (("base1", "read", {"path": "a.txt"}),)),
                 _resp("", (("b1", "child_barrier", {}),)),
                 _resp("", (("e1", "write", {"path": "a.txt", "content": "child-a\n"}),)),
                 _resp("done a"),
             ],
             "[child-b]": [
+                _resp("", (("base2", "read", {"path": "a.txt"}),)),
                 _resp("", (("b2", "child_barrier", {}),)),
                 _second_child_edit(second_child_editor, "a.txt"),
                 _resp("done b"),
@@ -557,6 +561,7 @@ def test_kill9_mid_integrate_apply_reconcile_chain(repo: Path, tmp_path: Path) -
             _spec(_resp("parent done")),
         ],
         "child": [
+            _spec(_resp("", (("base1", "read", {"path": "a.txt"}),))),
             _spec(_resp("", (("e1", "write", {"path": "a.txt", "content": "child-killed\n"}),))),
             _spec(_resp("child done")),
         ],

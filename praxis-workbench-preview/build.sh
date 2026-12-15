@@ -24,14 +24,15 @@ mkdir -p "$contents/MacOS" "$resources/web" "$resources/companion"
 for file in index.html style.css scenarios.js live.js settings.js workbench.js; do
   cp "$here/web/$file" "$resources/web/$file"
 done
-cp "$here/runtime/bridge.py" "$here/runtime/settings.py" "$resources/"
+cp "$here/runtime/bridge.py" "$here/runtime/settings.py" "$here/runtime/attachment_import.py" "$resources/"
 /usr/bin/tar -xzf "$runtime" -C "$resources"
 if [[ -n "$companion" ]]; then cp "$companion" "$resources/companion/"; fi
 test -x "$resources/praxis/bin/agent"
 binary="$contents/MacOS/PraxisWorkbench"
 arch="$(/usr/bin/uname -m)"
 /usr/bin/swiftc -target "$arch-apple-macosx13.0" -module-cache-path "$here/.build/SwiftModuleCache" -O \
-  -framework AppKit -framework WebKit "$here/App.swift" "$here/RuntimeProcess.swift" -o "$binary"
+  -framework AppKit -framework WebKit -framework Vision -framework ImageIO \
+  "$here/App.swift" "$here/RuntimeProcess.swift" -o "$binary"
 iconset="$staging/Praxis.iconset"
 mkdir "$iconset"
 "$binary" --render-icon "$staging/icon.png"
@@ -49,8 +50,8 @@ cat > "$contents/Info.plist" <<PLIST
   <key>CFBundleName</key><string>Praxis Workbench</string>
   <key>CFBundleIconFile</key><string>Praxis</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>0.6.6</string>
-  <key>CFBundleVersion</key><string>13</string>
+  <key>CFBundleShortVersionString</key><string>0.6.9</string>
+  <key>CFBundleVersion</key><string>16</string>
   <key>LSMinimumSystemVersion</key><string>13.0</string>
   <key>NSHighResolutionCapable</key><true/>
   <key>PraxisLiveMode</key><true/>

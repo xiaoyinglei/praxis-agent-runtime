@@ -30,7 +30,7 @@ def retained_plan_message(item: Item | None, visible: Sequence[Item]) -> ModelMe
     lines = ["[Latest recorded task plan for this Turn; advisory, verify against current tool evidence]"]
     if snapshot.explanation:
         lines.append(snapshot.explanation)
-    lines.extend(f"- {step.step_id} ({step.status}): {step.step}" for step in snapshot.steps)
+    lines.extend(step.render() for step in snapshot.steps)
     return ModelMessage(role="user", content="\n".join(lines))
 
 

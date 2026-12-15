@@ -16,12 +16,13 @@ import hashlib
 import os
 import secrets
 import stat
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import AbstractContextManager, contextmanager, nullcontext, suppress
 from dataclasses import dataclass
+from io import BufferedReader
 from pathlib import Path
 
-from praxis.atomic_fs import rename_noreplace
+from praxis.atomic_fs import file_version, rename_noreplace, write_names
 from praxis.protocol.json import JsonValue
 from praxis.protocol.tools import ResolvedUse, ToolTarget, ToolValidationError
 
@@ -53,11 +54,32 @@ def checked_path(
     return target
 
 
-def workspace_target(workspace: Path, value: str, *, allow_root: bool = False) -> ToolTarget:
+def workspace_target(
+    workspace: Path, value: str, *, allow_root: bool = False, allow_external: bool = False,
+) -> ToolTarget:
     """Bind execution to the real path while retaining the path supplied for authorization."""
-    target = checked_path(workspace, value, allow_root=allow_root)
     lexical = Path(os.path.abspath(workspace.resolve() / value))
+    if allow_external and Path(value).is_absolute() and not lexical.is_relative_to(workspace):
+        target = lexical.resolve()
+        if target == target.parent:
+            raise ToolValidationError(path="$.path", message="expected a file path")
+    else:
+        target = checked_path(workspace, value, allow_root=allow_root)
     return ToolTarget("path", str(target), str(lexical) if lexical != target else None)
+
+
+def read_target(
+    workspace: Path, value: str, external_read_dirs: tuple[str, ...], *, allow_root: bool = False,
+) -> ToolTarget:
+    """Bind an absolute read path beneath a selected directory for policy checking."""
+    if external_read_dirs and Path(value).is_absolute():
+        lexical = Path(os.path.abspath(value))
+        if any(lexical.is_relative_to(root) for root in external_read_dirs):
+            resolved = lexical.resolve()
+            if not any(resolved.is_relative_to(root) for root in external_read_dirs):
+                raise ToolValidationError(path="$.path", message="path resolves outside the selected directories")
+            return ToolTarget("path", str(resolved), str(lexical) if lexical != resolved else None)
+    return workspace_target(workspace, value, allow_root=allow_root)
 
 
 def bound_workspace_path(
@@ -106,6 +128,17 @@ def verify_parent_descriptor(path: Path, parent: int) -> None:
         raise PermissionError("file parent changed during the operation")
 
 
+@contextmanager
+def open_regular_file(path: Path) -> Iterator[BufferedReader]:
+    """Open a bound read target without following a replacement symlink."""
+    with parent_descriptor(path) as parent:
+        fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+        with open(fd, "rb") as stream:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                raise FileNotFoundError(path)
+            yield stream
+
+
 def workspace_parent_descriptor(
     workspace: Path, path: Path, workspace_write_fd: int | None, *, create: bool = False,
 ) -> AbstractContextManager[int]:
@@ -129,11 +162,6 @@ class FileSnapshot:
     info: os.stat_result
     image: FileImage
     data: bytes | None
-
-
-def file_version(info: os.stat_result) -> tuple[int, ...]:
-    # ctime stays last because rename itself updates it.
-    return (info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_nlink, info.st_ctime_ns)
 
 
 def read_file_snapshot(parent: int, name: str, *, content_limit: int | None = None) -> FileSnapshot | None:
@@ -193,10 +221,10 @@ def verify_file_snapshot(path: Path, parent: int, before: FileSnapshot) -> None:
 
 
 @contextmanager
-def _displace_file(path: Path, parent: int, before: FileSnapshot) -> Iterator[None]:
+def _displace_file(path: Path, parent: int, before: FileSnapshot, backup: str | None = None) -> Iterator[None]:
     """Move a checked old file aside and retain it on an unresolved conflict."""
     verify_file_snapshot(path, parent, before)
-    backup = ".praxis-write-old-" + secrets.token_hex(12)
+    backup = backup or ".praxis-write-old-" + secrets.token_hex(12)
     rename_noreplace(parent, path.name, parent, backup)
     try:
         displaced = read_file_snapshot(parent, backup)
@@ -229,11 +257,12 @@ def delete_file(path: Path, parent: int, before: FileSnapshot) -> None:
 def atomic_write_bytes(
     path: Path, data: bytes, *, mode: int | None = None, dir_fd: int | None = None,
     create_parents: bool = False, before: FileSnapshot | None = None, check_before: bool = False,
+    operation: str | None = None, record_staged: Callable[[tuple[int, ...]], None] | None = None,
 ) -> FileImage:
     """Install a complete file within a single held parent directory."""
     parent = parent_descriptor(path, create=create_parents) if dir_fd is None else nullcontext(dir_fd)
     with parent as directory:
-        temporary = ".praxis-write-" + secrets.token_hex(12)
+        temporary, backup = write_names(operation or secrets.token_hex(16))
         fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=directory)
         try:
             with os.fdopen(fd, "wb") as stream:
@@ -242,12 +271,15 @@ def atomic_write_bytes(
                 stream.write(data)
                 stream.flush()
                 os.fsync(stream.fileno())
-                installed_mode = stat.S_IMODE(os.fstat(stream.fileno()).st_mode)
+                info = os.fstat(stream.fileno())
+                installed_mode = stat.S_IMODE(info.st_mode)
+                if record_staged is not None:
+                    record_staged(file_version(info))
             verify_parent_descriptor(path, directory)
             if not check_before:
                 os.replace(temporary, path.name, src_dir_fd=directory, dst_dir_fd=directory)
             else:
-                displaced = nullcontext() if before is None else _displace_file(path, directory, before)
+                displaced = nullcontext() if before is None else _displace_file(path, directory, before, backup)
                 with displaced:
                     verify_parent_descriptor(path, directory)
                     rename_noreplace(directory, temporary, directory, path.name)
@@ -259,6 +291,13 @@ def atomic_write_bytes(
 
 def atomic_write_text(
     path: Path, content: str, *, dir_fd: int, before: FileSnapshot | None,
+    operation: str | None = None, record_staged: Callable[[tuple[int, ...]], None] | None = None,
 ) -> FileImage:
     """Atomically install complete UTF-8 bytes against an observed file or absent target."""
-    return atomic_write_bytes(path, content.encode("utf-8"), dir_fd=dir_fd, before=before, check_before=True)
+    mode = before.image[1] if before is not None else None
+    if mode is not None and mode & ~0o777:
+        raise FileMutationConflictError("cannot preserve special permission bits on replacement")
+    return atomic_write_bytes(
+        path, content.encode("utf-8"), mode=mode, dir_fd=dir_fd, before=before, check_before=True,
+        operation=operation, record_staged=record_staged,
+    )

@@ -178,22 +178,36 @@ class CommandSessions:
             os.close(parent)
 
     def workspace_writer_route(self, workspace_write_fd: int) -> tuple[Path, str] | None:
+        """Read the writer route or retire a copied route with no remaining job evidence."""
         with self._writer_route_parent(workspace_write_fd) as parent:
             try:
                 record = read_job_record(_WRITER_ROUTE_NAME, dir_fd=parent)
             except FileNotFoundError:
                 return None
-        marker, scope = record.get("marker"), record.get("scope")
-        if not isinstance(marker, str) or not isinstance(scope, str):
-            raise OSError("invalid workspace writer route")
-        path = Path(marker)
-        if (
-            not path.is_absolute() or ".." in path.parts or path.suffix != ".json"
-            or not _SESSION_ID_PATTERN.fullmatch(path.stem)
-            or scope not in (self.workspace_scope(), self.workspace_scope(legacy=True))
-        ):
-            raise OSError("invalid workspace writer route")
-        return path, scope
+            marker, scope = record.get("marker"), record.get("scope")
+            if not isinstance(marker, str) or not isinstance(scope, str):
+                raise OSError("invalid workspace writer route")
+            path = Path(marker)
+            if (
+                not path.is_absolute() or ".." in path.parts or path.suffix != ".json"
+                or not _SESSION_ID_PATTERN.fullmatch(path.stem) or re.fullmatch(r"[a-f0-9]{64}", scope) is None
+            ):
+                raise OSError("invalid workspace writer route")
+            if scope in (self.workspace_scope(), self.workspace_scope(legacy=True)):
+                return path, scope
+
+            # A copied checkout may carry another inode's route. Never recover
+            # or signal that writer from here. Retire the pointer only after
+            # both of its job records are absent.
+            for evidence in (path, path.parent / scope / path.stem):
+                try:
+                    evidence.lstat()
+                except FileNotFoundError:
+                    continue
+                raise OSError("invalid workspace writer route")
+            os.unlink(_WRITER_ROUTE_NAME, dir_fd=parent)
+            os.fsync(parent)
+            return None
 
     def _remember_workspace_writer(self, descriptor: int, marker: Path, scope: str) -> None:
         path = self.workspace / ".praxis" / _WRITER_ROUTE_NAME

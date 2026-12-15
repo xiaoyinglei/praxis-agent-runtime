@@ -66,6 +66,7 @@ agent log --workspace "$demo_dir" --thread demo --after-seq 0
 cd /absolute/project
 agent run "修复 CSV 解析并运行相关测试" --thread parser
 agent status --thread parser
+agent status TURN_ID
 agent status TURN_ID --after-seq 0
 agent log --thread parser --after-seq 0
 agent chat --thread parser
@@ -76,12 +77,22 @@ agent chat --thread parser
 | 观察到的状态 | 操作 |
 | --- | --- |
 | `paused`，等待审批 | 查看目标和工具，选择 `agent resume TURN_ID --allow CALL_ID` 或 `agent resume TURN_ID --deny CALL_ID` |
-| `paused`，结果未知 | 核对文件或远端实际结果，运行 `agent resume TURN_ID --reconcile CALL_ID=ok` 或使用 `CALL_ID=failed` |
+| `paused`，结果未知 | 用 `agent status TURN_ID` 查看每项的工具、窗口、路径和可用动作，再按具体票据对账 |
 | `paused`，预算耗尽 | 按状态显示的维度增加预算，例如 `agent resume TURN_ID --extend-steps 5` |
 | `interrupted` | 排除进程、模型或网络故障后，执行 `agent resume TURN_ID --confirm` |
 | `completed`、`cancelled`、`failed` | 回看本轮原因、事件和验证记录，按需在原 Thread 中提交新任务 |
 
-`agent cancel TURN_ID` 持久化取消请求。CLI 执行退出码为 `0` 完成、`1` 失败或运行配置错误、`2` 暂停或中断、`3` 用法或选择错误、`130` 取消。日志按持久序号回放。压缩后的大回执可用 `read_artifact` 查找具体证据，例如用 `find` 匹配原工具参数中的文件名。[执行记录与恢复设计](architecture.md#暂停恢复与上下文)
+默认不限制工具轮数。需要控制步数时用 `--max-steps` 或 SDK 的 `Limits(steps=...)` 设置同一份预算。额度用尽后可用 `agent resume TURN_ID --extend-steps 10` 追加 10 轮。重开后按原记录继续计数。长任务建议单独设置 `--max-tokens`。一次请求在派发前会预留输入和最大输出额度，因此可能在实际用量达到上限前暂停。
+
+若你确认要保留当前文件，且状态列出了 `keep_current`，执行 `agent resume TURN_ID --resolve ID=keep_current`。把 `ID` 替换成对应操作的完整编号。它会关闭旧写入并要求后续覆盖前重新读取。若程序在替换文件过程中退出、目标缺失且备份和临时文件均可核验，状态会列出 `restore_original`，用于单独恢复原文件。
+
+其他未知结果按实际情况选 `confirm_ok` 或 `confirm_failed`。可以重复传入 `--resolve` 处理多项。文件或暂停状态发生变化时重新查看票据。旧形式 `--reconcile CALL_ID=ok` 和 `CALL_ID=failed` 适用于能唯一定位的普通结果核实。
+
+`agent verify --db-path /absolute/path/praxis.sqlite` 只读检查日志序号、调用与回执配对及状态投影。代码检查的命令和版本见下方交付流程。
+
+`agent cancel TURN_ID` 持久化取消请求。CLI 执行退出码为 `0` 完成、`1` 失败或运行配置错误、`2` 暂停或中断、`3` 用法或选择错误、`130` 取消。日志按持久序号回放。
+
+压缩后，模型可以用 `read_artifact` 的 `find` 匹配本次 Turn 的原始工具参数。若一个文件有多次读取，用 `{"find":"seq:123"}` 精确取回已归档的第 123 条回执。历史回执反映当时的执行结果。需要确认当前文件时仍要重新读取。[执行记录与恢复设计](architecture.md#暂停恢复与上下文)
 
 ## 聊天里的能力面板
 
@@ -139,7 +150,11 @@ agent chat
 
 ## 核对变更与交付
 
+交付模式中的 `bash` 和 `run_python` 在没有 `.git` 的隔离副本中运行。查询实际 Git 候选请用 `agent delivery preview`。仅当命令已结束且派发、检查点、隔离副本的空差异记录和工具回执完全匹配时，该命令才不会阻止原生文件改动进入交付。非空候选或证据不全时仍需审查。命令退出码与文件差异分别判断，空差异不能证明测试通过。
+
 在 Git 工作区中先核对 `git diff`，再选择对应 Turn 和交付分支。预览会显示目标、选中的改动路径和冲突。
+
+需要交付工具时在前台创建任务时加 `--enable-delivery`。若必须通过指定检查才能完成，可将 `{"version": 1, "local_checks": ["test"]}` 保存为 `completion.json`，执行 `agent run "修复 CSV 解析" --thread parser --completion-policy completion.json`。检查名称对应下方配置。
 
 在 `.praxis/delivery_checks.json` 中配置可复用的验证命令。下面的例子适用于测试位于 `tests/` 的 Pytest 项目，可按项目已经配置好的解释器和测试入口调整。
 

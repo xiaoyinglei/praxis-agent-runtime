@@ -25,6 +25,7 @@ from typing import TYPE_CHECKING
 from praxis.protocol.policy import ResolvedPolicy, path_access
 
 if TYPE_CHECKING:
+    from praxis.protocol.json import JsonValue
     from praxis.protocol.permission import PermissionContext
     from praxis.protocol.tools import ResolvedUse
 
@@ -124,3 +125,6 @@ class ToolExecContext:
     workspace_preimages: Mapping[str, tuple[str, int]] | None = None
     process_workspace: Path | None = None
     process_checkpoint_id: str | None = None
+    write_intent: Mapping[str, JsonValue] | None = None
+    begin_write: Callable[[], None] | None = None
+    record_staged: Callable[[tuple[int, ...]], None] | None = None

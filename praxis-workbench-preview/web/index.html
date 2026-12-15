@@ -15,7 +15,13 @@
 <header class="windowbar">
   <div class="window-brand"><span class="brand-word">praxis<span>.</span></span><span class="window-divider"></span><span>工作台</span></div>
   <div class="window-state" id="window-state" hidden><span class="label-preview" id="environment-label">样例数据</span><span class="window-divider"></span><span class="local"><span class="signal"></span><span id="environment-state">本机预览</span></span></div>
-  <button class="utility settings-trigger" id="open-settings" type="button" hidden>设置</button>
+  <nav class="window-actions" id="workbench-menu" aria-label="工作台菜单" hidden>
+    <button class="utility" type="button" data-settings-page="plugins" aria-haspopup="dialog">扩展</button>
+    <button class="utility" type="button" data-settings-page="usage" aria-haspopup="dialog">用量</button>
+    <button class="utility" id="open-settings" type="button" aria-haspopup="dialog">设置</button>
+    <button class="utility profile-trigger" id="profile-trigger" type="button" data-settings-page="profile"
+      aria-label="个人资料" aria-haspopup="dialog">个人资料</button>
+  </nav>
 </header>
 <div class="workbench">
   <nav class="sidebar" aria-label="工作区与会话">
@@ -39,14 +45,14 @@
       <form id="composer">
         <label class="visually-hidden" for="draft">任务或后续消息</label>
         <div class="draft-inputs" id="draft-inputs" hidden></div>
-        <textarea id="draft" rows="2" spellcheck="false" placeholder="输入任务，或说明下一步想做什么…"></textarea>
+        <textarea id="draft" rows="2" spellcheck="false" placeholder="输入任务，或拖入文件和图片…"></textarea>
         <div class="composer-controls">
           <div class="composer-settings">
-            <button class="utility" id="attach-file" type="button" aria-label="添加文本附件" title="添加文本附件" hidden>＋</button>
+            <button class="utility" id="attach-file" type="button" aria-label="添加文件或图片" title="添加 Excel、Word、PDF、图片或文本" hidden>＋</button>
             <button class="utility" id="choose-skill" type="button" hidden>Skill</button>
             <label class="mode-control" title="选择下一轮的审批模式">
               <span id="mode-icon"></span><span class="visually-hidden">审批模式</span>
-              <select id="mode"><option value="manual">人工审批</option><option value="auto">按风险审批</option></select>
+              <select id="mode"><option value="manual">请求批准</option><option value="auto">帮我批准</option><option value="full">完全访问权限</option></select>
             </label>
             <span class="model-label" id="preview-model-label">deepseek-flash</span>
             <div class="turn-settings" id="turn-settings" hidden>
@@ -79,21 +85,48 @@
   </aside>
 </div>
 <div class="thread-actions" id="thread-actions" role="menu" aria-label="会话操作" hidden></div>
+<dialog class="workbench-settings directory-dialog" id="external-directory-dialog" aria-labelledby="external-directory-title">
+  <header class="settings-header">
+    <div><h2 id="external-directory-title">会话的外部目录</h2><p id="external-directory-thread"></p></div>
+    <form method="dialog"><button class="action">关闭</button></form>
+  </header>
+  <div class="directory-dialog-body">
+    <p>授权后，本会话可直接列出文件、读取文本和查看表格或 PDF。目录访问为只读。</p>
+    <div id="external-directory-list"></div>
+    <button id="add-external-directory" class="action primary" type="button">授权外部目录…</button>
+    <p id="external-directory-status" role="status"></p>
+  </div>
+</dialog>
 <dialog class="workbench-settings" id="settings" aria-labelledby="settings-title">
   <header class="settings-header">
     <div><h2 id="settings-title">Praxis 设置</h2><p id="settings-project"></p></div>
     <button class="action" id="close-settings" type="button" aria-label="关闭设置">关闭</button>
   </header>
-  <nav class="settings-nav" aria-label="设置分类">
-    <button type="button" data-settings-page="start">开始使用</button>
-    <button type="button" data-settings-page="models">模型</button>
-    <button type="button" data-settings-page="search">网页搜索</button>
-    <button type="button" data-settings-page="browser">浏览器</button>
-    <button type="button" data-settings-page="mcp">MCP</button>
-    <button type="button" data-settings-page="skills">Skills</button>
-    <button type="button" data-settings-page="plugins">插件</button>
-  </nav>
-  <div class="settings-body" id="settings-content"></div>
+  <div class="settings-layout">
+    <nav class="settings-nav" aria-label="设置分类">
+      <div class="settings-group" role="group" aria-labelledby="settings-general-label">
+        <span id="settings-general-label">工作台</span>
+        <button type="button" data-settings-page="start">开始使用</button>
+        <button type="button" data-settings-page="defaults">任务默认值</button>
+        <button type="button" data-settings-page="models">模型连接</button>
+        <button type="button" data-settings-page="execution">执行与审批</button>
+        <button type="button" data-settings-page="search">网页搜索</button>
+      </div>
+      <div class="settings-group" role="group" aria-labelledby="settings-extensions-label">
+        <span id="settings-extensions-label">扩展</span>
+        <button type="button" data-settings-page="plugins">插件</button>
+        <button type="button" data-settings-page="mcp">MCP 连接</button>
+        <button type="button" data-settings-page="skills">Skills</button>
+        <button type="button" data-settings-page="browser">浏览器</button>
+      </div>
+      <div class="settings-group" role="group" aria-labelledby="settings-personal-label">
+        <span id="settings-personal-label">个人</span>
+        <button type="button" data-settings-page="usage">用量</button>
+        <button type="button" data-settings-page="profile">个人资料</button>
+      </div>
+    </nav>
+    <section class="settings-body" id="settings-content" aria-labelledby="settings-page-title"></section>
+  </div>
   <footer class="settings-footer"><p id="settings-status" role="status" aria-live="polite"></p></footer>
 </dialog>
 <div class="toast" id="toast" role="status" hidden></div>

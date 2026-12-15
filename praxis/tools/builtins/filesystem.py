@@ -7,7 +7,7 @@ read 支持两种**互斥**模式:字节分页(``offset``/``max_bytes``)与行�
 二进制探测沿用首块空字节启发式。
 list_files 输出确定序的 ``<kind>\\t<bytes>\\t<相对路径>`` 清单:目录 ``d``、文件 ``f``、
 符号链接 ``l`` 且一律不跟随;地板目录子树从 ``FLOOR_ENTRIES`` 派生后跳过。
-write 用同目录 tmp + os.replace 原子落盘。
+write 在同一目录内暂存，核对原文件版本后安装。
 
 ToolResult 占位符约定(供 Task 12 管道):run() 返回的 ``tool_call_id`` 固定为
 "pending"(protocol 要求非空),``tool_name`` 为真实工具名;管道在持久化 item 时
@@ -28,10 +28,10 @@ import os
 import stat
 import unicodedata
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, BinaryIO, cast
 
+from praxis.atomic_fs import file_version, rename_noreplace, write_names
 from praxis.protocol.floor import FLOOR_ENTRIES, host_private_paths
 from praxis.protocol.json import JsonValue
 from praxis.protocol.sandbox import ToolExecContext
@@ -50,13 +50,16 @@ from praxis.protocol.tools import (
 )
 from praxis.tools.builtins.paths import (
     FileMutationConflictError,
+    FileSnapshot,
     atomic_write_text,
     bound_workspace_path,
     check_preimage,
     file_change,
-    file_version,
+    open_regular_file,
     parent_descriptor,
     read_file_snapshot,
+    read_target,
+    verify_file_snapshot,
     workspace_parent_descriptor,
     workspace_target,
 )
@@ -242,16 +245,6 @@ def _read_missing(path_value: str) -> ToolResult:
     )
 
 
-@contextmanager
-def _read_file(target: Path) -> Iterator[BinaryIO]:
-    with parent_descriptor(target) as parent:
-        fd = os.open(target.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
-        with os.fdopen(fd, "rb") as stream:
-            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
-                raise FileNotFoundError(target)
-            yield stream
-
-
 async def _read_preimage(
     target: Path, stream: BinaryIO, info: os.stat_result,
 ) -> dict[str, JsonValue] | None:
@@ -285,7 +278,7 @@ async def _read_line_page(
     max_lines: int,
     capture_preimage: bool,
 ) -> ToolResult:
-    with _read_file(target) as stream:
+    with open_regular_file(target) as stream:
         info = os.fstat(stream.fileno())
         size = info.st_size
         prefix = stream.read(_READ_SNIFF_BYTES)
@@ -360,7 +353,7 @@ async def _skip_lines(stream: BinaryIO, count: int) -> None:
             await asyncio.sleep(0)
 
 
-def create_read_tool(workspace: Path) -> Tool:
+def create_read_tool(workspace: Path, *, external_read_dirs: tuple[str, ...] = ()) -> Tool:
     validate_input = _validate_read_input
 
     async def run(
@@ -369,7 +362,7 @@ def create_read_tool(workspace: Path) -> Tool:
         args = validate_input(arguments)
         path_value = cast("str", args["path"])
         target = bound_workspace_path(workspace, path_value, exec_ctx.resolved_use)
-        capture_preimage = exec_ctx.workspace_preimages is not None
+        capture_preimage = exec_ctx.workspace_preimages is not None and target.is_relative_to(workspace.resolve())
         try:
             if args.get("start_line") is not None or args.get("max_lines") is not None:
                 return await _read_line_page(
@@ -380,7 +373,7 @@ def create_read_tool(workspace: Path) -> Tool:
                 )
             offset = cast("int", args.get("offset", 0))
             max_bytes = cast("int", args.get("max_bytes", _READ_DEFAULT_MAX_BYTES))
-            with _read_file(target) as stream:
+            with open_regular_file(target) as stream:
                 info = os.fstat(stream.fileno())
                 size = info.st_size
                 prefix = stream.read(_READ_SNIFF_BYTES)
@@ -412,25 +405,31 @@ def create_read_tool(workspace: Path) -> Tool:
     def resolve_use(arguments: Mapping[str, JsonValue]) -> ResolvedUse:
         return ResolvedUse(
             effects=frozenset({ToolEffect.READ_WORKSPACE}),
-            targets=(workspace_target(workspace, cast("str", arguments["path"])),),
+            targets=(read_target(workspace, cast("str", arguments["path"]), external_read_dirs),),
         )
 
     return Tool(
         definition=ToolDefinition(
             name="read",
             description=(
-                "Read a workspace text file in byte pages (offset/max_bytes, returns "
+                "Read a text file in the workspace or an authorized external directory "
+                "in byte pages (offset/max_bytes, returns "
                 "next_offset when truncated) or line pages (start_line/max_lines, returns "
                 "next_start_line when truncated). The two modes are mutually exclusive; "
                 "line pages are also bounded by an internal byte budget, and a line "
                 "larger than that budget is returned as a bounded preview with the "
                 "cursor advanced past it (use byte pages for the remainder). Binary "
-                "files are reported without their bytes."
+                "files are reported without their bytes. Repeated reads still inspect the file. "
+                "An unchanged result identifies the matching earlier receipt. Use the latest "
+                "body or narrow the requested range if more information is needed."
             ),
             input_schema={
                 "type": "object",
                 "properties": {
-                    "path": {"type": "string", "description": "File path relative to the workspace."},
+                    "path": {
+                        "type": "string",
+                        "description": "Workspace-relative path, or absolute path under an authorized directory.",
+                    },
                     "offset": {"type": "integer", "description": "Byte offset to start reading (default 0)."},
                     "max_bytes": {
                         "type": "integer",
@@ -471,7 +470,22 @@ def create_read_tool(workspace: Path) -> Tool:
     )
 
 
-def create_write_tool(workspace: Path) -> Tool:
+def _write_intent(
+    target: Path, parent: int, before: FileSnapshot | None, content: str,
+) -> dict[str, JsonValue]:
+    directory = os.fstat(parent)
+    return {
+        "v": 1, "kind": "conditional_file", "path": str(target),
+        "parent": (directory.st_dev, directory.st_ino),
+        "before": None if before is None else {
+            "sha256": before.image[0], "version": file_version(before.info), "mode": before.image[1],
+        },
+        "after": {"sha256": hashlib.sha256(content.encode("utf-8")).hexdigest(),
+                  "mode": before.image[1] if before is not None else 0o600},
+    }
+
+
+def create_write_tool(workspace: Path, *, allow_external: bool = False) -> Tool:
     workspace = workspace.resolve()
     validate_input = json_schema_input(
         {
@@ -492,14 +506,33 @@ def create_write_tool(workspace: Path) -> Tool:
         content = cast("str", args["content"])
         target = bound_workspace_path(workspace, cast("str", args["path"]), exec_ctx.resolved_use)
         trusted = exec_ctx.workspace_preimages
-        required_existing = trusted is not None and str(target) in trusted
+        intent = exec_ctx.write_intent
+        required_existing = intent is not None or (trusted is not None and str(target) in trusted)
+        inside = target.is_relative_to(workspace)
         try:
-            with workspace_parent_descriptor(
-                workspace, target, exec_ctx.workspace_write_fd, create=not required_existing,
-            ) as parent:
+            parent_scope = (
+                workspace_parent_descriptor(
+                    workspace, target, exec_ctx.workspace_write_fd, create=not required_existing,
+                )
+                if inside else parent_descriptor(target)
+            )
+            with parent_scope as parent:
                 before = read_file_snapshot(parent, target.name)
+                if before is not None and trusted is not None and str(target) not in trusted:
+                    return _result(
+                        "write", content="File preimage required. Read the current file before overwriting it.",
+                        status=ResultStatus.ERROR, metadata={}, error_code="baseline_required",
+                    )
                 check_preimage(target, before, trusted)
-                after = atomic_write_text(target, content, dir_fd=parent, before=before)
+                if intent is not None:
+                    if intent != _write_intent(target, parent, before, content) or exec_ctx.begin_write is None:
+                        raise FileMutationConflictError("write target changed after dispatch; read it again")
+                    exec_ctx.begin_write()
+                after = atomic_write_text(
+                    target, content, dir_fd=parent, before=before,
+                    operation=exec_ctx.dispatch_item_id if intent is not None else None,
+                    record_staged=exec_ctx.record_staged,
+                )
         except (FileMutationConflictError, FileExistsError) as exc:
             return _result(
                 "write", content=str(exc), status=ResultStatus.ERROR, metadata={}, error_code="write_conflict",
@@ -507,8 +540,9 @@ def create_write_tool(workspace: Path) -> Tool:
         metadata: dict[str, JsonValue] = {
             "path": str(target), "bytes_written": len(content.encode("utf-8")), "sha256": after[0],
         }
-        if trusted is not None:
+        if inside and (exec_ctx.workspace_write_fd is not None or trusted is not None):
             metadata["file_changes"] = (file_change(str(target), None if before is None else before.image, after),)
+            metadata["coverage"] = "exact"
         return _result(
             "write",
             content=f"wrote {target.name}",
@@ -519,17 +553,58 @@ def create_write_tool(workspace: Path) -> Tool:
     def resolve_use(arguments: Mapping[str, JsonValue]) -> ResolvedUse:
         return ResolvedUse(
             effects=frozenset({ToolEffect.WRITE_WORKSPACE}),
-            targets=(workspace_target(workspace, cast("str", arguments["path"])),),
+            targets=(workspace_target(workspace, cast("str", arguments["path"]), allow_external=allow_external),),
         )
 
+    def prepare_write(
+        args: Mapping[str, JsonValue], use: ResolvedUse, fd: int,
+    ) -> Mapping[str, JsonValue] | None:
+        target = bound_workspace_path(workspace, cast("str", args["path"]), use)
+        if not target.is_relative_to(workspace):
+            return None  # External writes never automatically replay.
+        try:
+            with workspace_parent_descriptor(workspace, target, fd) as parent:
+                before = read_file_snapshot(parent, target.name)
+                return _write_intent(target, parent, before, cast("str", args["content"]))
+        except FileNotFoundError:
+            return None  # Missing parents require mkdir and are ineligible for replay.
+
+    def restore_write(intent: Mapping[str, JsonValue], staged: Mapping[str, JsonValue], fd: int) -> None:
+        target = Path(str(intent["path"]))
+        temp, backup = write_names(str(staged["dispatch_item_id"]))
+        before, after = intent["before"], intent["after"]
+        if not isinstance(before, Mapping) or not isinstance(after, Mapping):
+            raise ValueError("cannot verify displaced file")
+        with workspace_parent_descriptor(workspace, target, fd) as directory:
+            parent = os.fstat(directory)
+            if intent["parent"] != (parent.st_dev, parent.st_ino):
+                raise ValueError("stale restore directory")
+            original = read_file_snapshot(directory, backup)
+            prepared = read_file_snapshot(directory, temp)
+            if (
+                original is None or original.image != (before["sha256"], before["mode"])
+                or file_version(original.info)[:-1] != tuple(cast("Sequence[int]", before["version"]))[:-1]
+                or prepared is None or prepared.image != (after["sha256"], after["mode"])
+                or file_version(prepared.info) != staged["version"]
+            ):
+                raise ValueError("stale restore evidence")
+            verify_file_snapshot(target.with_name(backup), directory, original)
+            rename_noreplace(directory, backup, directory, target.name)
+
+    path_description = "Use a workspace-relative file path."
+    if allow_external:
+        path_description += " An absolute external path requires authorization under the active approval mode."
     return Tool(
         definition=ToolDefinition(
             name="write",
-            description="Atomically write a text file inside the workspace (creates parent directories).",
+            description=(
+                "Write complete UTF-8 text. Read existing content first and re-read on a version conflict. "
+                "Relative paths may create parent directories. " + path_description
+            ),
             input_schema={
                 "type": "object",
                 "properties": {
-                    "path": {"type": "string", "description": "File path relative to the workspace."},
+                    "path": {"type": "string", "description": path_description},
                     "content": {"type": "string", "description": "Full UTF-8 file content."},
                 },
                 "required": ("path", "content"),
@@ -540,7 +615,9 @@ def create_write_tool(workspace: Path) -> Tool:
         run=run,
         static_effects=frozenset({ToolEffect.WRITE_WORKSPACE}),
         resolve_use=resolve_use,
-        idempotent=True,
+        prepare_write=prepare_write,
+        restore_write=restore_write,
+        idempotent=False,
         concurrency_safe=False,
         cancellation_mode=CancellationMode.COOPERATIVE,
         interrupt_behavior=InterruptBehavior.FINISH_CURRENT,
@@ -554,12 +631,11 @@ def _is_floor_directory_name(name: str) -> bool:
     return unicodedata.normalize("NFC", name).casefold() in _FLOOR_DIRECTORY_NAMES
 
 
-def _sorted_children(directory: Path) -> tuple[Path, ...]:
-    """单层按名字排序;不可读目录静默跳过(读路径对畸形输入是结果不是异常)。"""
+def _sorted_children(descriptor: int) -> list[str]:
     try:
-        return tuple(sorted(directory.iterdir(), key=lambda item: item.name))
+        return sorted(os.listdir(descriptor))
     except OSError:
-        return ()
+        return []
 
 
 def _iter_listed_entries(
@@ -577,31 +653,46 @@ def _iter_listed_entries(
     ``denied``(R-T11-2)对每个具体条目做执行侧 deny 过滤:命中者**连名字都不
     输出**,目录被拒时整棵子树不进入——deny 规则不能因目录级入口而失效。
     """
-    stack: list[Iterator[Path]] = [iter(_sorted_children(directory))]
-    while stack:
-        try:
-            child = next(stack[-1])
-        except StopIteration:
-            stack.pop()
-            continue
-        name = child.name
-        if _is_floor_directory_name(name):
-            continue
-        if not include_hidden and name.startswith("."):
-            continue
-        if denied is not None and denied(child):
-            continue
-        try:
-            info = child.lstat()
-        except OSError:
-            continue
-        yield child, info
-        if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
-            continue
-        stack.append(iter(_sorted_children(child)))
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    try:
+        if directory == directory.parent:
+            fd = os.open(directory, flags)
+        else:
+            with parent_descriptor(directory) as parent:
+                fd = os.open(directory.name, flags, dir_fd=parent)
+    except OSError:
+        return
+    stack = [(directory, fd, iter(_sorted_children(fd)))]
+    try:
+        while stack:
+            folder, descriptor, entries = stack[-1]
+            name = next(entries, None)
+            if name is None:
+                stack.pop()
+                os.close(descriptor)
+                continue
+            child = folder / name
+            if _is_floor_directory_name(name) or (not include_hidden and name.startswith(".")):
+                continue
+            if denied is not None and denied(child):
+                continue
+            try:
+                info = os.stat(name, dir_fd=descriptor, follow_symlinks=False)
+            except OSError:
+                continue
+            yield child, info
+            if stat.S_ISDIR(info.st_mode):
+                try:
+                    child_fd = os.open(name, flags, dir_fd=descriptor)
+                except OSError:
+                    continue
+                stack.append((child, child_fd, iter(_sorted_children(child_fd))))
+    finally:
+        for _, descriptor, _ in stack:
+            os.close(descriptor)
 
 
-def create_list_files_tool(workspace: Path) -> Tool:
+def create_list_files_tool(workspace: Path, *, external_read_dirs: tuple[str, ...] = ()) -> Tool:
     validate_input = json_schema_input(
         {
             "type": "object",
@@ -639,7 +730,7 @@ def create_list_files_tool(workspace: Path) -> Tool:
         # S-2:地板/私有目录逐条目判定(不只按目录名剪枝)。
         private_paths = host_private_paths()
         sources = permission_sources(
-            exec_ctx.permissions, workspace, private_paths=private_paths
+            exec_ctx.permissions, workspace, private_paths=private_paths, use_external_dirs=True,
         )
         def denied(path: Path) -> bool:
             return is_read_denied(sources, path, private_paths=private_paths)
@@ -649,11 +740,11 @@ def create_list_files_tool(workspace: Path) -> Tool:
         for child, info in _iter_listed_entries(
             target, include_hidden=include_hidden, denied=denied
         ):
-            relative = child.relative_to(root).as_posix()
+            label = child.relative_to(root).as_posix() if child.is_relative_to(root) else str(child)
             # 截断/游标只在真正可列出的条目上判定(不可列条目已在迭代器里跳过)
             if len(lines) == max_entries:
                 truncated = True
-                next_cursor = relative
+                next_cursor = label
                 break
             if stat.S_ISLNK(info.st_mode):
                 kind = "l"
@@ -661,7 +752,7 @@ def create_list_files_tool(workspace: Path) -> Tool:
                 kind = "d"
             else:
                 kind = "f"
-            lines.append(f"{kind}\t{info.st_size}\t{relative}")
+            lines.append(f"{kind}\t{info.st_size}\t{label}")
         return _result(
             "list_files",
             content="\n".join(lines),
@@ -679,15 +770,15 @@ def create_list_files_tool(workspace: Path) -> Tool:
         path_value = value if isinstance(value, str) and value else "."
         return ResolvedUse(
             effects=frozenset({ToolEffect.READ_WORKSPACE}),
-            targets=(workspace_target(workspace, path_value, allow_root=True),),
+            targets=(read_target(workspace, path_value, external_read_dirs, allow_root=True),),
         )
 
     return Tool(
         definition=ToolDefinition(
             name="list_files",
             description=(
-                "List a workspace directory tree in deterministic order: one "
-                "<kind>\\t<bytes>\\t<relative path> line per entry (d=directory, f=file, "
+                "List a workspace or authorized external directory tree in deterministic order: one "
+                "<kind>\\t<bytes>\\t<path> line per entry (d=directory, f=file, "
                 "l=symlink; symlinks are never followed). Hidden entries are skipped "
                 f"unless include_hidden=true; protected trees ({_FLOOR_DIRECTORY_TEXT}) "
                 "are always skipped. Entries denied by the permission policy "
@@ -701,7 +792,7 @@ def create_list_files_tool(workspace: Path) -> Tool:
                         "type": "string",
                         "minLength": 1,
                         "maxLength": 4_096,
-                        "description": "Directory path relative to the workspace (default '.').",
+                        "description": "Workspace-relative directory (default '.'), or authorized absolute directory.",
                     },
                     "max_entries": {
                         "type": "integer",

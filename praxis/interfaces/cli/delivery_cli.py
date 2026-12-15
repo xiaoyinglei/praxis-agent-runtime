@@ -63,6 +63,16 @@ def _json(value: object) -> str:
     return json.dumps(value, ensure_ascii=True, sort_keys=True)
 
 
+def echo_verification(result: TurnResult) -> None:
+    if result.verification == "not_requested":
+        return
+    typer.echo(f"  verification: {result.verification}  checks: {', '.join(result.verification_checks)}")
+    if result.verification_version:
+        typer.echo(f"  checked version: {result.verification_version}")
+    if result.verification_proof_ids:
+        typer.echo(f"  receipts: {', '.join(result.verification_proof_ids)}")
+
+
 def _operation_status(session: Session, result: TurnResult, json_output: bool) -> int:
     requests = {
         item.seq: item.payload
@@ -84,9 +94,12 @@ def _operation_status(session: Session, result: TurnResult, json_output: bool) -
         typer.echo(_json({
             "turn_id": result.turn_id, "status": result.status.value, "reason": result.reason,
             "output": result.output, "approvals": approvals, "unknown_calls": result.unknown_calls,
+            "verification": result.verification, "verification_version": result.verification_version,
+            "verification_checks": result.verification_checks, "verification_proof_ids": result.verification_proof_ids,
         }))
     else:
         typer.echo(f"turn {result.turn_id} {result.status.value}")
+        echo_verification(result)
         if result.output:
             typer.echo(result.output)
         for request in approvals:

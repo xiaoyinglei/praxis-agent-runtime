@@ -412,10 +412,14 @@ def test_exact_steering_survives_own_compaction_and_does_not_enter_next_turn(wor
             found = any(marker in (message.content or "") for message in request.messages)
             return _response(marker if found else "history summary")
 
-    adapter = Adapter([_response("A", "a.txt"), _response("first"), _response("second")])
+    adapter = Adapter([_response("stale", "a.txt"), _response("A", "a.txt"), _response("first"), _response("second")])
     session = sdk.open_session(workspace, adapter, policy=_policy())
     try:
         paused = asyncio.run(session.submit("first turn"))
+        assert paused.status is sdk.TurnStatus.PAUSED
+        stale, = [item for item in session.items() if item.kind == ItemKind.TOOL_RESULT]
+        assert stale.payload["status"] == "not_executed"
+        assert paused.pending_approvals[0].request_seq > stale.seq
         session._compact_limit_tokens = 1
         session._measure_tokens = lambda _request: 1000
         completed = asyncio.run(session.resume(paused.turn_id, approval={"same": "deny"}))

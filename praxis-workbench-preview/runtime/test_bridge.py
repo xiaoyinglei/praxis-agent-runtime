@@ -10,13 +10,20 @@ import tempfile
 import threading
 import time
 import unittest
+from base64 import b64encode
+from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
+import pymupdf
 import pytest
+from docx import Document
+from openpyxl import Workbook
 
 from praxis.adapters.sandbox.base import probe_backend
+from praxis.core.context import to_messages
+from praxis.interfaces.sdk import open_session_controls
 
 
 @pytest.mark.parametrize("op", ["resume", "decide", "mode"])
@@ -129,7 +136,10 @@ class BridgeTest(unittest.TestCase):
         self.launch()
 
     def launch(self):
-        env = os.environ | {"PRAXIS_CONFIG_DIR": str(self.base / "config")}
+        env = os.environ | {
+            "PRAXIS_CONFIG_DIR": str(self.base / "config"),
+            "PRAXIS_STATE_DIR": str(self.base / "state"),
+        }
         entry = Path(__file__).with_name("bridge.py")
         self.child = subprocess.Popen(
             [sys.executable, "-u", entry, "--scripted", self.script, "--scripted-delay", "0.25"],
@@ -264,6 +274,92 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual(check["metadata"]["exit_code"], 0)
         self.assertEqual(check["metadata"]["source_turn_id"], turn)
 
+    def test_turn_review_excludes_existing_edits_and_verifies_the_pinned_snapshot(self):
+        thread = "test-thread"
+        script = json.loads(self.script.read_text())
+        script[0]["tool_calls"].append({
+            "call_id": "read-report", "name": "read", "arguments": {"path": "report.txt"},
+        })
+        script[1]["tool_calls"][0]["arguments"]["content"] = "my existing edit\naccepted\n"
+        script[-1]["content"] = "## Changes\n\n- Report updated\n\n<script>alert(1)</script>"
+        self.script.write_text(json.dumps(script))
+        self.close()
+        self.launch()
+        report = self.workspace / "report.txt"
+        report.write_text("original\nbefore\n")
+        subprocess.run(["/usr/bin/git", "-C", self.workspace, "add", "report.txt"], check=True)
+        subprocess.run([
+            "/usr/bin/git", "-C", self.workspace, "-c", "user.name=Acceptance", "-c", "user.email=qa@example.test",
+            "-c", "commit.gpgsign=false", "commit", "-qm", "track report",
+        ], check=True)
+        report.write_text("my existing edit\nbefore\n")
+        (self.workspace / "scratch.txt").write_text("unrelated edit\n")
+
+        self.ok("submit", thread=thread, text="写报告", mode="ask", revision=0)
+        waiting = self.wait_for("paused")
+        turn = waiting["turn"]["id"]
+        self.ok(
+            "decide", thread=thread, turn=turn, request=waiting["turn"]["pending"][0]["seq"],
+            pause=waiting["turn"]["status_seq"], verdict="allow",
+        )
+        completed = self.wait_for("completed")
+        self.assertEqual(report.read_text(), "my existing edit\naccepted\n", completed["review"])
+        message = next(
+            item["payload"] for item in reversed(completed["items"]) if item["kind"] == "model_response"
+        )
+        self.assertIn("<h2>Changes</h2>", message["content_html"])
+        self.assertNotIn("<script>", message["content_html"])
+        review = self.ok("turn_diff", thread=thread, turn=turn)
+        self.assertEqual([file["path"] for file in review["files"]], ["report.txt"])
+        patch = review["files"][0]["patch"]
+        self.assertIn("\n my existing edit\n-before\n+accepted\n", patch)
+        self.assertNotIn("+my existing edit", patch)
+        worktree = {file["path"]: file["patch"] for file in self.ok("diff", thread=thread)["files"]}
+        self.assertIn("+my existing edit", worktree["report.txt"])
+        self.assertIn("scratch.txt", worktree)
+        self.assertFalse(review["checks"])
+
+        report.write_text("later edit\n")
+        config = self.workspace / ".praxis" / "delivery_checks.json"
+        config.write_text(json.dumps({"checks": {"report": {"command": "grep -x accepted report.txt"}}}))
+        self.close()
+        self.launch()
+        reopened = self.ok("turn_diff", thread=thread, turn=turn)
+        self.assertEqual(reopened["snapshot"], review["snapshot"])
+        self.assertEqual(reopened["files"], review["files"])
+        self.assertEqual(reopened["configured_checks"], ["report"])
+        self.assertIn("error", self.request("verify", thread=thread, turn=turn, check="report", checkpoint="0" * 40))
+        self.ok("verify", thread=thread, turn=turn, check="report", checkpoint=review["snapshot"])
+        if not probe_backend().available:
+            self.wait_for("failed")
+        else:
+            waiting = self.wait_for("paused")
+            verifying = waiting["turn"]
+            self.assertEqual(verifying["verification"], "pending")
+            self.assertEqual(verifying["verification_checks"], ["report"])
+            self.assertEqual(waiting["review_turn"], turn)
+            approval = next(item for item in waiting["items"] if item["seq"] == verifying["pending"][0]["seq"])
+            self.assertEqual(approval["payload"]["command_preview"], "grep -x accepted report.txt")
+            self.ok(
+                "decide", thread=thread, turn=verifying["id"], request=verifying["pending"][0]["seq"],
+                pause=verifying["status_seq"], verdict="allow",
+            )
+            checked = self.wait_for("completed")["turn"]
+            self.assertEqual(checked["verification"], "passed")
+            self.assertEqual(checked["verification_version"], review["snapshot"])
+            self.assertEqual(len(checked["verification_proof_ids"]), 1)
+        checked_review = self.ok("turn_diff", thread=thread, turn=turn)
+        check, = checked_review["checks"]
+        if probe_backend().available:
+            self.assertEqual(check["verification"], "passed")
+            self.assertIs(checked_review["workspace_matches_verification"], False)
+            self.assertEqual(check["payload"]["metadata"]["version"], review["snapshot"])
+            self.assertEqual(check["payload"]["metadata"]["exit_code"], 0)
+            self.assertIn("accepted", self.ok("artifact", thread=thread, seq=check["seq"])["text"])
+        else:
+            self.assertEqual(check["payload"]["error_message"], "sandbox_unavailable")
+        self.assertEqual(report.read_text(), "later edit\n")
+
     def test_model_stream_exposes_progress_and_usage_without_private_text(self):
         thread = "telemetry"
         self.ok("submit", thread=thread, text="运行用量检查", mode="on-request", revision=0)
@@ -315,6 +411,48 @@ class BridgeTest(unittest.TestCase):
             time.sleep(0.08)
         self.fail("second user message was never submitted")
 
+    def test_workbook_and_recognized_image_reach_the_model_as_one_attachment_batch(self):
+        self.close()
+        self.script.write_text(json.dumps([{"content": "已收到附件。"}]))
+        self.launch()
+        workbook = Workbook()
+        workbook.active.title = "新品统计"
+        workbook.active.append(["名称", "数量"])
+        workbook.active.append(["龙牌家装", 42])
+        workbook.create_sheet("明细").append(["规格", "高端款"])
+        output = BytesIO()
+        workbook.save(output)
+        workbook.close()
+        document = Document()
+        document.add_paragraph("合同正文测试")
+        word = BytesIO()
+        document.save(word)
+        with pymupdf.open() as document:
+            document.new_page().insert_text((36, 36), "PDF fixture 128")
+            pdf = document.tobytes()
+        files = [
+            {"name": "龙牌高端家装、新品数据统计表.xlsx", "data": b64encode(output.getvalue()).decode()},
+            {"name": "截图.png", "kind": "image-text", "data": b64encode("图片文字\n订单 123".encode()).decode()},
+            {"name": "合同.docx", "data": b64encode(word.getvalue()).decode()},
+            {"name": "说明.pdf", "data": b64encode(pdf).decode()},
+        ]
+        batch = self.ok("attach", thread="test-thread", revision=0, text="", files=files)
+        self.assertEqual([ref["name"] for ref in batch["attachments"]], [file["name"] for file in files])
+        bad = {"name": "bad.xlsx", "data": b64encode(b"invalid archive").decode()}
+        self.assertIn("error", self.request(
+            "attach", thread="test-thread", revision=batch["revision"], text="", files=[bad],
+        ))
+        self.ok("submit", thread="test-thread", revision=batch["revision"], text="")
+        turn = self.wait_for("completed")["turn"]["id"]
+        session = open_session_controls(self.workspace.resolve(), thread_id="test-thread", read_only=True)
+        try:
+            messages = to_messages(session.store.read_turn_items(turn), attachment_content=session.attachment_content)
+        finally:
+            session.close()
+        content = next(message.content for message in messages if message.role == "user")
+        for text in ("新品统计", "龙牌家装\t42", "明细", "高端款", "订单 123", "合同正文测试", "PDF fixture 128"):
+            self.assertIn(text, content)
+
     def test_draft_revisions_guard_submission(self):
         thread = "draft-thread"
         draft = self.ok("draft", thread=thread, text="first", revision=0)
@@ -324,6 +462,100 @@ class BridgeTest(unittest.TestCase):
         )
         self.assertEqual(self.ok("view", thread=thread)["draft"]["revision"], changed["revision"])
         self.assertEqual(self.ok("view", thread=thread)["draft"]["text"], "second")
+
+    def test_selected_external_directory_is_read_only_and_scoped_to_the_conversation(self):
+        directory = self.base.resolve() / "下载资料"
+        directory.mkdir()
+        source = directory / "原文件.txt"
+        source.write_text("项目外的测试内容")
+        hidden = self.base.resolve() / "未授权.txt"
+        hidden.write_text("不可读取")
+        link = directory / "跳转.txt"
+        link.symlink_to(hidden)
+        denied = directory / "策略禁止.txt"
+        denied.write_text("策略保护的内容")
+        policy = self.workspace / ".praxis" / "permissions.json"
+        policy.parent.mkdir(exist_ok=True)
+        policy.write_text(json.dumps({"filesystem": [{"path": str(denied), "access": "deny"}]}))
+        workbook = Workbook()
+        workbook.active.append(["销量", 42])
+        workbook.save(directory / "报表.xlsx")
+        workbook.close()
+        self.close()
+        calls = [
+            ("read", {"path": str(source)}),
+            ("list_files", {"path": str(directory)}),
+            ("inspect_data_file", {"path": str(directory / "报表.xlsx")}),
+            ("read", {"path": str(link)}),
+            ("read", {"path": str(denied)}),
+            ("write", {"path": str(source), "content": "不能写入"}),
+        ]
+        self.script.write_text(json.dumps([
+            {"content": "", "tool_calls": [
+                {"call_id": f"directory-{index}", "name": name, "arguments": arguments}
+                for index, (name, arguments) in enumerate(calls)
+            ]},
+            {"content": "已核对。"},
+        ]))
+        self.launch()
+        self.ok("submit", thread="granted", revision=0, text="读取资料", mode="on-request",
+                external_read_dirs=[str(directory)])
+        allowed = self.wait_for("completed", "granted")
+        results = [item["payload"] for item in allowed["items"] if item["kind"] == "tool_result"]
+        for tool, fragment in (("read", "项目外的测试内容"), ("list_files", "原文件.txt"),
+                               ("inspect_data_file", "销量")):
+            result = next(item for item in results if item["tool_name"] == tool and item["status"] == "ok")
+            self.assertIn(fragment, json.dumps(result, ensure_ascii=False))
+        self.assertEqual(sum(item["status"] == "ok" for item in results), 3)
+        self.assertEqual(source.read_text(), "项目外的测试内容")
+        listing = next(item for item in results if item["tool_name"] == "list_files")
+        self.assertNotIn(denied.name, json.dumps(listing, ensure_ascii=False))
+
+        for thread, revision in (("ungranted", 0), ("granted", allowed["draft_revision"])):
+            self.ok("submit", thread=thread, revision=revision, text="读取资料", mode="on-request")
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                view = self.ok("view", thread=thread)
+                if (view["turn"] and view["turn"]["status"] == "completed" and not view["busy"]
+                        and view["turn"]["id"] != allowed["turn"]["id"]):
+                    results = [item["payload"] for item in view["items"]
+                               if item["kind"] == "tool_result" and item["turn"] == view["turn"]["id"]]
+                    self.assertEqual(len(results), len(calls))
+                    self.assertTrue(all(item["status"] != "ok" for item in results))
+                    break
+                time.sleep(0.08)
+            else:
+                self.fail(f"external directory check did not finish in {thread}")
+
+    def test_desktop_modes_edit_external_files_only_after_approval_or_full_access(self):
+        target = self.base.resolve() / "桌面说明.txt"
+        self.close()
+        self.script.write_text(json.dumps([
+            {"content": "", "tool_calls": [
+                {"call_id": "inside", "name": "write", "arguments": {"path": "local.txt", "content": "inside"}},
+                {"call_id": "outside", "name": "write", "arguments": {"path": str(target), "content": "outside"}},
+            ]},
+            {"content": "本轮结束。"},
+        ]))
+        self.launch()
+        for mode in ("ask", "on-request", "bypass"):
+            with self.subTest(mode=mode):
+                target.unlink(missing_ok=True)
+                thread = "desktop-" + mode
+                self.ok("submit", thread=thread, text="编辑两份说明", mode=mode, revision=0, desktop_approval=True)
+                if mode != "bypass":
+                    self.wait_for("paused", thread)
+                    pending = self.ok("view", thread=thread, mode=mode, desktop_approval=True)["turn"]
+                    self.assertEqual((self.workspace / "local.txt").read_text(), "inside")
+                    self.assertFalse(target.exists())
+                    self.assertEqual(len(pending["pending"]), 1)
+                    self.ok("decide", thread=thread, turn=pending["id"], pause=pending["status_seq"],
+                            request=pending["pending"][0]["seq"], verdict="allow", mode=mode, desktop_approval=True)
+                done = self.wait_for("completed", thread)
+                self.assertEqual(done["turn"]["full_access"], mode == "bypass")
+                self.assertEqual(target.read_text(), "outside")
+                if mode == "bypass":
+                    self.assertFalse(any(item["kind"] == "approval_request" for item in done["items"]))
 
     def test_switch_to_automatic_rechecks_a_pending_tool_under_the_same_turn(self):
         thread = "mode-thread"
