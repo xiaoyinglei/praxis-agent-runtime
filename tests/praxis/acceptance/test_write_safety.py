@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 from typer.testing import CliRunner
 
+from praxis.adapters.sandbox.base import probe_backend
 from praxis.interfaces import sdk
 from praxis.interfaces.cli import app
 from praxis.interfaces.host import _run_job
@@ -205,9 +206,24 @@ def test_review_accounts_for_command_write_capability(tmp_path: Path, write: boo
         if result.status == "paused":
             result = asyncio.run(session.resume(result.turn_id, approval={"c": "allow"}))
         assert result.status == "completed"
-        dispatch, = [i for i in session.items() if i.kind == "tool_call"]
-        receipt, = [i for i in session.items() if i.kind == "tool_result"]
-        assert receipt.payload["status"] == "ok"
+        items = session.items()
+        dispatches = [i for i in items if i.kind == "tool_call"]
+        receipt, = [i.payload for i in items if i.kind == "tool_result"]
+        assert receipt["call_id"] == "c"
+        assert receipt["tool_name"] == ("bash" if write else "search_text")
+        # Both tools launch a process. Without a sandbox, refusal precedes dispatch.
+        if not probe_backend().available:
+            assert (receipt["status"], receipt["error_code"], receipt["error_message"]) == (
+                "denied", "permission_denied", "sandbox_unavailable",
+            )
+            assert not dispatches and "dispatch_item_id" not in receipt
+            assert note.read_text() == "before"
+            assert session.review_turn(result.turn_id) == (None, [], False)
+            return
+
+        dispatch, = dispatches
+        assert receipt["status"] == "ok"
+        assert receipt["dispatch_item_id"] == dispatch.item_id
         assert note.read_text() == ("changed" if write else "before")
         assert dispatch.payload["workspace_writable"] is write
         assert session.review_turn(result.turn_id) == (None, [], write)
