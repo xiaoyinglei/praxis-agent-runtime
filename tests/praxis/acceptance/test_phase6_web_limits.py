@@ -127,7 +127,8 @@ def test_public_resume_reuses_original_web_budget_and_workspace_policy(tmp_path:
             {"call_id": "approve-write", "name": "write", "arguments": {"path": "origin.txt", "content": "approved"}},
         ]},
     ])
-    _run(cli, "run", "Use the original permissions.", "--thread", _THREAD, "--scripted", str(initial), code=2)
+    _run(cli, "run", "Use the original permissions.", "--tool-mode", "full", "--thread", _THREAD,
+         "--scripted", str(initial), code=2)
     controls = open_session_controls(cli.workspace, thread_id=_THREAD, read_only=True)
     try:
         (turn,) = controls.turns()

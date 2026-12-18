@@ -626,6 +626,7 @@ def test_approved_fetch_sends_only_to_the_bound_url(
 
     async def run() -> None:
         session = open_session(ws, ScriptedAdapter([
+            resp("", (("discover", "discover_tools", {"query": "web_fetch"}),)),
             resp("", (("fetch", "web_fetch", {"url": initial, "render": False}),)),
             resp("checked"),
         ]))
@@ -637,7 +638,9 @@ def test_approved_fetch_sends_only_to_the_bound_url(
             assert result.status is TurnStatus.COMPLETED
             assert resolver.calls == [("first.test", 443)]
             assert len(backend.connects) == 1
-            (tool_result,) = [item for item in session.items() if item.kind == ItemKind.TOOL_RESULT]
+            (discovery, tool_result) = [item for item in session.items() if item.kind == ItemKind.TOOL_RESULT]
+            assert discovery.payload["status"] == "ok"
+            assert "web_fetch" in discovery.payload["metadata"]["selected"]
             if redirect:
                 assert tool_result.payload["error_code"] == "denied"
                 assert tool_result.payload["error_message"] == f"approval required for {redirect.split('/')[2]}"
@@ -675,6 +678,7 @@ def test_approved_web_search_sends_the_provider_request(
     async def run() -> None:
         nonlocal config
         session = open_session(ws, ScriptedAdapter([
+            resp("", (("discover", "discover_tools", {"query": "web_search"}),)),
             resp("", (("search", "web_search", {"query": "latest sample", "max_results": 2}),)),
             resp("checked"),
         ]))
@@ -692,7 +696,9 @@ def test_approved_web_search_sends_the_provider_request(
             result = await session.resume(pending.turn_id, approval={"search": "allow"})
             assert result.status is TurnStatus.COMPLETED
             assert len(backend.connects) == 1
-            (search_result,) = [item for item in session.items() if item.kind == ItemKind.TOOL_RESULT]
+            (discovery, search_result) = [item for item in session.items() if item.kind == ItemKind.TOOL_RESULT]
+            assert discovery.payload["status"] == "ok"
+            assert "web_search" in discovery.payload["metadata"]["selected"]
             assert search_result.payload["status"] == "ok"
             assert "Provider proof" in str(search_result.payload["content"])
             request = [item for item in session.items() if item.kind == ItemKind.APPROVAL_REQUEST][-1]

@@ -5,7 +5,7 @@
 - 超阈值 → 只写 ``summary`` + ``compaction_boundary`` 两条,正文绝不复制(B22);
 - **R-T9-2**:覆盖上界不得切断未闭合的声明窗口(否则后续结果会成为孤儿);
 - 摘要模型异常/空摘要 → 返回 ``None`` 且绝不 fail turn;
-- turn 接入每 turn 最多压缩一次(R-P4)。
+- 同一个 Turn 可跨多个窗口，自动提交必须缩小实际请求。
 """
 
 from __future__ import annotations
@@ -30,7 +30,7 @@ from praxis.core.compaction import (
     find_compacted_evidence,
     maybe_compact,
 )
-from praxis.core.context import build_context, elide_old_tool_outputs, to_messages
+from praxis.core.context import build_context, checkpoint_digest, elide_old_tool_outputs, retained_digest, to_messages
 from praxis.core.context_window import ContextWindow
 from praxis.core.events import EventBus
 from praxis.core.recovery import classify_pending
@@ -173,7 +173,10 @@ def test_writes_summary_and_boundary_only_and_never_copies_body(
     assert len(after) == len(before) + 2
     summary, boundary = after[-2], after[-1]
     assert (summary.kind, boundary.kind) == (ItemKind.SUMMARY, ItemKind.COMPACTION_BOUNDARY)
+    window_id = summary.payload["window_id"]
+    assert isinstance(window_id, str) and len(window_id) == 32
     assert summary.payload == {
+        "window_id": window_id,
         "text": "SUMMARY-TEXT",
         "covered_from": 1,
         "covered_to": 6,
@@ -190,7 +193,9 @@ def test_writes_summary_and_boundary_only_and_never_copies_body(
         },
     }
     assert boundary.payload == {
-        "algorithm_version": "v2",
+        "window_id": window_id, "previous_window_id": None,
+        "algorithm_version": "v4", "retained_digest": retained_digest(before[6:]),
+        "checkpoint_digest": checkpoint_digest(summary.payload, boundary.payload),
         "covered_from": 1,
         "covered_to": 6,
         "source_through_seq": 8,
@@ -1193,3 +1198,476 @@ def test_compaction_carries_late_summary_before_more_recent_reads(store, tmp_pat
     messages = to_messages(reopened)
     assert [m.role for m in messages] == ["user", "user", "assistant", "tool"]
     assert messages[-1].tool_call_id == "latest" and messages[-1].content == "latest"
+
+
+def test_page_resume_survives_summary_and_reopen(store, tmp_path):
+    store.ensure_thread(THREAD)
+    store.append_items(THREAD, TURN, [
+        ItemEntry(ItemKind.MODEL_RESPONSE, {"tool_calls": [
+            {"call_id": "page", "name": "read", "arguments": {"path": "input.txt", "max_lines": 5}},
+        ]}),
+        ItemEntry(ItemKind.TOOL_RESULT, {
+            "call_id": "page", "tool_name": "read", "status": "ok", "truncated": True,
+            "metadata": {"next_start_line": 6, "private": "HIDDEN"},
+        }),
+        ItemEntry(ItemKind.MODEL_RESPONSE, {"content": "next step"}),
+    ])
+    window, _ = store.snapshot(lambda conn: ContextWindow(THREAD).advance(conn, TURN))
+    outcome = asyncio.run(maybe_compact(
+        store=store, adapter=_summary_adapter("started"), thread_id=THREAD, turn_id=TURN,
+        items=window, limit_tokens=1, keep_tail_items=0, artifacts=ArtifactStore(tmp_path / "archive"),
+        measure_tokens=_measure,
+    ))
+    assert outcome and outcome.compacted
+    reopened, _ = store.snapshot(lambda conn: ContextWindow(THREAD).advance(conn, TURN))
+    text = "\n".join(m.content for m in to_messages(reopened))
+    assert "next_start_line=6" in text and "HIDDEN" not in text
+
+
+def test_actual_request_rejects_growth_and_keeps_original(store, bus, workspace):
+    items = _seed(store, [ItemEntry(ItemKind.USER_MESSAGE, {"text": "short"}) for _ in range(10)])
+    create_turn(store, turn_id=TURN, thread_id=THREAD, binding={})
+    adapter = ScriptedAdapter([_response("expansion " * 900), _response("done")])
+    deps = _turn_deps(store, bus, workspace, adapter, compact_limit_tokens=1)
+    result = asyncio.run(run_turn(deps, TurnState(TURN, THREAD)))
+    assert result.output == "done"
+    assert [m.content for m in adapter.last_request.messages].count("short") == len(items)
+    assert not any(i.kind in (ItemKind.SUMMARY, ItemKind.COMPACTION_BOUNDARY) for i in store.read_items(THREAD))
+
+
+def test_segmented_summary_only_commits_complete_history(store, bus, workspace):
+    from dataclasses import replace
+
+    _seed(store, [ItemEntry(ItemKind.MODEL_RESPONSE, {"content": "alpha beta gamma " * 2000})])
+    create_turn(store, turn_id=TURN, thread_id=THREAD, binding={})
+    store.append_items(THREAD, TURN, [
+        ItemEntry(ItemKind.USER_MESSAGE, {"text": "Original"}),
+        ItemEntry(ItemKind.STEERING, {"text": "Correction"}),
+    ])
+    prompts = []
+
+    class SegmentAdapter(ScriptedAdapter):
+        async def complete(self, req):
+            prompts.append(req.messages[0].content)
+            return _response("part")
+
+    adapter = SegmentAdapter([_response("done")])
+    deps = replace(_turn_deps(store, bus, workspace, adapter, compact_limit_tokens=500),
+                   context_window_tokens=4096, summary_prompt_max_chars=4096,
+                   model_settings=ModelSettings(max_output_tokens=512))
+    result = asyncio.run(run_turn(deps, TurnState(TURN, THREAD)))
+    assert result.output == "done"
+    assert 1 < len(prompts) <= 32 and all(len(p) <= 4096 for p in prompts)
+    assert all("Correction" not in p for p in prompts)
+    items = store.read_items(THREAD)
+    boundary, = [i for i in items if i.kind == ItemKind.COMPACTION_BOUNDARY]
+    assert boundary.payload["input_tokens_after"] < boundary.payload["input_tokens_before"]
+    assert boundary.payload["covered_seqs"] == (1,)
+    assert [m.content for m in adapter.last_request.messages][-2:] == ["Original", "Correction"]
+
+
+def test_reactive_overflow_shrinks_request_before_retry(store, bus, workspace):
+    from dataclasses import replace
+
+    from praxis.protocol.retry import ModelFailure, ModelUnavailableError
+
+    _seed(store, [ItemEntry(ItemKind.MODEL_RESPONSE, {"content": "historical " * 600})])
+    create_turn(store, turn_id=TURN, thread_id=THREAD, binding={})
+    store.append_items(THREAD, TURN, [ItemEntry(ItemKind.USER_MESSAGE, {"text": "continue"})])
+    sizes = []
+
+    class Overflow(ScriptedAdapter):
+        async def stream(self, req):
+            sizes.append(_measure(req))
+            if len(sizes) == 1:
+                raise ModelUnavailableError(ModelFailure("context_overflow", "", False, None, False, "request"))
+            async for event in super().stream(req):
+                yield event
+
+    adapter = Overflow([_response("summary"), _response("done")])
+    deps = replace(_turn_deps(store, bus, workspace, adapter, compact_limit_tokens=9000),
+                   context_window_tokens=100_000)
+    result = asyncio.run(run_turn(deps, TurnState(TURN, THREAD)))
+    assert result.output == "done" and len(sizes) == 3 and sizes[-1] < sizes[0]
+
+
+def test_invalid_checkpoint_replays_original_without_untrusted_summary(store):
+    _seed(store, [ItemEntry(ItemKind.USER_MESSAGE, {"text": "original"})])
+    store.append_items(THREAD, TURN, [
+        ItemEntry(ItemKind.SUMMARY, {"text": "corrupt", "window_id": "a", "source_through_seq": 1}),
+        ItemEntry(ItemKind.COMPACTION_BOUNDARY, {
+            "algorithm_version": "v2", "source_through_seq": 1, "retained_seqs": (), "window_id": "b",
+        }),
+    ])
+    restored = store.snapshot(lambda conn: ContextWindow(THREAD).advance(conn, TURN))[0]
+    assert [m.content for m in to_messages(restored)] == ["original"]
+
+
+def test_working_state_retains_scopes_and_observes_live_process_after_reopen(store):
+    from praxis.core.working_state import WorkingState
+
+    store.ensure_thread(THREAD)
+    store.append_items(THREAD, TURN, [
+        ItemEntry(ItemKind.MODEL_RESPONSE, {
+            "request_basis": {"instructions": {"sub/AGENTS.md": {}}},
+            "tool_calls": [{"call_id": "cmd", "name": "bash", "arguments": {}}],
+        }),
+    ])
+    dispatch, = store.append_items(THREAD, TURN, [
+        ItemEntry(ItemKind.TOOL_CALL, {"call_id": "cmd", "tool_name": "bash", "source": "builtin"}),
+    ])
+    sid = "cmd_" + dispatch.item_id
+    store.append_items(THREAD, TURN, [
+        ItemEntry(ItemKind.TOOL_RESULT, {
+            "tool_name": "bash", "status": "ok", "call_id": "cmd", "dispatch_item_id": dispatch.item_id,
+            "metadata": {"state": "running", "session_id": sid},
+        }),
+        ItemEntry(ItemKind.STEERING, {"text": "corrected"}),
+    ])
+    store.append_items(THREAD, None, [ItemEntry(ItemKind.STEERING, {"text": "thread constraint"})])
+    result = asyncio.run(maybe_compact(
+        store=store, adapter=_summary_adapter("omitted"), thread_id=THREAD, turn_id=TURN,
+        items=store.read_items(THREAD), limit_tokens=1, keep_tail_items=0, measure_tokens=_measure,
+    ))
+    assert result.compacted
+    live = store.snapshot(lambda conn: ContextWindow(THREAD).advance(conn, TURN))[0]
+    assert [m.content for m in to_messages(live)][-2:] == ["corrected", "thread constraint"]
+    state = WorkingState(TURN, store.read_turn_items(TURN))
+    assert state.scopes == ("AGENTS.md", "sub/AGENTS.md")
+    assert sid in state.notes(live, lambda _: "running")
+    assert "completed exit_code=7" in state.notes(live, lambda _: "completed exit_code=7")
+
+
+def test_wire_repairs_orphan_and_reused_ids_without_mutating_history():
+    from praxis.adapters.models.base import paired_messages
+    from praxis.protocol.models import ModelToolCall
+
+    call = ModelMessage(role="assistant", content="", tool_calls=(ModelToolCall("id", "read", {}),))
+    result = ModelMessage(role="tool", content="receipt", tool_call_id="id")
+    fixed = paired_messages([result, call, result, call, result])
+    assert fixed[0].role == "user" and "receipt" in fixed[0].content
+    assert fixed[1].tool_calls[0].call_id == fixed[2].tool_call_id == "id"
+    assert fixed[3].tool_calls[0].call_id == fixed[4].tool_call_id != "id"
+    assert call.tool_calls[0].call_id == result.tool_call_id == "id"
+
+
+def test_ten_windows_reopen_preserves_identity_and_indexed_evidence(store, tmp_path):
+    store.ensure_thread(THREAD)
+    artifacts = ArtifactStore(tmp_path / "archive")
+    store.append_items(THREAD, TURN, [ItemEntry(ItemKind.USER_MESSAGE, {"text": "original"})])
+    previous = None
+    for n in range(10):
+        store.append_items(THREAD, TURN, [
+            ItemEntry(ItemKind.STEERING, {"text": f"correction {n}"}),
+            ItemEntry(ItemKind.MODEL_RESPONSE, {"tool_calls": [
+                {"call_id": "repeat", "name": "read", "arguments": {"path": f"file-{n}"}},
+            ]}),
+            ItemEntry(ItemKind.TOOL_RESULT, {
+                "call_id": "repeat", "tool_name": "read", "status": "ok",
+                "content": [{"type": "text", "data": {"text": "durable evidence " * 110}}],
+            }),
+        ])
+        live, through = store.snapshot(lambda conn: ContextWindow(THREAD).advance(conn, TURN))
+        result = asyncio.run(maybe_compact(
+            store=store, adapter=_summary_adapter("handoff"), thread_id=THREAD, turn_id=TURN,
+            items=live, source_through_seq=through, limit_tokens=1, measure_tokens=_measure,
+            measure_replacement=lambda items: _measure(_summary_adapter().build_request(
+                to_messages(elide_old_tool_outputs(items)), (), ModelSettings(max_output_tokens=2048),
+            )), artifacts=artifacts, urgent=True,
+        ))
+        assert result.compacted
+        boundary = store.read_items(THREAD)[-1].payload
+        assert boundary["previous_window_id"] == previous
+        previous = boundary["window_id"]
+        assert boundary["input_tokens_before"] > boundary["input_tokens_after"]
+    live, _ = store.snapshot(lambda conn: ContextWindow(THREAD).advance(conn, TURN))
+    assert [i.payload["text"] for i in live if i.kind in (ItemKind.USER_MESSAGE, ItemKind.STEERING)] == [
+        "original", *(f"correction {n}" for n in range(10)),
+    ]
+    assert sum(i.kind == ItemKind.SUMMARY for i in live) == 1
+    assert find_compacted_evidence(store, artifacts, THREAD, TURN, "seq:4")[1] == 4
+    assert find_compacted_evidence(store, artifacts, THREAD, "other", "seq:4") is None
+
+
+def test_partial_segment_failure_leaves_all_originals(store):
+    original = _seed(store, [ItemEntry(ItemKind.MODEL_RESPONSE, {"content": "large " * 1200})])
+    adapter = ScriptedAdapter([_response("first part"), _response("")])
+    result = asyncio.run(maybe_compact(
+        store=store, adapter=adapter, thread_id=THREAD, turn_id=TURN, items=original,
+        limit_tokens=1, measure_tokens=_measure, summary_prompt_max_chars=4096,
+        measure_replacement=lambda _: 0, urgent=True,
+    ))
+    assert result is None
+    assert store.read_items(THREAD) == original
+
+
+def test_provider_overflow_does_not_retry_unchanged_protected_input(store, bus, workspace):
+    from praxis.protocol.retry import ModelFailure, ModelUnavailableError
+
+    store.ensure_thread(THREAD)
+    create_turn(store, turn_id=TURN, thread_id=THREAD, binding={})
+    store.append_items(THREAD, TURN, [ItemEntry(ItemKind.USER_MESSAGE, {"text": "required"})])
+    attempts = []
+
+    class AlwaysFull(ScriptedAdapter):
+        async def stream(self, req):
+            attempts.append(req)
+            raise ModelUnavailableError(ModelFailure("context_overflow", "", False, None, False, "request"))
+            yield
+
+    deps = _turn_deps(store, bus, workspace, AlwaysFull([]), compact_limit_tokens=9999)
+    result = asyncio.run(run_turn(deps, TurnState(TURN, THREAD)))
+    assert result.status == TurnStatus.INTERRUPTED and result.reason == "context_overflow_no_progress"
+    assert len(attempts) == 1
+
+
+@pytest.mark.parametrize("shape", ["small-first", "small-last", "many"])
+def test_hard_limit_makes_progress_across_mixed_groups(store, bus, workspace, shape):
+    from dataclasses import replace
+
+    giant = "alpha beta gamma " * 2000
+    bodies = ["ok", giant] if shape == "small-first" else [giant, "ok"]
+    if shape == "many":
+        bodies = [f"Observation {i}: " + "one two three " * 54 for i in range(40)]
+    _seed(store, [ItemEntry(ItemKind.MODEL_RESPONSE, {"content": body}) for body in bodies])
+    create_turn(store, turn_id=TURN, thread_id=THREAD, binding={})
+    store.append_items(THREAD, TURN, [ItemEntry(ItemKind.USER_MESSAGE, {"text": "Continue"})])
+    requests = []
+
+    class Segments(ScriptedAdapter):
+        async def complete(self, req):
+            requests.append(req.messages[0].content)
+            return _response("short recap " * 19 if shape == "many" else "part")
+
+    adapter = Segments([_response("done")])
+    deps = replace(_turn_deps(store, bus, workspace, adapter, compact_limit_tokens=500),
+                   context_window_tokens=4096, summary_max_output_tokens=512,
+                   summary_prompt_max_chars=1024 if shape == "many" else 4096,
+                   model_settings=ModelSettings(max_output_tokens=512))
+    result = asyncio.run(run_turn(deps, TurnState(TURN, THREAD)))
+    assert result.output == "done"
+    live, _ = store.snapshot(lambda conn: ContextWindow(THREAD).advance(conn, TURN))
+    assert sum(i.kind == ItemKind.SUMMARY for i in live) == 1
+    assert len(requests) < 40
+    assert shape == "many" or any("gamma" in p for p in requests)
+
+
+@pytest.mark.parametrize("damage", ["lost_result", "bad_parent", "changed_summary", "bad_ref", "no_boundary"])
+def test_invalid_replacement_is_discarded_with_its_summary(store, damage):
+    entries = _basic_history()
+    old = _seed(store, entries)
+    outcome = asyncio.run(maybe_compact(
+        store=store, adapter=_summary_adapter("NEW"), thread_id=THREAD, turn_id=TURN,
+        items=old, limit_tokens=1, keep_tail_items=4, measure_tokens=_measure,
+    ))
+    assert outcome and outcome.compacted
+    summary, boundary = store.read_items(THREAD)[-2:]
+    b = thaw_json(boundary.payload)
+    sm = thaw_json(summary.payload)
+    if damage == "lost_result":
+        result = next(i for i in old if i.seq in b["retained_seqs"] and i.kind == ItemKind.TOOL_RESULT)
+        b["retained_seqs"].remove(result.seq)
+    elif damage == "bad_parent":
+        b["previous_window_id"] = "unrelated"
+    elif damage == "changed_summary":
+        sm["text"] = "different"
+    elif damage == "bad_ref":
+        b["retained_seqs"].append(0)
+
+    def corrupt(conn):
+        if damage == "no_boundary":
+            conn.execute("DELETE FROM items WHERE item_id=?", (boundary.item_id,))
+        for row, payload in ((summary, sm), (boundary, b)):
+            conn.execute("UPDATE items SET payload=? WHERE item_id=?", (json.dumps(payload), row.item_id))
+
+    store.transact(corrupt)
+    for replay in (False, True):
+        restored, _ = store.snapshot(lambda conn, mode=replay: ContextWindow(THREAD).advance(conn, TURN, replay=mode))
+        assert to_messages(restored) == to_messages(old)
+
+
+def test_rolling_handoff_stays_bounded_with_tight_prompt_cap(store):
+    from praxis.core.compaction import _summary_prompt
+
+    store.ensure_thread(THREAD)
+    store.append_items(THREAD, TURN, [ItemEntry(ItemKind.USER_MESSAGE, {"text": "original"})])
+    counts = []
+    for n in range(10):
+        store.append_items(THREAD, TURN, [
+            ItemEntry(ItemKind.MODEL_RESPONSE, {"content": f"Observation {n}: " + "one two three " * 54}),
+        ])
+        items, through = store.snapshot(lambda conn: ContextWindow(THREAD).advance(conn, TURN))
+        adapter = ScriptedAdapter([_response("short recap " * 19) for _ in range(3)])
+
+        def measure(history, current=adapter):
+            return _measure(current.build_request(to_messages(history), (), ModelSettings(max_output_tokens=512)))
+
+        result = asyncio.run(maybe_compact(
+            store=store, adapter=adapter, thread_id=THREAD, turn_id=TURN, items=items,
+            source_through_seq=through, limit_tokens=1, summary_prompt_max_chars=1024,
+            summary_max_output_tokens=512, context_window_tokens=4096, measure_tokens=_measure,
+            measure_replacement=measure, urgent=True,
+        ))
+        assert result and result.compacted
+        live, _ = store.snapshot(lambda conn: ContextWindow(THREAD).advance(conn, TURN))
+        assert sum(i.kind == ItemKind.SUMMARY for i in live) == 1
+        assert len(_summary_prompt(live)) <= 1024
+        counts.append(measure(live))
+    assert max(counts) < 2 * counts[0] + 100
+
+
+def test_soft_preflight_charges_restored_handoff_before_dispatch(store):
+    live = _seed(store, [
+        ItemEntry(ItemKind.SUMMARY, {"text": "prior facts"}),
+        ItemEntry(ItemKind.MODEL_RESPONSE, {"content": "recent work"}),
+        ItemEntry(ItemKind.MODEL_RESPONSE, {"content": "newest round"}),
+    ])
+    class NoDispatch(ScriptedAdapter):
+        async def complete(self, req):
+            pytest.fail("a marginal handoff should not incur a summary request")
+
+    adapter = NoDispatch([])
+
+    def estimate(items):
+        # The bare omission appears profitable. Reattaching the previous
+        # handoff and restored observations leaves only 203 tokens.
+        return 11994 if any(i.kind == ItemKind.SUMMARY for i in items) else 6500
+
+    result = asyncio.run(maybe_compact(
+        store=store, adapter=adapter, thread_id=THREAD, turn_id=TURN, items=live,
+        limit_tokens=8300, context_window_tokens=32000, measure_tokens=_measure,
+        request=adapter.build_request(to_messages(live), (), ModelSettings(max_output_tokens=2048)),
+        measured_tokens=12197, measure_replacement=estimate,
+    ))
+    assert result and not result.compacted and result.usage is None
+    assert store.read_items(THREAD) == live
+
+
+def test_receipt_cursor_and_recovery_without_archive(store, tmp_path):
+    from praxis.core.compaction import _summary_prompt
+
+    store.ensure_thread(THREAD)
+    entries = []
+    for n in range(40):
+        entries.extend([
+            ItemEntry(ItemKind.MODEL_RESPONSE, {"tool_calls": [
+                {"call_id": str(n), "name": "read", "arguments": {"path": "same.txt"}},
+            ]}),
+            ItemEntry(ItemKind.TOOL_RESULT, {
+                "call_id": str(n), "tool_name": "read", "status": "ok", "metadata": {},
+                "content": [{"type": "text", "data": {"text": "a" * 2600 + f"TARGET-{n}"}}],
+            }),
+        ])
+    store.append_items(THREAD, TURN, entries)
+    live = store.read_items(THREAD)
+    assert "seq:78" in _summary_prompt(live)
+    objects = ArtifactStore(tmp_path / "objects")
+    live_result = find_compacted_evidence(store, objects, THREAD, TURN, "seq:78", include_live=True)
+    assert live_result and b"TARGET-38" in live_result[2]
+    result = asyncio.run(maybe_compact(
+        store=store, adapter=_summary_adapter("handoff"), thread_id=THREAD, turn_id=TURN, items=live,
+        artifacts=objects, limit_tokens=1, keep_tail_items=0, summary_prompt_max_chars=50000, measure_tokens=_measure,
+    ))
+    assert result and result.compacted
+    with pytest.raises(ValueError, match="seq:78.*before:18 same.txt"):
+        find_compacted_evidence(store, objects, THREAD, TURN, "same.txt")
+    with pytest.raises(ValueError, match="seq:2.*seq:16"):
+        find_compacted_evidence(store, objects, THREAD, TURN, "before:18 same.txt")
+    first = find_compacted_evidence(store, objects, THREAD, TURN, "receipts:")
+    assert first and b"seq:80 read" in first[2] and b"before:18 receipts:" in first[2]
+    missing = ArtifactStore(tmp_path / "empty")
+    recovered = find_compacted_evidence(store, missing, THREAD, TURN, "seq:78")
+    assert recovered and recovered[1] == 78 and b"TARGET-38" in recovered[2]
+    assert find_compacted_evidence(store, missing, THREAD, "other", "seq:78", include_live=True) is None
+
+
+def test_failed_operations_and_active_skill_are_rebuilt_by_identity(store):
+    from types import SimpleNamespace
+
+    from praxis.core.working_state import WorkingState
+
+    store.ensure_thread(THREAD)
+
+    def record(name, args, metadata):
+        declaration, = store.append_items(THREAD, TURN, [ItemEntry(ItemKind.MODEL_RESPONSE, {
+            "tool_calls": [{"call_id": "c", "name": name, "arguments": args}],
+        })])
+        dispatch, = store.append_items(THREAD, TURN, [ItemEntry(ItemKind.TOOL_CALL, {
+            "window_seq": declaration.seq, "call_id": "c", "tool_name": name, "source": "builtin",
+        })])
+        item, = store.append_items(THREAD, TURN, [ItemEntry(ItemKind.TOOL_RESULT, {
+            "window_seq": declaration.seq, "tool_name": name, "call_id": "c",
+            "dispatch_item_id": dispatch.item_id, "status": "ok", "metadata": metadata,
+            "content": [{"type": "text", "data": {"text": "Run the isolated checks."}}],
+        })])
+        return item.seq
+
+    first = record("bash", {"command": "test a"}, {"exit_code": 1})
+    second = record("bash", {"command": "test b"}, {"exit_code": 2})
+    retry = record("bash", {"command": "test b"}, {"exit_code": 0})
+    record("invoke_skill", {"name": "review"}, {"skill_id": "review", "fingerprint": "original"})
+    state = WorkingState(TURN, store.read_turn_items(TURN))
+    original = SimpleNamespace(disable_model_invocation=False, fingerprint="original")
+    catalog = SimpleNamespace(get=lambda _: original)
+    notes = state.notes([], None, catalog)
+    assert f"seq:{first}" in notes and f"seq:{retry}" in notes and f"retry of seq:{second}" in notes
+    assert len(state.failures) == 1
+    assert "Run the isolated checks." in notes
+    original.fingerprint = "replaced"
+    changed = state.notes([], None, catalog)
+    assert "Revalidate" in changed and "Run the isolated checks." not in changed
+
+
+def test_soft_pressure_does_not_hide_the_tool_batch_just_requested(store):
+    entries = [ItemEntry(ItemKind.MODEL_RESPONSE, {"content": "older observations " * 180})]
+    entries.append(ItemEntry(ItemKind.MODEL_RESPONSE, {"tool_calls": [
+        {"name": "read", "call_id": str(i), "arguments": {"path": f"new-{i}"}} for i in range(3)
+    ]}))
+    entries.extend(ItemEntry(ItemKind.TOOL_RESULT, {
+        "tool_name": "read", "call_id": str(i), "status": "ok",
+        "content": [{"type": "text", "data": {"text": "fresh source " * 60}}],
+    }) for i in range(3))
+    live = _seed(store, entries)
+    adapter = _summary_adapter("past")
+
+    def size(items):
+        # System + tools, old round, latest batch, handoff. The latest batch
+        # alone fits, but keeping it puts the request above the soft target.
+        ids = {i.seq for i in items}
+        return 5000 + 3400 * (1 in ids) + 3200 * (2 in ids) + 500 * any(i.kind == ItemKind.SUMMARY for i in items)
+
+    result = asyncio.run(maybe_compact(
+        store=store, adapter=adapter, thread_id=THREAD, turn_id=TURN, items=live,
+        limit_tokens=8300, context_window_tokens=100000, measure_tokens=_measure,
+        request=adapter.build_request(to_messages(live), (), ModelSettings(max_output_tokens=2048)),
+        measured_tokens=size(live), measure_replacement=size,
+    ))
+    assert result and result.compacted
+    assert store.read_items(THREAD)[-1].payload["retained_seqs"] == (2, 3, 4, 5)
+
+
+def test_incremental_state_crossing_a_checkpoint_catches_up_hidden_receipts(store):
+    from praxis.core.working_state import WorkingState
+
+    prior = _seed(store, [ItemEntry(ItemKind.MODEL_RESPONSE, {"content": "begin"})])
+    state = WorkingState("previous", prior)
+    store.append_items(THREAD, "previous", [ItemEntry(ItemKind.MODEL_RESPONSE, {
+        "request_basis": {"instructions": {"pkg/AGENTS.md": {}}},
+        "tool_calls": [{"call_id": "x", "name": "bash", "arguments": {"command": "test"}}],
+    })])
+    dispatch, = store.append_items(THREAD, "previous", [ItemEntry(ItemKind.TOOL_CALL, {
+        "window_seq": 2, "call_id": "x", "source": "builtin", "tool_name": "bash",
+    })])
+    store.append_items(THREAD, "previous", [ItemEntry(ItemKind.TOOL_RESULT, {
+        "window_seq": 2, "call_id": "x", "tool_name": "bash", "dispatch_item_id": dispatch.item_id,
+        "metadata": {"exit_code": 7}, "status": "ok",
+    })])
+    result = asyncio.run(maybe_compact(
+        store=store, adapter=_summary_adapter("handoff"), thread_id=THREAD, turn_id="previous",
+        items=store.read_items(THREAD), limit_tokens=1, keep_tail_items=0, measure_tokens=_measure,
+    ))
+    assert result and result.compacted
+    store.snapshot(lambda conn: state.observe_window(conn, ContextWindow(THREAD).advance(conn, "previous")[0]))
+    full = WorkingState("previous", store.read_items(THREAD))
+    assert state.scopes == full.scopes == ("AGENTS.md", "pkg/AGENTS.md")
+    assert state.failures == full.failures and state.receipts["nonzero"][0] == 4

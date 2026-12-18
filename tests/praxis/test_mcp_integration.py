@@ -977,6 +977,12 @@ def test_single_loop_run_pauses_on_mcp_tool_ask(workspace: Path, tmp_path: Path)
                 {
                     "content": "",
                     "tool_calls": [
+                        {"call_id": "lookup", "name": "discover_tools", "arguments": {"query": "mcp.probe"}}
+                    ],
+                },
+                {
+                    "content": "",
+                    "tool_calls": [
                         {"call_id": "c1", "name": "mcp__probe__echo", "arguments": {"message": "hi"}}
                     ],
                 }
@@ -1061,6 +1067,9 @@ def test_chat_adds_and_disables_a_real_server_without_restarting(workspace: Path
         "call_id": "stdio-echo", "name": "mcp__probe__echo", "arguments": {"message": "hot-reload-marker"},
     }
     script.write_text(json.dumps([
+        {"content": "", "tool_calls": [
+            {"call_id": "lookup", "name": "discover_tools", "arguments": {"query": "mcp.probe"}},
+        ]},
         {"content": "", "tool_calls": [call]}, {"content": "first turn finished"},
         {"content": "", "tool_calls": [call]}, {"content": "second turn finished"},
     ]), encoding="utf-8")

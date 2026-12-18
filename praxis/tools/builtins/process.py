@@ -12,7 +12,7 @@ SIGTERM → 有界宽限 → SIGKILL 整组 → 收尾读取。信号发送、�
 - ``await_main_exit``:等主进程回收事件(returncode),不等管道 EOF——
   CPython 的 ``Process.wait()`` 把"进程退出"与"所有管道 EOF"混为一谈,
   后台孙进程持写端时会拖到孙进程自然退出(B20);
-- ``drain_stream``:持续读到 EOF,缓冲至多 ``limit`` 字节,超限字节仍读但丢弃
+- ``drain_stream``:持续读到 EOF,保留固定前缀和滚动后缀,超限后继续排空
   (停止读取会让管道灌满、阻塞子进程)。
 
 ``CommandExecution`` 为前台与 durable worker 共用主进程退出、排空与取消路径。
@@ -95,35 +95,58 @@ async def await_main_exit(proc: asyncio.subprocess.Process, timeout: float | Non
     return await asyncio.wait_for(poll(), timeout)
 
 
+_OMISSION = b"\n... output truncated; preserved head and tail ...\n"
+
+
+def bounded_preview(data: bytes, limit: int) -> bytes:
+    """Keep complete UTF-8 characters on both sides of an explicit omission."""
+    if len(data) <= limit:
+        return data
+    available = limit - len(_OMISSION)
+    head = available // 2
+    prefix = data[:head].decode("utf-8", "ignore").encode()
+    suffix = data[-(available - head):].decode("utf-8", "ignore").encode()
+    return prefix + _OMISSION + suffix
+
+
+class _StreamBuffer:
+    """Bounded head and rolling tail as in Codex unified_exec/head_tail_buffer.rs.
+
+    The durable log is a distinct, append-only prefix. Its byte positions never
+    move when the preview drops older bytes in the middle.
+    """
+
+    def __init__(self) -> None:
+        self.data = bytearray()
+        self.truncated = False
+
+    def append(self, chunk: bytes) -> None:
+        self.data.extend(chunk)
+        if len(self.data) > MAX_STREAM_BUFFER_BYTES:
+            self.truncated = True
+            # Keep one extra byte so bounded_preview can detect the omission.
+            head = MAX_STREAM_BUFFER_BYTES // 2
+            del self.data[head:-(MAX_STREAM_BUFFER_BYTES + 1 - head)]
+
+    def preview(self) -> bytes:
+        return bounded_preview(bytes(self.data), MAX_STREAM_BUFFER_BYTES)
+
+
 async def drain_stream(
     stream: asyncio.StreamReader,
-    buffer: list[bytes],
-    discarded: list[int],
+    buffer: _StreamBuffer,
     *,
-    limit: int,
     log: BinaryIO | None = None,
     on_truncate: Callable[[], None] | None = None,
 ) -> None:
-    """读到 EOF;已收字节留在 buffer,任务被取消也不丢。
-
-    buffer 至多 ``limit`` 字节;超限字节仍继续读但只计入 ``discarded``
-    ——停止读取会让管道灌满、阻塞子进程,那是另一种绑架。
-    """
-    buffered = 0
-    while True:
-        chunk = await stream.read(65536)
-        if not chunk:
-            return
-        kept = chunk[:max(0, limit - buffered)]
-        if kept:
-            buffer.append(kept)
-            if log is not None:
-                log.write(kept)
-        dropped = len(chunk) - len(kept)
-        if dropped and not discarded[0] and on_truncate is not None:
+    """Always drain both pipes, even after reaching the retention limit."""
+    while chunk := await stream.read(65536):
+        was_truncated = buffer.truncated
+        if log is not None and not was_truncated:
+            log.write(chunk[:MAX_STREAM_BUFFER_BYTES - len(buffer.data)])
+        buffer.append(chunk)
+        if not was_truncated and buffer.truncated and on_truncate is not None:
             on_truncate()
-        discarded[0] += dropped
-        buffered += len(kept)
 
 
 @dataclass(frozen=True, slots=True)
@@ -206,17 +229,15 @@ class CommandExecution:
     spawn 之后的三个阶段:
     - ``wait_terminal(timeout)``:等主进程退出/超时收敛,收尾读取,返回终态;
     - ``cancel()``:任何阶段取消的统一收敛(Finding 3),不留悬空任务/孤儿进程组;
-    - ``stdout_bytes``/``stderr_bytes``:已缓冲的头(≤``MAX_STREAM_BUFFER_BYTES``/路)。
+    - ``stdout_bytes``/``stderr_bytes``:有界首尾预览(≤``MAX_STREAM_BUFFER_BYTES``/路)。
     所有进程组信号都经 process.py 原语,本类不直接发送组信号。
     """
 
     def __init__(
         self,
         proc: asyncio.subprocess.Process,
-        out_buf: list[bytes],
-        err_buf: list[bytes],
-        out_discarded: list[int],
-        err_discarded: list[int],
+        out_buf: _StreamBuffer,
+        err_buf: _StreamBuffer,
         tasks: tuple[asyncio.Task[Any], ...],
         wait_task: asyncio.Task[int],
         kill_group: ProcessSignaler,
@@ -225,8 +246,6 @@ class CommandExecution:
         self._kill_group = kill_group
         self._out_buf = out_buf
         self._err_buf = err_buf
-        self._out_discarded = out_discarded
-        self._err_discarded = err_discarded
         self._tasks = tasks
         self._wait_task = wait_task
         self._out_task = tasks[0]
@@ -272,26 +291,12 @@ class CommandExecution:
         try:
             if proc.stdout is None or proc.stderr is None:
                 raise RuntimeError("bash process pipes were not created")
-            out_buf: list[bytes] = []
-            err_buf: list[bytes] = []
-            out_discarded: list[int] = [0]
-            err_discarded: list[int] = [0]
-            tasks.append(
-                asyncio.create_task(
-                    drain_stream(
-                        proc.stdout, out_buf, out_discarded, limit=MAX_STREAM_BUFFER_BYTES,
-                        log=logs[0] if logs is not None else None, on_truncate=on_truncate,
-                    )
-                )
-            )
-            tasks.append(
-                asyncio.create_task(
-                    drain_stream(
-                        proc.stderr, err_buf, err_discarded, limit=MAX_STREAM_BUFFER_BYTES,
-                        log=logs[1] if logs is not None else None, on_truncate=on_truncate,
-                    )
-                )
-            )
+            out_buf = _StreamBuffer()
+            err_buf = _StreamBuffer()
+            for index, (stream, buffer) in enumerate(((proc.stdout, out_buf), (proc.stderr, err_buf))):
+                tasks.append(asyncio.create_task(drain_stream(
+                    stream, buffer, log=logs[index] if logs is not None else None, on_truncate=on_truncate,
+                )))
             tasks.append(asyncio.create_task(proc.wait()))
         except BaseException:
             kill_group(proc.pid, signal.SIGKILL)
@@ -310,8 +315,6 @@ class CommandExecution:
             proc,
             out_buf,
             err_buf,
-            out_discarded,
-            err_discarded,
             (out_task, err_task, wait_task),
             wait_task,
             kill_group,
@@ -323,13 +326,13 @@ class CommandExecution:
 
     @property
     def truncated(self) -> bool:
-        return self._out_discarded[0] > 0 or self._err_discarded[0] > 0
+        return self._out_buf.truncated or self._err_buf.truncated
 
     def stdout_bytes(self) -> bytes:
-        return b"".join(self._out_buf)
+        return self._out_buf.preview()
 
     def stderr_bytes(self) -> bytes:
-        return b"".join(self._err_buf)
+        return self._err_buf.preview()
 
     async def wait_terminal(self, timeout: float) -> CommandOutcome:
         """等到主进程退出(超时则整组收敛),再把管道读到可读边界。"""

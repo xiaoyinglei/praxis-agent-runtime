@@ -61,6 +61,7 @@ def test_item_kind_matches_registered_writer_vocabulary() -> None:
         "write_restore",
         "summary",
         "compaction_boundary",
+        "context_diagnostic",
         "cancel_request",
         "budget_extension",
         "child_allocation",

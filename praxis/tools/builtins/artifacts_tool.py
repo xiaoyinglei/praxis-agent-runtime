@@ -14,7 +14,6 @@
 from __future__ import annotations
 
 import asyncio
-import codecs
 from collections.abc import Callable, Mapping
 from typing import cast
 
@@ -35,8 +34,7 @@ from praxis.protocol.tools import (
     ToolValidationError,
     json_schema_input,
 )
-
-PENDING_TOOL_CALL_ID = "pending"
+from praxis.tools.builtins.filesystem import PENDING_TOOL_CALL_ID, complete_text_page
 
 _DEFAULT_MAX_BYTES = 65_536
 # 必须严格小于本工具 max_model_output_bytes(200_000):否则取满一页会被管道
@@ -61,21 +59,9 @@ def _error(error_code: str, message: str) -> ToolResult:
     )
 
 
-def _decode_page(page: bytes, *, final: bool) -> tuple[str, int]:
-    """UTF-8 分页解码:页尾不完整的码点留给下一页,不产出替换字符。
-
-    ``final=True``(已到文件尾)时由解码器用 ``replace`` 兜底非法字节,
-    这就是"fail-open 读":坏字节不会让工具炸掉。
-    """
-    decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
-    text = decoder.decode(page, final=final)
-    pending = len(decoder.getstate()[0])
-    return text, len(page) - pending
-
-
 def create_read_artifact_tool(
     store: ArtifactReader, *,
-    find_original: Callable[[str, str], tuple[str, int, bytes] | None] | None = None,
+    find_original: Callable[[str, str], tuple[str | None, int | None, bytes] | None] | None = None,
 ) -> Tool:
     """Read an artifact or locate an original receipt in this Turn's compacted archive."""
     properties: dict[str, JsonValue] = {
@@ -86,7 +72,7 @@ def create_read_artifact_tool(
         "offset": {"type": "integer", "minimum": 0, "description": "Byte offset (default 0)."},
         "max_bytes": {
             "type": "integer", "minimum": 1, "maximum": _MAX_BYTES_LIMIT,
-            "description": f"Maximum bytes to return (default {_DEFAULT_MAX_BYTES}).",
+            "description": f"Byte budget (default {_DEFAULT_MAX_BYTES}). May exceed by up to 3 bytes for UTF-8.",
         },
     }
     schema: dict[str, JsonValue] = {
@@ -95,7 +81,11 @@ def create_read_artifact_tool(
     if find_original is not None:
         properties["find"] = {
             "type": "string", "minLength": 1, "maxLength": 1024,
-            "description": "Find a compacted receipt by exact string argument. For multiple matches use seq:N.",
+            "description": "Find by seq:N or exact archived argument, not output text. Use receipts: for the "
+                           "newest IDs, task.md for requirements and current plan, history: for the Turn journal, "
+                           "event:N for original user or assistant text. For older matches use before:N "
+                           "followed by a space and the same query. Prefix literal arguments that collide "
+                           "with special queries with arg: (e.g. arg:task.md for a file).",
         }
         schema.pop("required")
         schema["oneOf"] = ({"required": ("digest",)}, {"required": ("find",)})
@@ -129,9 +119,10 @@ def create_read_artifact_tool(
             return _error("invalid_input", str(exc))
         if data is None:
             return _error("artifact_not_found", f"no artifact for digest {digest}")
-        page = data[offset : offset + max_bytes]
-        has_more = offset + len(page) < len(data)
-        text, consumed = _decode_page(page, final=not has_more)
+        page = complete_text_page(data[offset : offset + max_bytes + 3], max_bytes)
+        consumed = len(page)
+        has_more = offset + consumed < len(data)
+        text = page.decode("utf-8", errors="replace")
         return ToolResult(
             tool_call_id=PENDING_TOOL_CALL_ID,
             tool_name=_TOOL_NAME,
@@ -139,7 +130,8 @@ def create_read_artifact_tool(
             status=ResultStatus.OK,
             truncated=has_more,
             metadata={
-                "digest": digest,
+                **({"digest": digest} if digest is not None else {}),
+                **({"journal_page": True} if digest is None and source_seq is None else {}),
                 "offset": offset,
                 "size_bytes": len(data),
                 "next_offset": offset + consumed if has_more else None,

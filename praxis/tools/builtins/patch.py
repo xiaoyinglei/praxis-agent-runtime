@@ -747,20 +747,19 @@ async def _apply_ops(
 
 def create_apply_patch_tool(workspace: Path) -> Tool:
     workspace = workspace.resolve()
-    validate_input = json_schema_input(
-        {
-            "type": "object",
-            "properties": {
-                "patch": {
-                    "type": "string",
-                    "minLength": 1,
-                    "maxLength": _MAX_PATCH_CHARS,
-                },
+    schema: dict[str, JsonValue] = {
+        "type": "object",
+        "properties": {
+            "patch": {
+                "type": "string",
+                "minLength": 1, "maxLength": _MAX_PATCH_CHARS,
+                "description": "Codex patch text, at most 30,000 characters.",
             },
-            "required": ("patch",),
-            "additionalProperties": False,
-        }
-    )
+        },
+        "required": ("patch",),
+        "additionalProperties": False,
+    }
+    validate_input = json_schema_input(schema)
 
     async def run(
         arguments: Mapping[str, JsonValue],
@@ -828,17 +827,7 @@ def create_apply_patch_tool(workspace: Path) -> Tool:
                 "traverse symlinks, and must name regular files; update targets are "
                 "limited to 64 MiB. Maximum patch length is 30,000 characters."
             ),
-            input_schema={
-                "type": "object",
-                "properties": {
-                    "patch": {
-                        "type": "string",
-                        "description": "Codex patch text, at most 30,000 characters.",
-                    },
-                },
-                "required": ("patch",),
-                "additionalProperties": False,
-            },
+            input_schema=schema,
         ),
         validate_input=validate_input,
         run=run,

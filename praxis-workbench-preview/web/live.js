@@ -657,7 +657,6 @@ function approvalPreview(raw) {
     write: ["将写入的文件内容", args.content],
     apply_patch: ["请求应用的补丁", args.patch],
     bash: ["将运行的命令", args.command],
-    run_python: [args.code != null ? "将运行的 Python 代码" : "将运行的脚本", args.code ?? args.script_path],
     verify_changes: ["将运行的检查命令", p.command_preview],
   })[p.tool_name] || [];
   if (typeof value !== "string") return "";

@@ -494,3 +494,18 @@ def test_read_artifact_finds_archived_source_with_current_turn(tmp_path: Path) -
     assert result.status is ResultStatus.OK
     assert result.metadata["source_seq"] == 34
     assert original.decode() == result.content[0].data["text"]
+
+
+def test_artifact_byte_cursor_advances_over_multibyte_code_points(tmp_path: Path) -> None:
+    store = ArtifactStore(tmp_path)
+    digest = store.put("文件A".encode())
+    tool = create_read_artifact_tool(store)
+    offset = 0
+    parts = []
+    while offset is not None:
+        result = asyncio.run(tool.run({"digest": digest, "offset": offset, "max_bytes": 1}, ToolExecContext()))
+        parts.append(result.text)
+        following = result.metadata["next_offset"]
+        assert following is None or following > offset
+        offset = following
+    assert "".join(parts) == "文件A"

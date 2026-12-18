@@ -563,7 +563,7 @@ _MAX_SKILL_ASSET_BYTES = 4_194_304
 _SKILL_ASSET_ROOT_SEGMENTS = frozenset({"scripts", "references"})
 
 # Q8 有意差异(相对旧 ``workspace/.praxis/runtime/scratch``):``.praxis`` 是
-# FLOOR_ENTRIES 的 ``deny`` 条目——沙箱内的 bash/run_python 读不到它会白拿一份
+# FLOOR_ENTRIES 的 ``deny`` 条目——沙箱内的 bash 读不到它会白拿一份
 # 资产;``.scratch`` 位于工作区内、不是地板,执行类工具可以直接消费。代价是
 # ``.scratch`` 不会被 git 自动忽略:工具描述里明确要求用户在 git 仓库中自行
 # gitignore 它(测试也钉住这一文案)。

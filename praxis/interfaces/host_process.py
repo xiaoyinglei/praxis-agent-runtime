@@ -134,10 +134,10 @@ def host_status(paths: HostPaths) -> dict[str, object]:
 
 def launch_host(
     paths: HostPaths, workspace: Path, *, model: str | None, scripted: Path | None, scripted_delay: float,
-    enable_memory: bool = False,
+    enable_memory: bool = False, tool_mode: str = "auto",
 ) -> dict[str, object]:
     args = [sys.executable, "-B", "-m", "praxis.interfaces.host", "--workspace", str(workspace.resolve()),
-            "--db-path", str(paths.db), "--generation", uuid4().hex]
+            "--db-path", str(paths.db), "--generation", uuid4().hex, "--tool-mode", tool_mode]
     if model is not None:
         args.extend(("--model", model))
     if scripted is not None:

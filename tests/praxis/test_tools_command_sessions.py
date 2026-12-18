@@ -157,13 +157,10 @@ def test_capacity_constants_are_literal() -> None:
 
 
 def test_delivery_command_docs_distinguish_candidate_from_live_git(tmp_path: Path) -> None:
-    from praxis.tools.builtins.python_tool import create_run_python_tool
-
-    for create in (create_bash_tool, create_run_python_tool):
-        description = create(tmp_path, isolated=True).definition.description
-        assert ".git" in description and "preview_changes" in description
-        assert "network_domains" not in description
-        assert "preview_changes" not in create(tmp_path).definition.description
+    description = create_bash_tool(tmp_path, isolated=True).definition.description
+    assert ".git" in description and "preview_changes" in description
+    assert "network_domains" not in description
+    assert "preview_changes" not in create_bash_tool(tmp_path).definition.description
 
 
 def test_bash_yield_schema_bounds(tmp_path: Path) -> None:
@@ -669,7 +666,8 @@ def test_manage_wait_returns_running_then_terminal(tmp_path: Path) -> None:
     assert not marker.exists()
 
 
-def test_manage_read_returns_window_and_cursor(tmp_path: Path) -> None:
+@pytest.mark.parametrize(("word", "budget"), [("hello", 5), ("你", 1)])
+def test_manage_read_returns_window_and_cursor(tmp_path: Path, word: str, budget: int) -> None:
     """R-T15-10:action=read 真接 CommandSessions.read(不再有无消费者的 schema)。"""
 
     async def scenario() -> tuple[Any, Any]:
@@ -678,12 +676,12 @@ def test_manage_read_returns_window_and_cursor(tmp_path: Path) -> None:
             bash = create_bash_tool(tmp_path, sessions=sessions)
             manage = create_manage_command_tool(sessions)
             started = await bash.run(
-                {"command": "echo hello-read; sleep 20", "yield_time_seconds": 0.3},
+                {"command": f"echo {word}-read; sleep 20", "yield_time_seconds": 0.3},
                 ToolExecContext(),
             )
             session_id = started.metadata["session_id"]
             first = await manage.run(
-                {"session_id": session_id, "action": "read", "offset": 0, "max_bytes": 5},
+                {"session_id": session_id, "action": "read", "offset": 0, "max_bytes": budget},
                 ToolExecContext(),
             )
             rest = await manage.run(
@@ -703,8 +701,8 @@ def test_manage_read_returns_window_and_cursor(tmp_path: Path) -> None:
             await sessions.aclose()
 
     first, rest = asyncio.run(scenario())
-    assert first.text == "hello"
-    assert first.metadata["next_offset"] == 5
+    assert first.text == word
+    assert first.metadata["next_offset"] == len(word.encode())
     assert rest.text.startswith("-read")
     assert isinstance(first.metadata["end_offset"], int)
 
@@ -1434,6 +1432,63 @@ def test_manage_command_accepts_integral_float_read_bounds(tmp_path: Path) -> No
             )
             assert result.text == "23"
             assert type(result.metadata["next_offset"]) is int
+        finally:
+            await sessions.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_terminal_preview_survives_reopen_without_changing_log_offsets(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        jobs = tmp_path / "jobs"
+        owner = CommandSessions(tmp_path, jobs_dir=jobs)
+        script = tmp_path / "build.py"
+        script.write_text(
+            "import sys, time\n"
+            "print('begin' + '界' * 30000, flush=True)\n"
+            "time.sleep(.5)\n"
+            "print('finish')\n"
+            "print('error' + 'x' * 100000 + 'last-error', file=sys.stderr)\n"
+            "sys.exit(17)\n"
+        )
+        try:
+            started = await create_bash_tool(tmp_path, sessions=owner).run(
+                {"command": "python3 build.py", "yield_time_seconds": 0.01}, ToolExecContext()
+            )
+            sid = started.metadata["session_id"]
+        finally:
+            await owner.aclose()
+        reopened = CommandSessions(tmp_path, jobs_dir=jobs)
+        try:
+            result = await create_manage_command_tool(reopened).run(
+                {"action": "wait", "session_id": sid, "wait_seconds": 5}, ToolExecContext()
+            )
+            assert result.metadata["exit_code"] == 17 and result.metadata["truncated"]
+            assert result.text.startswith("begin") and result.text.endswith("last-error\n")
+            assert "finish" in result.text and "�" not in result.text
+            assert result.text.count("output truncated") == 2
+            prefix = reopened.read(sid, stream="stderr", offset=15996, max_bytes=20)
+            assert prefix.data == "xxxx" and prefix.next_offset == prefix.end_offset == 16000
+        finally:
+            await reopened.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_managed_wait_and_read_expose_command_timeout(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        sessions = CommandSessions(tmp_path, jobs_dir=tmp_path / "jobs")
+        try:
+            started = await create_bash_tool(tmp_path, sessions=sessions).run(
+                {"command": "sleep 10", "yield_time_seconds": 0.01, "timeout_seconds": 1}, ToolExecContext()
+            )
+            manage = create_manage_command_tool(sessions)
+            for action in ("wait", "read"):
+                result = await manage.run(
+                    {"session_id": started.metadata["session_id"], "action": action}, ToolExecContext()
+                )
+                assert result.metadata["status"] == "completed"
+                assert result.metadata["timed_out"] is True
         finally:
             await sessions.aclose()
 

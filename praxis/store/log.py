@@ -74,6 +74,9 @@ CREATE TABLE IF NOT EXISTS turns(turn_id TEXT PRIMARY KEY, thread_id TEXT NOT NU
 CREATE TABLE IF NOT EXISTS items(item_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL,
   turn_id TEXT, seq INTEGER NOT NULL, kind TEXT NOT NULL, payload TEXT NOT NULL,
   created_at REAL NOT NULL, UNIQUE(thread_id, seq));
+CREATE TABLE IF NOT EXISTS compacted_receipts(
+  thread_id TEXT NOT NULL, source_seq INTEGER NOT NULL, summary_seq INTEGER NOT NULL,
+  PRIMARY KEY(thread_id, source_seq));
 CREATE INDEX IF NOT EXISTS items_turn ON items(turn_id, seq);
 CREATE INDEX IF NOT EXISTS items_turn_kind ON items(turn_id, kind, seq);
 CREATE INDEX IF NOT EXISTS items_thread_kind ON items(thread_id, kind, seq);
@@ -294,6 +297,17 @@ def read_thread_items_tx(
     return [item_from_row(row) for row in conn.execute(sql, params)]
 
 
+def receipt_archives_tx(conn: sqlite3.Connection, thread_id: str, seq: int | None) -> list[Item]:
+    """Use the atomic receipt index when available. Older archives have no index."""
+    if seq is not None and 0 < seq < 2**63:
+        row = conn.execute(
+            "SELECT summary_seq FROM compacted_receipts WHERE thread_id=? AND source_seq=?", (thread_id, seq),
+        ).fetchone()
+        if row:
+            return read_items_at_sequences_tx(conn, thread_id, [row[0]])
+    return read_thread_items_tx(conn, thread_id, kinds=(ItemKind.SUMMARY,), newest_first=True)
+
+
 def read_receipt_turn_tx(conn: sqlite3.Connection, thread_id: str, item_id: str) -> list[Item]:
     """Load the receipt's declaration and dispatch history, scoped to its owning Turn."""
     row = conn.execute(
@@ -411,6 +425,13 @@ def append_items_tx(
             "INSERT INTO items VALUES (?,?,?,?,?,?,?)",
             (item_id, thread_id, turn_id, base + i, entry.kind, payload_text, now),
         )
+        if entry.kind == ItemKind.SUMMARY:
+            receipts = entry.payload.get("receipt_seqs")
+            if isinstance(receipts, (tuple, list)):
+                conn.executemany(
+                    "INSERT OR IGNORE INTO compacted_receipts VALUES(?, ?, ?)",
+                    ((thread_id, seq, base + i) for seq in receipts if type(seq) is int and 0 < seq <= base),
+                )
         project_tool = turn_id is not None and entry.kind in TOOL_STATE_KINDS
         project_budget = turn_id is not None and entry.kind in BUDGET_INPUT_KINDS
         if project_tool or project_budget:

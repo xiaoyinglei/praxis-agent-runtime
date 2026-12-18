@@ -38,9 +38,10 @@ def _finish(store: Store, turn: str, seq: int, dispatch: str, status: str = "ok"
                    window_seq=seq, dispatch_item_id=dispatch, status=status)
 
 
-@pytest.mark.parametrize("tool,status", [("bash", "ok"), ("run_python", "error")])
+@pytest.mark.parametrize("status", ["ok", "error"])
 @pytest.mark.parametrize("fault", [None, "missing", "checkpoint", "session", "paths", "pending", "turn", "digest"])
-def test_only_exact_empty_command_receipts_cover_a_dispatch(store: Store, tool: str, status: str, fault: str | None):
+def test_only_exact_empty_command_receipts_cover_a_dispatch(store: Store, status: str, fault: str | None):
+    tool = "bash"
     window = _append(store, "t", "model_response", tool_calls=[{"call_id": "c", "name": tool, "arguments": {}}])
     ref = dict(tool_name=tool, call_id="c", window_seq=window.seq)
     checkpoint = dict(checkpoint_id="a" * 40, tree="b" * 40, trigger="pre_write", origin_id="test",

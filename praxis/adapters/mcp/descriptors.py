@@ -305,7 +305,8 @@ def _build_tool(
         # Q3:MCP never ships permission callbacks; the single decide owns policy.
         check_permission=None,
         source=ToolSource.MCP,
-        approval_binding=_descriptor_binding(descriptor, catalog_identity) if descriptor.endpoint_url else None,
+        discovery_group=f"mcp.{descriptor.server_name}",
+        approval_binding=_descriptor_binding(descriptor, catalog_identity or config_sha_at_connect),
     )
 
 

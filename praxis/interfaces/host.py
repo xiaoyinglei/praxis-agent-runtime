@@ -68,7 +68,7 @@ class ReadyPipe:
 async def _run_job(
     ledger: HostJobs, db: Path, job: HostJob, model: str | None,
     script: list[ModelResponse] | None, scripted_delay: float, stopping: Callable[[], bool],
-    memory_workspace: Path | None = None,
+    memory_workspace: Path | None = None, tool_mode: str = "auto",
 ) -> None:
     with ledger.claim_queued(job) as ownership:
         if ownership is None or stopping():
@@ -101,7 +101,7 @@ async def _run_job(
                 session = open_session(
                     workspace, adapter, model=model, thread_id=job.thread_id, db_path=db, resume_turn_id=job.turn_id,
                     run_sweep=False, extra_tools=bundle.tools, integrations=(bundle,),
-                    enable_memory=workspace == memory_workspace, consume_memory=False,
+                    tool_mode=tool_mode, enable_memory=workspace == memory_workspace, consume_memory=False,
                 )
             except (ChannelForbiddenError, KeyError, ValueError) as exc:
                 if not stopping():
@@ -150,7 +150,7 @@ async def _serve(
             adapter = ScriptedAdapter(script, delay_seconds=args.scripted_delay) if script is not None else None
             runtime = open_session(
                 args.workspace, adapter, model=args.model, db_path=paths.db, thread_id="default", tools=(),
-                run_sweep=False, enable_memory=args.enable_memory,
+                run_sweep=False, enable_memory=args.enable_memory, tool_mode=args.tool_mode,
             )
             if args.enable_memory:
                 memory_session = runtime
@@ -201,6 +201,7 @@ async def _serve(
                         pending[job.thread_id] = asyncio.create_task(
                             _run_job(
                                 ledger, paths.db, job, args.model, script, args.scripted_delay, stopping,
+                                tool_mode=args.tool_mode,
                                 memory_workspace=memory_session.workspace if memory_session is not None else None,
                             ),
                         )
@@ -263,6 +264,7 @@ def main() -> int:
     selection.add_argument("--model")
     selection.add_argument("--scripted", type=Path)
     parser.add_argument("--scripted-delay", type=float, default=0.0)
+    parser.add_argument("--tool-mode", choices=("auto", "full"), default="auto")
     parser.add_argument("--enable-memory", action="store_true")
     args = parser.parse_args()
     ready = ReadyPipe(args.ready_fd)

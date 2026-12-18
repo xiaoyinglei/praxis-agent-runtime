@@ -23,7 +23,7 @@ sequenceDiagram
 
 ```bash
 cd /absolute/project
-agent host start --model work
+agent host start --model work --tool-mode auto
 agent run "修复测试失败并验证" --thread repair --background
 agent host status
 agent status --thread repair
@@ -31,6 +31,10 @@ agent log --thread repair --after-seq 0
 ```
 
 `work` 是已配置的模型别名。队列回执包含 `job_id`、`thread_id`、`turn_id` 和 `state`，新任务的 `turn_id` 可在领取前为空。宿主、提交、状态、控制和恢复都使用相同工作区和数据库。使用独立库时，给这些命令传同一绝对 `--db-path`。
+
+工具模式在宿主启动时指定。默认 `auto` 按需发现工具，需要预先发布全部获准工具时，在 `agent host start` 上设置 `--tool-mode full`。向队列提交的 `agent run --background` 不接受单独的 `--tool-mode full`。旧 Turn 恢复时使用它的原始绑定。
+
+拿到 Turn ID 后，可用 `agent log --markdown TURN_ID` 导出该任务的公开时间线。后台宿主的队列任务和模型用 `bash` 启动的后台命令各有自己的标识。后者用 `manage_command` 和原 `session_id` 收取结果。[长任务日志与按需回读](guide.md#长任务日志与按需回读)
 
 入队事务记录工作区和数据库文件的设备号与 inode。领取时会在创建锁文件之前核实打开的目录，并在接纳任务时再核对身份。工作区被同名目录替换、队列从副本打开时，该副本或新目录上的旧任务会显示 `rejected`。原库里的任务可能仍在等待，重新提交前先查看原队列。
 
@@ -47,7 +51,7 @@ agent status TURN_ID --after-seq 0
 `REQUEST_SEQ` 是审批请求记录的序号。该命令写入决策，已启动的宿主可以消费就绪审批。用 `agent cancel TURN_ID` 请求取消某一轮。需要关闭后台进程时使用 `agent host stop`，宿主会停止领取任务并收尾运行中的工作。
 
 ```bash
-agent host start --model work
+agent host start --model work --tool-mode auto
 agent status TURN_ID
 agent resume TURN_ID --confirm --background
 ```

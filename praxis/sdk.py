@@ -89,7 +89,7 @@ async def open_session(
             budget=settings.budget,
             enable_memory=settings.enable_memory,
             enable_delivery=settings.enable_delivery,
-            defer_extensions=settings.defer_extensions,
+            tool_mode=settings.tool_mode,
             completion_policy=settings.completion_policy,
             extra_tools=bundle.tools,
             integrations=(bundle,),

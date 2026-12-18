@@ -7,6 +7,7 @@ SDK 的公开入口位于 `praxis`。带执行能力的 Session 需要异步生�
 | 提交新请求 | `agent run "任务" --thread csv` | `await session.submit("任务")` |
 | 查看 Turn 并比较已验收版本 | `agent status TURN_ID` | `controls.result(turn_id, compare_workspace=True)` |
 | 回放条目 | `agent log --thread csv --after-seq 0` | `controls.items(after_seq=0)` |
+| 导出单次执行历史 | `agent log --markdown TURN_ID` | `with open_reader(".") as reader: text = reader.markdown(turn_id)` |
 | 恢复中断 | `agent resume TURN_ID --confirm` | `await session.resume(turn_id, confirm=True)` |
 | 解决一次文件冲突 | `agent resume TURN_ID --resolve ID=keep_current` | `await session.resume(turn_id, resolutions={key: "keep_current"})` |
 | 只读检查执行日志 | `agent verify --db-path DB` | `with open_reader(db_path=path) as reader: report = reader.verify()` |
@@ -52,7 +53,7 @@ async def repair(workspace: Path) -> None:
     options = SessionOptions(
         budget=Limits(steps=20),
         completion_policy=CompletionPolicy(local_checks=("test",)),
-        defer_extensions=True,
+        tool_mode="auto",
     )
     async with open_session(workspace, options=options) as session:
         result = await session.submit("修复 CSV 解析并运行 test 检查")
@@ -60,7 +61,9 @@ async def repair(workspace: Path) -> None:
         print(result.verification_checks, result.verification_version, result.verification_proof_ids)
 ```
 
-前台 `agent run --defer-extensions` 对应 `SessionOptions(defer_extensions=True)`。开启后，模型可先通过 `discover_tools` 列出获准的 MCP 名称，再按名称取得说明，下一次请求携带对应的完整定义。每次发现都要消耗工具步骤。默认直接展示可用扩展。
+`SessionOptions(tool_mode="auto")` 是默认值，对应 CLI 的 `--tool-mode auto`。模型直接使用核心工具，按需发现网页、浏览器、数据检查和 MCP 工具。若可延迟目录比发现入口还小，或策略禁用了发现入口，直接展示获准的工具。`tool_mode="full"` 直接发布所有获准的定义，不注册发现入口。
+
+发现本身占用工具步骤。只有后续请求收到完整定义后才能调用。恢复同一 Turn 时使用原模式并重新校验工具版本和权限。新 Turn 不沿用上一个 Turn 的发现记录。详见[工具按需发现](guide.md#工具按需发现)。
 
 ## 恢复与异常
 
@@ -114,6 +117,16 @@ with open_reader(".") as reader:
     print(reader.verify())
     for item in reader.items("csv", after_seq=0):
         print(item.seq, item.turn_id, item.kind)
+```
+
+导出单次执行的可读历史时，传入已有的 Turn ID。内容和 `agent log --markdown TURN_ID` 一致，包含压缩前的原始对话与公开工具观察。请按工作区敏感数据保管。
+
+```python
+from praxis import open_reader
+
+def export_journal(workspace: str, turn_id: str) -> str:
+    with open_reader(workspace) as reader:
+        return reader.markdown(turn_id)
 ```
 
 执行 Session 的 `subscribe()` 返回带 `asyncio.Queue` 的订阅对象，用于本进程界面刷新。队列满时会丢提示事件，重新连接时从 SQLite 序号补读。[订阅实现](../praxis/core/events.py)

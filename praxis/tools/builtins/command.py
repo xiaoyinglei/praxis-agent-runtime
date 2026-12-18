@@ -1,7 +1,7 @@
 """bash 内置工具(移植旧 agent_runtime shell.py:653-840 的子进程/进程组语义,修正 EOF)。
 
 执行算法(brief Step 3,修正 asyncio 的 EOF 语义):
-1. ``[*sandbox.argv_prefix, "/bin/bash", "-lc", command]``,cwd=workspace,
+1. ``[*sandbox.argv_prefix, "/bin/bash", "--noprofile", "--norc", "-c", command]``,cwd=workspace,
    stdout/stderr 管道,``start_new_session=True``(独立进程组,超时才能整组回收);
    子进程环境由 ``child_env`` 唯一构造(R-T16-2:固定 PATH、HOME/TMPDIR 指向
    沙箱可写 scratch、不继承任何宿主环境变量——凭据不可见)。run 只允许经
@@ -19,7 +19,7 @@
    Phase 1 不追杀(manage_command 清理是 Phase 3),subprocess transport 由引用
    消亡时(GC,循环尚存活)惰性关闭。
 6. 每路输出缓冲有硬上限(``MAX_STREAM_BUFFER_BYTES``,对齐旧
-   ``_MAX_STREAM_BYTES=16_000``):超限字节继续读但丢弃——不能停止读取,否则管道
+   ``_MAX_STREAM_BYTES=16_000``):超限后保留首尾并持续排空——不能停止读取,否则管道
    灌满反而阻塞子进程;超限计入 truncated。
 7. 非零退出码不是 is_error(命令确实执行了),exit_code 放 metadata。
 
@@ -64,7 +64,7 @@ from praxis.protocol.tools import (
 from praxis.tools.builtins.child_env import child_env, scratch_dir_for
 from praxis.tools.builtins.filesystem import PENDING_TOOL_CALL_ID
 from praxis.tools.builtins.process import CommandExecution as CommandExecution
-from praxis.tools.builtins.process import CommandOutcome
+from praxis.tools.builtins.process import CommandOutcome, bounded_preview
 
 if TYPE_CHECKING:
     from praxis.tools.builtins.command_sessions import CommandSessionHandle, CommandSessions
@@ -101,13 +101,19 @@ def _terminal_result(
     redactions: tuple[str, ...] = (),
 ) -> ToolResult:
     """把命令终态投影成 bash 的 ToolResult(foreground 与 yield 窗口内退出共用)。"""
-    text = stdout if not stderr else (f"{stdout}\n{stderr}" if stdout else stderr)
     for value in redactions:
-        text = text.replace(value, "[redacted]")
-    encoded = text.encode("utf-8")
-    if len(encoded) > _MAX_OUTPUT_BYTES:
-        text = encoded[:_MAX_OUTPUT_BYTES].decode("utf-8", errors="ignore")
+        stdout = stdout.replace(value, "[redacted]")
+        stderr = stderr.replace(value, "[redacted]")
+    out, err = stdout.encode(), stderr.encode()
+    budget = _MAX_OUTPUT_BYTES - int(bool(out and err))
+    if len(out) + len(err) > budget:
+        # Split the allowance fairly. A shorter stream gives its spare bytes
+        # to the other so neither final diagnostic is lost when both are long.
+        split = max(budget - len(err), min(len(out), budget // 2))
+        out = bounded_preview(out, split)
+        err = bounded_preview(err, budget - split)
         truncated = True
+    text = b"\n".join(part for part in (out, err) if part).decode()
     error_message = (
         "command timed out and its process group was terminated" if timed_out else None
     )
@@ -125,7 +131,7 @@ def _terminal_result(
             "timed_out": timed_out,
             "pid": pid,
             "pgid": pgid,
-            # R-T15-10:终态词汇与 CommandSessionView.status 统一,不再另说 "exited"。
+            # R-T15-10:终态词汇与 CommandSessionHandle.status 统一,不再另说 "exited"。
             "state": "completed",
         },
     )
@@ -144,43 +150,21 @@ def _error_result(*, code: str, message: str, session_id: str | None = None) -> 
     )
 
 
-ISOLATED_COMMAND_HELP = (
+_ISOLATED_COMMAND_HELP = (
     " Delivery mode runs offline in an isolated copy without .git. Command edits stay in a candidate bundle. "
     "Use native file tools for workspace edits and preview_changes for the actual Git delivery."
 )
 
 
-def isolated_process_workspace(context: ToolExecContext) -> Path:
+def _isolated_process_workspace(context: ToolExecContext) -> Path:
     """Select the candidate given to this already-approved dispatch."""
     if (
         context.sandbox is None or context.resolved_use is None or not context.resolved_use.process_isolated
         or context.process_workspace is None or context.process_checkpoint_id is None
+        or context.dispatch_item_id is None
     ):
         raise CommandSessionError("command_session_unavailable", "isolated command workspace was not prepared")
     return context.process_workspace
-
-
-async def start_isolated_command(
-    sessions: CommandSessions | None, context: ToolExecContext, *,
-    argv: Sequence[str], cwd: Path, env: Mapping[str, str], timeout: float, wait: float | None = None,
-) -> CommandSessionHandle:
-    candidate = isolated_process_workspace(context)
-    spec = context.sandbox
-    assert spec is not None
-    if sessions is None or context.dispatch_item_id is None:
-        raise CommandSessionError("command_session_unavailable", "isolated command has no durable session owner")
-    try:
-        return await sessions.start(
-            argv, env=env, timeout_seconds=timeout,
-            yield_time_seconds=wait if wait is not None else timeout + 15,
-            sandbox_scratch=spec.scratch_dir, handoff=context.handoff_sandbox,
-            dispatch_item_id=context.dispatch_item_id, execution_workspace=candidate, cwd=cwd,
-            process_checkpoint_id=context.process_checkpoint_id,
-        )
-    except asyncio.CancelledError:
-        with suppress(CommandSessionError):
-            await sessions.cancel("cmd_" + context.dispatch_item_id)
-        raise
 
 
 def create_bash_tool(
@@ -200,27 +184,35 @@ def create_bash_tool(
         ),
     }
     network_property = {} if isolated else {"network_domains": network_schema}
-    validate_input = json_schema_input(
-        {
-            "type": "object",
-            "properties": {
-                **network_property,
-                "command": {"type": "string", "minLength": 1},
-                "timeout_seconds": {
-                    "type": "number",
-                    "minimum": 1,
-                    "maximum": _MAX_TIMEOUT_SECONDS,
-                },
-                "yield_time_seconds": {
-                    "type": "number",
-                    "exclusiveMinimum": 0,
-                    "maximum": _MAX_YIELD_SECONDS,
-                },
+    schema: dict[str, JsonValue] = {
+        "type": "object",
+        "properties": {
+            **network_property,
+            "command": {"type": "string", "minLength": 1, "description": "Shell command text."},
+            "timeout_seconds": {
+                "minimum": 1, "maximum": _MAX_TIMEOUT_SECONDS,
+                "type": "number",
+                "description": (
+                    f"Wall-clock timeout, 1..{_MAX_TIMEOUT_SECONDS:.0f} "
+                    f"(default {_DEFAULT_TIMEOUT_SECONDS:.0f}); the whole process "
+                    "group is killed on timeout."
+                ),
             },
-            "required": ("command",),
-            "additionalProperties": False,
-        }
-    )
+            "yield_time_seconds": {
+                "exclusiveMinimum": 0, "maximum": _MAX_YIELD_SECONDS,
+                "type": "number",
+                "description": (
+                    f"Return after this many seconds if the command is still running "
+                    f"(0 < x <= {_MAX_YIELD_SECONDS:.0f}); the command continues in a "
+                    "background session addressable with manage_command. Omit for the "
+                    "synchronous behavior."
+                ),
+            },
+        },
+        "required": ("command",),
+        "additionalProperties": False,
+    }
+    validate_input = json_schema_input(schema)
 
     async def spawn(argv: Sequence[str], env: Mapping[str, str] | None) -> CommandExecution:
         return await CommandExecution.spawn(argv=argv, cwd=workspace, env=env)
@@ -255,13 +247,13 @@ def create_bash_tool(
         spec = exec_ctx.sandbox
         prefix = spec.argv_prefix if spec is not None else ()
         try:
-            execution_workspace = isolated_process_workspace(exec_ctx) if isolated else workspace
+            execution_workspace = _isolated_process_workspace(exec_ctx) if isolated else workspace
         except CommandSessionError as exc:
             return _error_result(code=exc.code, message=exc.message)
         env = child_env(scratch_dir_for(spec), execution_workspace)
         if spec is not None:
             env.update(spec.network_env)
-        argv = (*prefix, "/bin/bash", "-lc", command)
+        argv = (*prefix, "/bin/bash", "--noprofile", "--norc", "-c", command)
 
         # 持久 worker 先登记进程组，再释放命令。
         if yield_seconds is not None or isolated:
@@ -275,20 +267,21 @@ def create_bash_tool(
                     ),
                 )
             try:
-                if isolated:
-                    handle = await start_isolated_command(
-                        sessions, exec_ctx, argv=argv, cwd=execution_workspace, env=env,
-                        timeout=timeout, wait=yield_seconds,
-                    )
-                else:
-                    assert yield_seconds is not None
-                    handle = await sessions.start(
-                        argv, env=env, timeout_seconds=timeout, yield_time_seconds=yield_seconds,
-                        sandbox_scratch=spec.scratch_dir if spec and exec_ctx.handoff_sandbox else None,
-                        handoff=exec_ctx.handoff_sandbox,
-                        workspace_write_fd=exec_ctx.workspace_write_fd,
-                        dispatch_item_id=exec_ctx.dispatch_item_id,
-                    )
+                handle = await sessions.start(
+                    argv, env=env, timeout_seconds=timeout,
+                    yield_time_seconds=yield_seconds if yield_seconds is not None else timeout + 15,
+                    sandbox_scratch=spec.scratch_dir if spec and exec_ctx.handoff_sandbox else None,
+                    handoff=exec_ctx.handoff_sandbox,
+                    workspace_write_fd=None if isolated else exec_ctx.workspace_write_fd,
+                    dispatch_item_id=exec_ctx.dispatch_item_id,
+                    execution_workspace=execution_workspace if isolated else None,
+                    process_checkpoint_id=exec_ctx.process_checkpoint_id if isolated else None,
+                )
+            except asyncio.CancelledError:
+                if isolated and exec_ctx.dispatch_item_id is not None:
+                    with suppress(CommandSessionError):
+                        await sessions.cancel("cmd_" + exec_ctx.dispatch_item_id)
+                raise
             except CommandSessionError as exc:
                 error = _error_result(code=exc.code, message=exc.message, session_id=exc.session_id)
                 return (
@@ -386,8 +379,10 @@ def create_bash_tool(
         definition=ToolDefinition(
             name="bash",
             description=(
-                "Run a shell command with /bin/bash -lc in the workspace; "
-                "returns combined stdout/stderr and exit_code. Commands run under the "
+                "Run a shell command with non-login /bin/bash -c in the workspace; "
+                "returns stdout, stderr and the shell exit_code. Large outputs retain the start and end. "
+                "Use the project toolchain for scripts, builds and tests. Each call starts at the workspace "
+                "root with .venv/bin and node_modules/.bin first on PATH. Commands run under the "
                 "OS sandbox compiled from the permission policy; policies that cannot "
                 "be sandboxed (e.g. trusted-local with write grants) refuse execution "
                 "with sandbox_refused — use the read/write tools for file edits instead. "
@@ -398,34 +393,9 @@ def create_bash_tool(
                 ))
                 + "Set yield_time_seconds to return while a long command keeps running in "
                 "the background; the result then carries a session_id for manage_command."
-                + (ISOLATED_COMMAND_HELP if isolated else "")
+                + (_ISOLATED_COMMAND_HELP if isolated else "")
             ),
-            input_schema={
-                "type": "object",
-                "properties": {
-                    **network_property,
-                    "command": {"type": "string", "description": "Shell command text."},
-                    "timeout_seconds": {
-                        "type": "number",
-                        "description": (
-                            f"Wall-clock timeout, 1..{_MAX_TIMEOUT_SECONDS:.0f} "
-                            f"(default {_DEFAULT_TIMEOUT_SECONDS:.0f}); the whole process "
-                            "group is killed on timeout."
-                        ),
-                    },
-                    "yield_time_seconds": {
-                        "type": "number",
-                        "description": (
-                            f"Return after this many seconds if the command is still running "
-                            f"(0 < x <= {_MAX_YIELD_SECONDS:.0f}); the command continues in a "
-                            "background session addressable with manage_command. Omit for the "
-                            "synchronous behavior."
-                        ),
-                    },
-                },
-                "required": ("command",),
-                "additionalProperties": False,
-            },
+            input_schema=schema,
         ),
         validate_input=validate_input,
         run=run,

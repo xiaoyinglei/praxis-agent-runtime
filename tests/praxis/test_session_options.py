@@ -49,3 +49,31 @@ def test_sdk_budget_survives_reopen_and_cli_extension(tmp_path: Path, monkeypatc
 def test_invalid_budget_is_rejected_before_open(invalid) -> None:
     with pytest.raises(ValueError, match="steps"):
         praxis.SessionOptions(budget=praxis.Limits(steps=invalid))
+
+
+@pytest.mark.parametrize("mode", ["auto", "full"])
+def test_public_sdk_tool_mode_survives_resume(tmp_path: Path, monkeypatch, mode: str) -> None:
+    real = sdk.open_session
+
+    def scripted(workspace, **kwargs):
+        return real(workspace, sdk.ScriptedAdapter([]), **kwargs)
+
+    monkeypatch.setattr(sdk, "open_session", scripted)
+    options = praxis.SessionOptions(budget=praxis.Limits(steps=0), tool_mode=mode)
+
+    async def check():
+        async with praxis.open_session(tmp_path, options=options) as session:
+            paused = await session.submit("test")
+        async with praxis.open_session(tmp_path, resume_turn_id=paused.turn_id) as reopened:
+            assert reopened.tool_mode == mode
+            assert not reopened.resume_requires_reassembly(paused.turn_id)
+
+    asyncio.run(check())
+
+
+def test_invalid_tool_mode_rejected_before_submission() -> None:
+    with pytest.raises(ValueError, match="tool_mode"):
+        praxis.SessionOptions(tool_mode="invalid")
+    for command in (["run", "test"], ["chat"], ["host", "start"]):
+        result = CliRunner().invoke(app, [*command, "--tool-mode", "invalid"])
+        assert result.exit_code != 0 and "--tool-mode" in result.output

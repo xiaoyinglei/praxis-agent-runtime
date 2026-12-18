@@ -1021,7 +1021,7 @@ def test_materialize_destination_is_scratch_not_floor_praxis(tmp_path: Path) -> 
     # 有意差异(Q8):旧落点 workspace.scratch/skills/<safe_id>/<rel>
     # (integrations/skills.py:325),scratch=.praxis/runtime/scratch
     # (workspace.py:99 runtime_root/scratch)。.praxis 是 FLOOR_ENTRIES deny
-    # (protocol/floor.py:51)⇒ 沙箱内 bash/run_python 读不到资产。praxis 落
+    # (protocol/floor.py:51)⇒ 沙箱内 bash 读不到资产。praxis 落
     # .scratch(工作区内普通目录,执行类工具可直接消费;需自行 gitignore)。
     workspace = tmp_path / "ws"
     workspace.mkdir()

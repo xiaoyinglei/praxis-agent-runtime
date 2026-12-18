@@ -113,17 +113,17 @@ def test_stale_declaration_after_approval_is_not_dispatched(tmp_path: Path, chan
         resumed.close()
 
 
-def test_opt_in_extension_must_be_discovered_before_dispatch(tmp_path: Path) -> None:
+def test_deferred_extension_must_be_discovered_before_dispatch(tmp_path: Path) -> None:
     (tmp_path / "goal").write_text("data")
     base = create_read_tool(tmp_path)
     tool = replace(base, source=ToolSource.MCP, definition=replace(base.definition, name="extra_reader"))
     adapter = Capture(
         _tool_resp("premature", "extra_reader", {"path": "goal"}),
-        _tool_resp("discover", "discover_tools", {"name": "extra_reader"}),
+        _tool_resp("discover", "discover_tools", {"query": "extra_reader"}),
         _tool_resp("allowed", "extra_reader", {"path": "goal"}), RESP_DONE,
     )
     session = sdk.open_session(
-        tmp_path, adapter, extra_tools=[tool], defer_extensions=True,
+        tmp_path, adapter, extra_tools=[tool], tool_mode="auto",
         policy=sdk.PermissionPolicy(tools=(sdk.ToolRule(pattern="extra_reader", decision="allow"),)),
     )
     try:
@@ -136,7 +136,7 @@ def test_opt_in_extension_must_be_discovered_before_dispatch(tmp_path: Path) -> 
 
 
 def test_deferred_session_reopens_with_a_newly_available_extension(tmp_path: Path) -> None:
-    session = sdk.open_session(tmp_path, Capture(), budget=sdk.Limits(steps=0), defer_extensions=True)
+    session = sdk.open_session(tmp_path, Capture(), budget=sdk.Limits(steps=0), tool_mode="auto")
     try:
         pending = asyncio.run(session.submit("inspect"))
         assert pending.reason == "budget_exhausted"

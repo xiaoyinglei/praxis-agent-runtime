@@ -101,7 +101,7 @@ _FLOOR_DIRECTORY_NAMES = frozenset(
 _FLOOR_DIRECTORY_TEXT = "/".join(entry.name for entry in FLOOR_ENTRIES)
 
 
-def _complete_text_page(raw: bytes, limit: int) -> bytes:
+def complete_text_page(raw: bytes, limit: int) -> bytes:
     """Keep UTF-8 continuation bytes attached to their code point (ported heuristic)."""
     bounded = raw[:limit]
     decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
@@ -141,33 +141,44 @@ def _result(
     )
 
 
-_read_schema_validator = json_schema_input(
-    {
-        "type": "object",
-        "properties": {
-            "path": {"type": "string", "minLength": 1},
-            "offset": {"type": "integer", "minimum": 0},
-            "max_bytes": {
-                "type": "integer",
-                "minimum": 1,
-                "maximum": _READ_MAX_LIMIT,
-            },
-            "start_line": {
-                "type": "integer",
-                "minimum": 1,
-                "maximum": _READ_MAX_START_LINE,
-            },
-            "max_lines": {
-                "type": "integer",
-                "minimum": 1,
-                "maximum": _READ_MAX_LINES,
-            },
+_READ_SCHEMA: dict[str, JsonValue] = {
+    "type": "object",
+    "properties": {
+        "path": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Workspace-relative path, or absolute path under an authorized directory.",
         },
-        "required": ("path",),
-        "additionalProperties": False,
+        "offset": {"type": "integer", "minimum": 0, "description": "Byte offset to start reading (default 0)."},
+        "max_bytes": {
+            "type": "integer",
+            "minimum": 1, "maximum": _READ_MAX_LIMIT,
+            "description": (
+                f"Maximum bytes to return, 1..{_READ_MAX_LIMIT} "
+                f"(default {_READ_DEFAULT_MAX_BYTES})."
+            ),
+        },
+        "start_line": {
+            "type": "integer",
+            "minimum": 1, "maximum": _READ_MAX_START_LINE,
+            "description": (
+                "One-based line to start reading (line mode), "
+                f"1..{_READ_MAX_START_LINE}."
+            ),
+        },
+        "max_lines": {
+            "type": "integer",
+            "minimum": 1, "maximum": _READ_MAX_LINES,
+            "description": (
+                f"Maximum lines to return, 1..{_READ_MAX_LINES} "
+                f"(default {_READ_DEFAULT_MAX_LINES}, line mode)."
+            ),
+        },
     },
-    normalize_integers=True,
-)
+    "required": ("path",),
+    "additionalProperties": False,
+}
+_read_schema_validator = json_schema_input(_READ_SCHEMA, normalize_integers=True)
 
 
 def _validate_read_input(arguments: Mapping[str, JsonValue]) -> Mapping[str, JsonValue]:
@@ -306,7 +317,7 @@ async def _read_line_page(
                     # 页首即超预算单行(remaining 此时是完整预算):返回保代码点边界的
                     # 有界预览 + 可见提示,并**把游标推进过这一行**——绝不出现
                     # truncated=True 且 next_start_line==start_line 的无前进死路。
-                    preview = _complete_text_page(raw, remaining)
+                    preview = complete_text_page(raw, remaining)
                     lines.append(f"{_decode_line(preview)}\n{_LINE_BUDGET_HINT}")
                     line_exceeds_budget = True
                 # 已有整行时停在当前行之前:下一页以完整预算重新开始,可完整返回该行。
@@ -382,7 +393,7 @@ def create_read_tool(workspace: Path, *, external_read_dirs: tuple[str, ...] = (
                 preimage = await _read_preimage(target, stream, info) if capture_preimage else None
         except FileNotFoundError:
             return _read_missing(path_value)
-        bounded = _complete_text_page(raw, max_bytes)
+        bounded = complete_text_page(raw, max_bytes)
         truncated = len(raw) > len(bounded)
         is_binary = b"\x00" in prefix or b"\x00" in bounded
         if is_binary:
@@ -423,39 +434,7 @@ def create_read_tool(workspace: Path, *, external_read_dirs: tuple[str, ...] = (
                 "An unchanged result identifies the matching earlier receipt. Use the latest "
                 "body or narrow the requested range if more information is needed."
             ),
-            input_schema={
-                "type": "object",
-                "properties": {
-                    "path": {
-                        "type": "string",
-                        "description": "Workspace-relative path, or absolute path under an authorized directory.",
-                    },
-                    "offset": {"type": "integer", "description": "Byte offset to start reading (default 0)."},
-                    "max_bytes": {
-                        "type": "integer",
-                        "description": (
-                            f"Maximum bytes to return, 1..{_READ_MAX_LIMIT} "
-                            f"(default {_READ_DEFAULT_MAX_BYTES})."
-                        ),
-                    },
-                    "start_line": {
-                        "type": "integer",
-                        "description": (
-                            "One-based line to start reading (line mode), "
-                            f"1..{_READ_MAX_START_LINE}."
-                        ),
-                    },
-                    "max_lines": {
-                        "type": "integer",
-                        "description": (
-                            f"Maximum lines to return, 1..{_READ_MAX_LINES} "
-                            f"(default {_READ_DEFAULT_MAX_LINES}, line mode)."
-                        ),
-                    },
-                },
-                "required": ("path",),
-                "additionalProperties": False,
-            },
+            input_schema=_READ_SCHEMA,
         ),
         validate_input=validate_input,
         run=run,
@@ -487,17 +466,19 @@ def _write_intent(
 
 def create_write_tool(workspace: Path, *, allow_external: bool = False) -> Tool:
     workspace = workspace.resolve()
-    validate_input = json_schema_input(
-        {
-            "type": "object",
-            "properties": {
-                "path": {"type": "string", "minLength": 1},
-                "content": {"type": "string"},
-            },
-            "required": ("path", "content"),
-            "additionalProperties": False,
-        }
-    )
+    path_description = "Use a workspace-relative file path."
+    if allow_external:
+        path_description += " An absolute external path requires authorization under the active approval mode."
+    schema: dict[str, JsonValue] = {
+        "type": "object",
+        "properties": {
+            "path": {"type": "string", "minLength": 1, "description": path_description},
+            "content": {"type": "string", "description": "Full UTF-8 file content."},
+        },
+        "required": ("path", "content"),
+        "additionalProperties": False,
+    }
+    validate_input = json_schema_input(schema)
 
     async def run(
         arguments: Mapping[str, JsonValue], exec_ctx: ToolExecContext  # 进程内工具:不消费沙箱(R9)
@@ -591,9 +572,6 @@ def create_write_tool(workspace: Path, *, allow_external: bool = False) -> Tool:
             verify_file_snapshot(target.with_name(backup), directory, original)
             rename_noreplace(directory, backup, directory, target.name)
 
-    path_description = "Use a workspace-relative file path."
-    if allow_external:
-        path_description += " An absolute external path requires authorization under the active approval mode."
     return Tool(
         definition=ToolDefinition(
             name="write",
@@ -601,15 +579,7 @@ def create_write_tool(workspace: Path, *, allow_external: bool = False) -> Tool:
                 "Write complete UTF-8 text. Read existing content first and re-read on a version conflict. "
                 "Relative paths may create parent directories. " + path_description
             ),
-            input_schema={
-                "type": "object",
-                "properties": {
-                    "path": {"type": "string", "description": path_description},
-                    "content": {"type": "string", "description": "Full UTF-8 file content."},
-                },
-                "required": ("path", "content"),
-                "additionalProperties": False,
-            },
+            input_schema=schema,
         ),
         validate_input=validate_input,
         run=run,
@@ -693,22 +663,36 @@ def _iter_listed_entries(
 
 
 def create_list_files_tool(workspace: Path, *, external_read_dirs: tuple[str, ...] = ()) -> Tool:
-    validate_input = json_schema_input(
-        {
-            "type": "object",
-            "properties": {
-                "path": {"type": "string", "minLength": 1, "maxLength": 4_096},
-                "max_entries": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "maximum": _LIST_MAX_ENTRIES,
-                },
-                "include_hidden": {"type": "boolean"},
+    schema: dict[str, JsonValue] = {
+        "type": "object",
+        "properties": {
+            "path": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 4_096,
+                "description": "Workspace-relative directory (default '.'), or authorized absolute directory.",
             },
-            "additionalProperties": False,
+            "max_entries": {
+                "type": "integer",
+                "minimum": 1, "maximum": _LIST_MAX_ENTRIES,
+                "description": (
+                    f"Maximum entries to return, 1..{_LIST_MAX_ENTRIES} "
+                    f"(default {_LIST_DEFAULT_MAX_ENTRIES})."
+                ),
+            },
+            "cursor": {
+                "type": "string", "minLength": 1, "maxLength": 4096,
+                "description": "Pass next_cursor unchanged with the same path and include_hidden. "
+                "Resumes at that entry in the live tree. Restart if the tree changes.",
+            },
+            "include_hidden": {
+                "type": "boolean",
+                "description": "Include dot-prefixed entries (default false).",
+            },
         },
-        normalize_integers=True,
-    )
+        "additionalProperties": False,
+    }
+    validate_input = json_schema_input(schema, normalize_integers=True)
 
     async def run(
         arguments: Mapping[str, JsonValue], exec_ctx: ToolExecContext  # 进程内工具:不消费沙箱
@@ -735,12 +719,19 @@ def create_list_files_tool(workspace: Path, *, external_read_dirs: tuple[str, ..
         def denied(path: Path) -> bool:
             return is_read_denied(sources, path, private_paths=private_paths)
         lines: list[str] = []
+        cursor = args.get("cursor")
         next_cursor: str | None = None
         truncated = False
         for child, info in _iter_listed_entries(
             target, include_hidden=include_hidden, denied=denied
         ):
             label = child.relative_to(root).as_posix() if child.is_relative_to(root) else str(child)
+            # Resume inclusively, only after the normal visibility checks.
+            # The cursor is never used as a filesystem path.
+            if cursor is not None:
+                if label != cursor:
+                    continue
+                cursor = None
             # 截断/游标只在真正可列出的条目上判定(不可列条目已在迭代器里跳过)
             if len(lines) == max_entries:
                 truncated = True
@@ -753,6 +744,11 @@ def create_list_files_tool(workspace: Path, *, external_read_dirs: tuple[str, ..
             else:
                 kind = "f"
             lines.append(f"{kind}\t{info.st_size}\t{label}")
+        if cursor is not None:
+            return _result(
+                "list_files", content="Cursor is no longer visible. Restart the listing without cursor.",
+                status=ResultStatus.ERROR, error_code="invalid_cursor", metadata={},
+            )
         return _result(
             "list_files",
             content="\n".join(lines),
@@ -785,29 +781,7 @@ def create_list_files_tool(workspace: Path, *, external_read_dirs: tuple[str, ..
                 "(including symlinks whose real target is outside permitted paths) "
                 "are omitted. Use max_entries to bound the listing."
             ),
-            input_schema={
-                "type": "object",
-                "properties": {
-                    "path": {
-                        "type": "string",
-                        "minLength": 1,
-                        "maxLength": 4_096,
-                        "description": "Workspace-relative directory (default '.'), or authorized absolute directory.",
-                    },
-                    "max_entries": {
-                        "type": "integer",
-                        "description": (
-                            f"Maximum entries to return, 1..{_LIST_MAX_ENTRIES} "
-                            f"(default {_LIST_DEFAULT_MAX_ENTRIES})."
-                        ),
-                    },
-                    "include_hidden": {
-                        "type": "boolean",
-                        "description": "Include dot-prefixed entries (default false).",
-                    },
-                },
-                "additionalProperties": False,
-            },
+            input_schema=schema,
         ),
         validate_input=validate_input,
         run=run,

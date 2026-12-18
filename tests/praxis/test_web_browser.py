@@ -2,7 +2,7 @@
 
 测试分层(brief Step 1):
 - **假路由层为主**(无 chromium 二进制):fake playwright 形状 harness 注入
-  ``browser.async_playwright``——authorize 逐子资源计次、ask/deny ⇒ abort 且
+  ``Playwright driver``——authorize 逐子资源计次、ask/deny ⇒ abort 且
   **不静默放行**(旧 deny-only bug 形状 RED)、预算触顶停 fetch 如实报 partial;
 - tools.py render 矩阵(假 renderer,无需 playwright):render=true/auto/false ×
   renderer_factory 有无;auto 语义逐字对照 legacy builtins/web.py:513-520;
@@ -29,6 +29,7 @@ import threading
 from collections import Counter
 from dataclasses import fields
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import httpcore
@@ -57,6 +58,14 @@ DOM = "<html><body><p>rendered marker</p></body></html>"
 # ---------------------------------------------------------------------------
 # 假 playwright 形状 harness(无二进制;只模拟公开 API 形状)
 # ---------------------------------------------------------------------------
+
+
+class FakePlaywrightError(Exception):
+    pass
+
+
+class FakePlaywrightTimeoutError(FakePlaywrightError):
+    pass
 
 
 class FakeRequest:
@@ -116,7 +125,7 @@ class FakePage:
         main = FakeRequest(url, frame=self.main_frame, navigation=True, resource_type="document")
         route = await self._harness.dispatch(main)
         if route.outcome is not None and route.outcome[0] == "abort":
-            raise browser.PlaywrightError("net::ERR_BLOCKED_BY_CLIENT")
+            raise FakePlaywrightError("net::ERR_BLOCKED_BY_CLIENT")
         for request in self._harness.subresources:
             await self._harness.dispatch(request)
         if self._harness.websocket:
@@ -129,18 +138,18 @@ class FakePage:
     async def wait_for_load_state(self, state: str, *, timeout: float) -> None:
         self._harness.wait_states.append((state, timeout))
         if self._harness.crash_on == "networkidle":
-            raise browser.PlaywrightError("Target crashed")
+            raise FakePlaywrightError("Target crashed")
         if state in self._harness.load_timeouts:
-            raise browser.PlaywrightTimeoutError(f"Timeout {state}")
+            raise FakePlaywrightTimeoutError(f"Timeout {state}")
 
     async def wait_for_timeout(self, milliseconds: float) -> None:
         self._harness.settles.append(milliseconds)
         if self._harness.crash_on == "settle":
-            raise browser.PlaywrightError("Target crashed")
+            raise FakePlaywrightError("Target crashed")
 
     async def content(self) -> str:
         if self._harness.crash_on == "content":
-            raise browser.PlaywrightError("Target crashed")
+            raise FakePlaywrightError("Target crashed")
         return self._harness.dom
 
 
@@ -152,7 +161,7 @@ class FakeCdpSession:
     async def send(self, method: str) -> dict[str, Any]:
         assert method == "SystemInfo.getProcessInfo"
         if self._pid is None:
-            raise browser.PlaywrightError("SystemInfo domain unavailable")
+            raise FakePlaywrightError("SystemInfo domain unavailable")
         return {"processInfo": [{"type": "browser", "id": self._pid}]}
 
     async def detach(self) -> None:
@@ -329,15 +338,17 @@ def make_renderer(
     limits: WebLimits | None = None,
     signaler: Any = None,
 ) -> tuple[browser.PageRenderer, FakeFetchClient, list[str]]:
-    monkeypatch.setattr(browser, "_PLAYWRIGHT_AVAILABLE", True)
-    monkeypatch.setattr(browser, "async_playwright", lambda: FakePlaywrightContextManager(harness))
+    api = SimpleNamespace(
+        async_playwright=lambda: FakePlaywrightContextManager(harness),
+        Error=FakePlaywrightError, TimeoutError=FakePlaywrightTimeoutError,
+    )
     client = FakeFetchClient(bodies if bodies is not None else {URL: DOM.encode()})
     authorize, calls = make_authorize(verdicts or {})
     renderer = browser.PageRenderer(
         client,  # type: ignore[arg-type]
         authorize=authorize,
         limits=limits if limits is not None else WebLimits(),
-        signal_process_group=signaler,
+        signal_process_group=signaler, api_loader=lambda: api,
     )
     return renderer, client, calls
 
@@ -564,7 +575,10 @@ def test_overall_render_deadline_maps_render_timeout(monkeypatch: pytest.MonkeyP
 
 def test_missing_playwright_maps_render_unavailable(monkeypatch: pytest.MonkeyPatch) -> None:
     renderer, client, _ = make_renderer(FakeHarness(), monkeypatch)
-    monkeypatch.setattr(browser, "_PLAYWRIGHT_AVAILABLE", False)
+    def missing_driver():
+        raise ImportError("No driver")
+
+    monkeypatch.setattr(renderer, "_api_loader", missing_driver)
     with pytest.raises(PublicWebError) as caught:
         asyncio.run(renderer.render(URL))
     assert caught.value.code == "render_unavailable"
@@ -573,7 +587,7 @@ def test_missing_playwright_maps_render_unavailable(monkeypatch: pytest.MonkeyPa
 
 
 def test_launch_failure_maps_render_unavailable(monkeypatch: pytest.MonkeyPatch) -> None:
-    harness = FakeHarness(launch_error=browser.PlaywrightError("Executable doesn't exist"))
+    harness = FakeHarness(launch_error=FakePlaywrightError("Executable doesn't exist"))
     renderer, _, _ = make_renderer(harness, monkeypatch)
     with pytest.raises(PublicWebError) as caught:
         asyncio.run(renderer.render(URL))
@@ -692,7 +706,7 @@ def test_initial_3mb_page_succeeds_under_default_limits(monkeypatch: pytest.Monk
 
 def test_driver_start_failure_maps_render_unavailable(monkeypatch: pytest.MonkeyPatch) -> None:
     # review R1 #3:start 相位 PlaywrightError 不得裸泄。
-    harness = FakeHarness(start_error=browser.PlaywrightError("driver failed to start"))
+    harness = FakeHarness(start_error=FakePlaywrightError("driver failed to start"))
     renderer, _, _ = make_renderer(harness, monkeypatch)
     with pytest.raises(PublicWebError) as caught:
         asyncio.run(renderer.render(URL))
@@ -1258,7 +1272,8 @@ int main(int argc, char **argv) {{
 }}
 """)
     subprocess.run([compiler, str(source), "-o", str(witness)], check=True, capture_output=True)
-    original = browser.async_playwright
+    api = pytest.importorskip("playwright.async_api")
+    original = api.async_playwright
 
     class WitnessDriver:
         async def start(self) -> Any:
@@ -1271,7 +1286,7 @@ int main(int argc, char **argv) {{
             driver.chromium.launch = launch_witness
             return driver
 
-    monkeypatch.setattr(browser, "async_playwright", WitnessDriver)
+    monkeypatch.setattr(api, "async_playwright", WitnessDriver)
     monkeypatch.setenv("PRAXIS_BROWSER_ENV_SENTINEL", "synthetic-local-value")
     routes = {"/": (b"<html><body><p>env probe</p></body></html>", 200, {"Content-Type": "text/html"})}
     server, _ = _start_site(routes)

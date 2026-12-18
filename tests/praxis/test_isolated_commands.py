@@ -20,7 +20,6 @@ from praxis.protocol.tools import ResultStatus
 from praxis.tools.builtins import command_sessions as command_session_module
 from praxis.tools.builtins.command import create_bash_tool
 from praxis.tools.builtins.command_sessions import CommandSessionError, CommandSessions
-from praxis.tools.builtins.python_tool import create_run_python_tool
 
 _PARTIAL_COMMAND = {
     "command": "printf partial > draft.txt; while [ ! -f release ]; do /bin/sleep .05; done; exit 7",
@@ -76,11 +75,10 @@ def test_isolated_commands_retain_only_the_candidate_after_a_real_sandbox_run(
     )
     script.write_text(code, encoding="utf-8")
     owner = CommandSessions(parent, jobs_dir=tmp_path / "jobs")
+    tool = create_bash_tool(parent, sessions=owner, isolated=True)
     if kind == "python":
-        tool = create_run_python_tool(parent, sessions=owner, isolated=True)
-        arguments = {"script_path": str(script), "working_dir": "pkg"}
+        arguments = {"command": "cd pkg && python3 build.py"}
     else:
-        tool = create_bash_tool(parent, sessions=owner, isolated=True)
         quoted = shlex.quote(str(original))
         arguments = {
             "command": (

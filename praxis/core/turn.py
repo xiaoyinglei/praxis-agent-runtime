@@ -11,7 +11,9 @@ from __future__ import annotations
 import asyncio
 import time
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from functools import partial
+from hashlib import sha256
 from pathlib import Path
 from sqlite3 import Connection
 from typing import Literal
@@ -34,10 +36,9 @@ from praxis.core.context import (
 from praxis.core.context_window import ContextWindow
 from praxis.core.events import EventBus
 from praxis.core.memory import MemorySnapshot
-from praxis.core.observations import ReadObservations
 from praxis.core.pipeline import ExecCtx, SandboxCompiler, SandboxFinalizer, execute_batch, settle_hook
 from praxis.core.recovery import mark_interrupted
-from praxis.core.request import request_inputs
+from praxis.core.request import assemble_request
 from praxis.core.results import ResumeAction as ResumeAction
 from praxis.core.results import TurnResult as TurnResult
 from praxis.core.results import pending_stop_hooks as pending_stop_hooks
@@ -49,6 +50,8 @@ from praxis.core.sampling import (
     preview_stream,
 )
 from praxis.core.statemachine import TurnStatus, transition
+from praxis.core.tool_discovery import step_tools
+from praxis.core.working_state import WorkingState
 from praxis.protocol.attachments import AttachmentRef
 from praxis.protocol.channels import ChannelForbiddenError
 from praxis.protocol.events import ModelOutputPreview, ModelResponseReceived
@@ -72,6 +75,7 @@ from praxis.protocol.permission import ApprovalSummary, PermissionContext
 from praxis.protocol.retry import (
     AttemptRecord,
     ModelDispatchRefusedError,
+    ModelFailure,
     ModelUnavailableError,
     RetryingStream,
     clock_floor,
@@ -135,6 +139,8 @@ class TurnDeps:
     measure_tokens: Callable[[WireRequest], int] | None = None
     context_window_tokens: int | None = None
     context_window: ContextWindow | None = None
+    classify_failure: Callable[[BaseException], ModelFailure] | None = None
+    command_status: Callable[[str], str] | None = None
     # 摘要请求输出预算;composition 按 min(2048, spec.max_output_tokens) 注入。
     summary_max_output_tokens: int = SUMMARY_MAX_OUTPUT_TOKENS
     # 摘要请求正文上限(K-4);composition 按上下文窗口推导后注入。
@@ -159,7 +165,8 @@ class TurnDeps:
     cancel_children_tx: Callable[[Connection, str, str], int] | None = None
     completion_evidence: Callable[[Sequence[str]], CompletionEvidence] | None = None
     model_settings: ModelSettings = ModelSettings()
-    defer_extensions: bool = False
+    tool_mode: str = "auto"
+    use_agent_instructions: bool = False
 
 
 @dataclass
@@ -592,6 +599,35 @@ async def _complete_candidate(
 # ---------------------------------------------------------------------------
 
 
+def _resume_compaction(items: Sequence[Item]) -> tuple[int, str | None, bool]:
+    """Recover the soft breaker and unspent continuation from the Turn journal."""
+    failures = 0
+    last_wire = None
+    sampled = False
+    for item in reversed(items):
+        if item.kind == ItemKind.COMPACTION_BOUNDARY:
+            return failures, last_wire, not sampled and not failures
+        if item.kind == ItemKind.MODEL_BUDGET_CLAIM and item.payload.get("purpose") == "sampling":
+            sampled = True
+        if item.kind == ItemKind.MODEL_RESPONSE:
+            sampled = True
+        if item.kind == ItemKind.CONTEXT_DIAGNOSTIC and item.payload.get("reason") == "summary_rejected":
+            failures += 1
+            digest = item.payload.get("wire")
+            if last_wire is None and not sampled and isinstance(digest, str):
+                last_wire = digest
+    return failures, last_wire, False
+
+
+def _measure_candidate(
+    build: Callable[..., tuple[WireRequest, dict[str, JsonValue], int | None]], history: list[Item],
+) -> int:
+    size = build(items=history)[2]
+    if size is None:
+        raise ValueError("replacement cannot be measured")
+    return size
+
+
 async def run_turn(
     deps: TurnDeps,
     state: TurnState,
@@ -614,6 +650,9 @@ async def run_turn(
     # 压缩成功置位,下一次 admit 消费即复位——豁免只及紧随压缩的那次续作。
     compaction_continuation = False
     compacted_input_size: int | None = None
+    overflow_ceiling: int | None = None
+    overflows = failures = 0
+    rejected: frozenset[int] = frozenset()
     turn = get_turn(deps.store, state.turn_id)
     window = deps.context_window if deps.context_window is not None else ContextWindow(state.thread_id)
 
@@ -623,6 +662,7 @@ async def run_turn(
         eligible = eligible_channel_items_tx(
             conn, raw, str(deps.workspace), state.thread_id, active_turn_id=state.turn_id, is_context_window=True,
         )
+        work.observe_window(conn, eligible)
         return (raw, eligible, through, turn_has_item_tx(conn, state.turn_id, ItemKind.CANCEL_REQUEST),
                 latest_turn_plan_item_tx(conn, state.turn_id))
 
@@ -657,8 +697,12 @@ async def run_turn(
             if result.status is ResultStatus.PAUSED:
                 return _paused_result(deps, state, last_content, unknown_calls)
             _note_unknown(result, unknown_calls)
+        resume_ctx = ctx
+        if resume_calls:
+            resumed_tools = step_tools(deps.tools, deps.permissions, deps.tool_mode)
+            resume_ctx = replace(ctx, tools=resumed_tools.execution, deferred=resumed_tools.deferred)
         for result in await execute_batch(
-            resume_calls, ctx, verify_authority=verify_channel, reconciliation_pending=waiting_for_receipts,
+            resume_calls, resume_ctx, verify_authority=verify_channel, reconciliation_pending=waiting_for_receipts,
         ):
             if result.status is ResultStatus.PAUSED:
                 return _paused_result(deps, state, last_content, unknown_calls)
@@ -704,38 +748,79 @@ async def run_turn(
             if resumed is not None:
                 return resumed
         attempts = attempt_records_from_items(turn_items)
-        reads = ReadObservations(state.turn_id, turn_items)
+        work = WorkingState(state.turn_id, turn_items)
+        failures, failed_wire, compaction_continuation = _resume_compaction(turn_items)
         while True:
             raw_window, items, observed_seq, cancelled, plan_item = deps.store.snapshot(live_context)
             # T4:cancel_request 与 steering 同缝——步边界读到取消事实即收敛
             # (全组清算 + CANCELLED),不再请求模型。跨进程取消在此生效。
             if cancelled:
                 return _converge_cancelled(deps, state, last_content, unknown_calls)
-            reads.observe(items)
-            messages, definitions, basis = request_inputs(deps, state.turn_id, items, plan_item, reads)
-            basis["through_seq"] = observed_seq
-            # 步序 3:构建请求 → 补全 → 落 model_response item → emit 预览事件。
-            req = adapter.build_request(messages, definitions, deps.model_settings)
-            # Compact again as the Turn grows. Before a single dispatch, retry
-            # compaction only for a hard overflow and only after actual progress.
+            work.reads.retain(items)
+            permissions = deps.refresh_permissions() if deps.refresh_permissions else deps.permissions
+            step = step_tools(deps.tools, permissions, deps.tool_mode, work.discoveries)
             compact_limit = deps.compact_limit_tokens
             window_limit = deps.context_window_tokens
-            measured_tokens: int | None = None
-            if (compact_limit or window_limit) and deps.measure_tokens is not None:
-                measured_tokens = deps.measure_tokens(req)
+            omitted: set[str] = set()
+            if overflow_ceiling is not None:
+                compact_limit = min(compact_limit or overflow_ceiling, overflow_ceiling)
+
+            build = partial(
+                assemble_request, deps, adapter, state.turn_id, items=items, plan_item=plan_item,
+                work=work, permissions=permissions, step=step, observed_seq=observed_seq, omitted=omitted,
+            )
+            req, basis, measured_tokens = build()
+            if overflow_ceiling is not None:
+                window_limit = min(window_limit or (overflow_ceiling + req.max_output_tokens),
+                                   overflow_ceiling + req.max_output_tokens)
+            # Evict older optional tools before summarizing work. Keep new selections
+            # through compaction. Only the final request is charged and dispatched.
+            for cold in step.removable:
+                if measured_tokens is None or (
+                    (not compact_limit or measured_tokens <= compact_limit)
+                    and (not window_limit or measured_tokens + req.max_output_tokens <= window_limit)
+                ):
+                    break
+                omitted.add(cold)
+                req, basis, measured_tokens = build()
             over_hard = (
                 measured_tokens is not None and window_limit is not None
                 and measured_tokens + req.max_output_tokens > window_limit
             )
             use_tail = compaction_continuation
             compaction_continuation = False
+            # Allow another useful batch to accumulate after a partial reduction.
+            # Hard capacity and observed provider errors always take priority.
+            last_size = next((i.payload.get("input_tokens_after") for i in reversed(items)
+                              if i.kind == ItemKind.COMPACTION_BOUNDARY), None)
+            trigger = compact_limit or 0
+            if type(last_size) is int and window_limit is not None:
+                trigger = max(trigger, last_size + min(trigger // 4, deps.summary_max_output_tokens))
+            # Do not spend another summary on one fresh round while
+            # the model is still using its working set. Hard capacity wins.
+            if type(last_size) is int and not over_hard and compact_limit:
+                rounds = 0
+                for i in reversed(items):
+                    if i.kind == ItemKind.COMPACTION_BOUNDARY:
+                        break
+                    if i.kind == ItemKind.MODEL_RESPONSE:
+                        rounds += 1
+                if rounds < 3:
+                    trigger = max(trigger, last_size + compact_limit)
+            # Same soft request after a crash or budget stop: do not pay
+            # for a rejected replacement a second time.
+            same_failure = bool(failed_wire and req.serialized_json and
+                                sha256(req.serialized_json.encode()).hexdigest() == failed_wire)
             if (
-                compact_limit and measured_tokens is not None and (measured_tokens > compact_limit or over_hard)
+                (over_hard or (failures < 3 and not same_failure)) and compact_limit and measured_tokens is not None
+                and (measured_tokens > trigger or over_hard)
                 and (compacted_input_size is None or (over_hard and measured_tokens < compacted_input_size))
             ):
                 compacted_input_size = measured_tokens
                 verify_channel()
                 outcome = await maybe_compact(
+                    measure_replacement=partial(_measure_candidate, build), urgent=over_hard, rejected=rejected,
+                    classify_failure=deps.classify_failure,
                     store=deps.store,
                     adapter=adapter,
                     thread_id=state.thread_id,
@@ -758,15 +843,55 @@ async def run_turn(
                     context_window_tokens=window_limit,
                 )
                 if isinstance(outcome, CompactionOutcome) and outcome.compacted:
+                    failures = 0
+                    failed_wire = None
+                    rejected = frozenset()
                     compaction_continuation = True  # 豁免只及下一次 admit(续作)
                     continue
-                if outcome is None:
+                if over_hard and not rejected and outcome and outcome.rejected:
+                    rejected = outcome.rejected
+                    compacted_input_size = None
+                    continue
+                if outcome is None or outcome.usage is not None:
+                    failures += 1
+                    if deps.budget is not None:
+                        failed_wire = sha256(req.serialized_json.encode()).hexdigest() if req.serialized_json else None
+                        deps.store.append_items(state.thread_id, state.turn_id, [
+                            ItemEntry(ItemKind.CONTEXT_DIAGNOSTIC, {
+                                "reason": "summary_rejected", "wire": failed_wire,
+                                "input_tokens": measured_tokens, "urgent": over_hard,
+                            }),
+                        ])
                     # An empty or failed summary may already have consumed the
                     # frame seen by the original sampling request.
-                    req = adapter.build_request(messages, definitions, deps.model_settings)
+                    req, basis, measured_tokens = build()
+            if over_hard and window_limit is not None:
+                # No further history can be compacted. Never truncate a schema or
+                # promise an unavailable operation. Let the model narrow its selection.
+                for selected in reversed(step.published):
+                    name = selected.definition.name
+                    if name not in step.deferred or name in omitted:
+                        continue
+                    omitted.add(name)
+                    req, basis, measured_tokens = build(capacity_notice=True)
+                    if measured_tokens is not None and measured_tokens + req.max_output_tokens <= window_limit:
+                        over_hard = False
+                        break
+            if over_hard:
+                deps.store.append_items(state.thread_id, state.turn_id, [
+                    ItemEntry(ItemKind.CONTEXT_DIAGNOSTIC, {
+                        "reason": "capacity", "input_tokens": measured_tokens, "window_tokens": window_limit,
+                        "output_reserve": req.max_output_tokens, "published_tools": len(req.tools),
+                        "protected_messages": sum(i.kind in (ItemKind.USER_MESSAGE, ItemKind.STEERING)
+                                                  and i.turn_id == state.turn_id for i in items),
+                    }),
+                ])
+            if over_hard and overflow_ceiling is not None:
+                return _interrupt_turn(deps, state, "context_overflow_no_progress", last_content, unknown_calls)
             if over_hard:
                 return _interrupt_turn(deps, state, "context_window_exceeded", last_content, unknown_calls)
             compacted_input_size = None
+            rejected = frozenset()
             # core 只走流式(D1);complete() 也由同一条 stream 装配派生。
             # 重试机制由 composition 以结构签名注入:core 不认识
             # openai/httpx,只认识"给工厂、已有尝试、clock floor,拿回事件"。
@@ -801,26 +926,40 @@ async def run_turn(
                 preview_attempt = uuid4().hex
                 return preview_stream(deps, state, adapter, req, preview_attempt)
 
-            if deps.retry_stream is None:
-                # 单测/ScriptedAdapter 路径:不重试,也不产生尝试账(没有机制
-                # 就没有第二本账);事件仍按同一形状 emit,UI 面不分支。
-                try:
-                    events = await collect_events(stream_factory())
-                except Exception as exc:
-                    if deps.budget is not None:
-                        deps.budget.fail_model_exception(claim_id, exc)
+            try:
+                if deps.retry_stream is None:
+                    # 单测/ScriptedAdapter 路径:不重试,也不产生尝试账(没有机制
+                    # 就没有第二本账);事件仍按同一形状 emit,UI 面不分支。
+                    try:
+                        events = await collect_events(stream_factory())
+                    except Exception as exc:
+                        if deps.budget is not None:
+                            deps.budget.fail_model_exception(claim_id, exc)
+                        raise
+                else:
+                    floor = clock_floor(attempts, time.time())
+                    try:
+                        if deps.budget is None:
+                            events = await deps.retry_stream(stream_factory, attempts, floor)
+                        else:
+                            events = await deps.retry_stream(stream_factory, attempts, floor, on_failure=settle_failure)
+                    except Exception:
+                        # 最终失败也要落一条 model_attempt(否则失败尝试从账上消失)。
+                        persist_attempts(deps, state, attempts, start_index)
+                        raise
+            except ModelUnavailableError as exc:
+                if (exc.failure.kind != "context_overflow" or exc.failure.output_started or measured_tokens is None
+                        or measured_tokens <= 1 or overflows >= 2):
                     raise
-            else:
-                floor = clock_floor(attempts, time.time())
-                try:
-                    if deps.budget is None:
-                        events = await deps.retry_stream(stream_factory, attempts, floor)
-                    else:
-                        events = await deps.retry_stream(stream_factory, attempts, floor, on_failure=settle_failure)
-                except Exception:
-                    # 最终失败也要落一条 model_attempt(否则失败尝试从账上消失)。
-                    persist_attempts(deps, state, attempts, start_index)
-                    raise
+                # Force a strictly smaller replacement, never replay tool side effects.
+                overflows += 1
+                overflow_ceiling = measured_tokens - 1
+                compacted_input_size = None
+                failures = 0
+                continue
+            overflows = 0
+            overflow_ceiling = None
+            if deps.retry_stream is not None:
                 output_started = any(
                     isinstance(event, (ModelTextDelta, ModelReasoningDelta, ModelToolCallDelta))
                     for event in events
@@ -885,7 +1024,8 @@ async def run_turn(
                 continue
             # 步序 5:按声明顺序准入,只共享已通过管道检查的调用。
             calls = (_model_call(call, window_seq, basis) for call in resp.tool_calls)
-            results = await execute_batch(calls, ctx, verify_authority=verify_channel)
+            step_ctx = replace(ctx, tools=step.execution, deferred=step.deferred)
+            results = await execute_batch(calls, step_ctx, verify_authority=verify_channel)
             for result in results:
                 if result.status is ResultStatus.PAUSED:
                     return _paused_result(deps, state, last_content, unknown_calls)

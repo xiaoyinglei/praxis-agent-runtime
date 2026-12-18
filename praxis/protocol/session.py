@@ -16,7 +16,7 @@ class SessionOptions:
     enable_memory: bool = False
     enable_delivery: bool = False
     completion_policy: CompletionPolicy | None = None
-    defer_extensions: bool = False
+    tool_mode: str = "auto"
 
     def __post_init__(self) -> None:
         if not isinstance(self.budget, Limits):
@@ -27,8 +27,8 @@ class SessionOptions:
                 raise ValueError(f"{field.name} must be a non-negative integer or None")
         if type(self.enable_memory) is not bool or type(self.enable_delivery) is not bool:
             raise TypeError("enable_memory and enable_delivery must be booleans")
-        if type(self.defer_extensions) is not bool:
-            raise TypeError("defer_extensions must be a boolean")
+        if self.tool_mode not in ("auto", "full"):
+            raise ValueError("tool_mode must be auto or full")
         if self.completion_policy is not None:
             if not isinstance(self.completion_policy, CompletionPolicy):
                 raise TypeError("completion_policy must be a CompletionPolicy")

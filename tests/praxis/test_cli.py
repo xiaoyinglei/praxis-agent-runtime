@@ -168,7 +168,6 @@ def test_default_tool_table_is_stable(workspace: Path) -> None:
             "inspect_data_file",
             "apply_patch",
             "update_plan",
-            "run_python",
             "read_artifact",
             "web_fetch",
             "web_search",

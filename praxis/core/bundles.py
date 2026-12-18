@@ -30,7 +30,7 @@ class BundleJournal:
             if (
                 item.kind != ItemKind.TOOL_CALL or item.turn_id is None
                 or item.payload.get("source") != ToolSource.BUILTIN
-                or item.payload.get("tool_name") not in {"bash", "run_python"}
+                or item.payload.get("tool_name") != "bash"
             ):
                 break
             checkpoint = read_checkpoint(item.payload.get("checkpoint"))

@@ -453,7 +453,8 @@ def test_catalog_drift_republishes_and_invalidates_old_approval(tmp_path: Path, 
     async def check() -> None:
         old = await connect_mcp_servers(tmp_path, policy=policy)
         first = open_session(tmp_path, ScriptedAdapter([declaration]), policy=policy,
-                             thread_id="catalog", extra_tools=old.tools, integrations=(old,))
+                             tool_mode="full", thread_id="catalog",
+                             extra_tools=old.tools, integrations=(old,))
         try:
             paused = await first.submit("call the remote tool")
             (pending,) = paused.pending_approvals
@@ -471,7 +472,8 @@ def test_catalog_drift_republishes_and_invalidates_old_approval(tmp_path: Path, 
             await drift.aclose()
         changed = await connect_mcp_servers(tmp_path, policy=policy)
         resumed = open_session(tmp_path, ScriptedAdapter([declaration, done]), policy=policy,
-                               thread_id="catalog", extra_tools=changed.tools, integrations=(changed,))
+                               tool_mode="full", thread_id="catalog",
+                               extra_tools=changed.tools, integrations=(changed,))
         try:
             assert changed.tools[0].definition.input_schema == server.schema
             again = await resumed.resume(paused.turn_id, approval={call.call_id: "allow"})

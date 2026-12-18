@@ -38,7 +38,7 @@ from praxis.protocol.tools import (
 )
 from praxis.tools.builtins.command import CommandSessionError
 from praxis.tools.builtins.command_worker import WORKER_BOOTSTRAP, freeze_worker
-from praxis.tools.builtins.filesystem import PENDING_TOOL_CALL_ID
+from praxis.tools.builtins.filesystem import PENDING_TOOL_CALL_ID, complete_text_page
 from praxis.tools.builtins.paths import atomic_write_bytes
 from praxis.tools.builtins.process import (
     MAX_STREAM_BUFFER_BYTES,
@@ -70,29 +70,14 @@ __all__ = [
     "CommandLogChunk",
     "CommandSessionError",
     "CommandSessionHandle",
-    "CommandSessionView",
     "CommandSessions",
     "create_manage_command_tool",
 ]
 
 
 @dataclass(frozen=True, slots=True)
-class CommandSessionView:
-    """一次会话查询的不可变快照(stdout_head/stderr_head 是缓冲头,不是增量)。"""
-
-    session_id: str
-    pid: int
-    pgid: int
-    status: SessionStatus
-    exit_code: int | None
-    stdout_head: str
-    stderr_head: str
-    truncated: bool
-
-
-@dataclass(frozen=True, slots=True)
 class CommandSessionHandle:
-    """``start`` 的返回:窗口内退出时带终态输出,否则 ``status="running"``。"""
+    """启动、查询、等待和恢复共用命令快照。运行中 ``status="running"``。"""
 
     session_id: str
     pid: int
@@ -274,7 +259,6 @@ class CommandSessions:
         handoff: Callable[[], None] | None = None,
         workspace_write_fd: int | None = None,
         dispatch_item_id: str | None = None,
-        cwd: Path | None = None,
         execution_workspace: Path | None = None,
         process_checkpoint_id: str | None = None,
     ) -> CommandSessionHandle:
@@ -305,9 +289,8 @@ class CommandSessions:
                     "workspace": str(working_root), "device": identity.st_dev, "inode": identity.st_ino,
                     "scratch": scratch, "checkpoint_id": process_checkpoint_id,
                 }
-            effective_cwd = working_root if cwd is None else cwd.resolve(strict=True)
-            if not effective_cwd.is_dir() or not effective_cwd.is_relative_to(working_root):
-                raise ValueError("command working directory is outside the execution workspace")
+            if not working_root.is_dir():
+                raise ValueError("command workspace is not a directory")
             scope = self._write_scope()
             active = try_job_lock(scope / "active.lock")
             if active is None:
@@ -328,7 +311,7 @@ class CommandSessions:
                 marker = self._jobs_dir / f"{job.name}.json"
                 try:
                     bundle = freeze_worker(self._jobs_dir)
-                    metadata = effective_cwd.stat()
+                    metadata = working_root.stat()
                     host_birth = process_birth_identity(os.getpid())
                     if host_birth is None:
                         raise OSError("command controller process identity is unavailable")
@@ -341,7 +324,7 @@ class CommandSessions:
                     }
                     request = {
                         "workspace_identity": [metadata.st_dev, metadata.st_ino],
-                        "argv": list(argv), "env": dict(env), "cwd": str(effective_cwd),
+                        "argv": list(argv), "env": dict(env), "cwd": str(working_root),
                         "timeout_seconds": timeout_seconds, "retained": retained,
                     }
                     job_lock = try_job_lock(job / "run.lock")
@@ -417,14 +400,8 @@ class CommandSessions:
             await asyncio.sleep(min(0.02, max(0, deadline - self._clock())))
             status = self._snapshot(job, output=False)
         status = self._snapshot(job)
-        persisted = self._record(job / "result.json")
-        outcome = CommandSessionHandle(
-            session_id=job.name, pid=status.pid, pgid=status.pgid, status=status.status, exit_code=status.exit_code,
-            stdout=status.stdout_head, stderr=status.stderr_head, truncated=status.truncated,
-            timed_out=bool(persisted.get("timed_out")) if persisted is not None else False,
-        )
         self._observe(job, status)
-        return outcome
+        return status
 
     def _candidate_receipt(self, job: Path) -> dict[str, Any] | None:
         record = self._record(job / _CANDIDATE_RECORD)
@@ -520,22 +497,25 @@ class CommandSessions:
                     or (type(result.get("exit_code")) is not int and not timed_out)
                 ):
                     return None
-                view = self._snapshot(job)
-                return CommandSessionHandle(
-                    session_id=job.name, pid=view.pid, pgid=view.pgid, status=view.status,
-                    exit_code=view.exit_code, stdout=view.stdout_head, stderr=view.stderr_head,
-                    truncated=view.truncated, timed_out=timed_out,
-                )
+                return self._snapshot(job)
         except (CommandSessionError, OSError):
             return None
 
-    def get(self, session_id: str, *, output: bool = True) -> CommandSessionView:
+    def peek_status(self, session_id: str) -> str:
+        """Observe without reading output or acknowledging collection for eviction."""
+        try:
+            view = self._snapshot(self._job(session_id), output=False)
+        except (CommandSessionError, OSError):
+            return "unavailable"
+        return f"{view.status} exit_code={view.exit_code} timed_out={view.timed_out}"
+
+    def get(self, session_id: str, *, output: bool = True) -> CommandSessionHandle:
         job = self._job(session_id)
         view = self._snapshot(job, output=output)
         self._observe(job, view)
         return view
 
-    async def wait(self, session_id: str, seconds: float) -> CommandSessionView:
+    async def wait(self, session_id: str, seconds: float) -> CommandSessionHandle:
         job = self._job(session_id)
         deadline = self._clock() + max(0, seconds)
         view = self._snapshot(job, output=False)
@@ -544,7 +524,7 @@ class CommandSessions:
             view = self._snapshot(job, output=False)
         return self.get(session_id)
 
-    async def cancel(self, session_id: str) -> CommandSessionView:
+    async def cancel(self, session_id: str) -> CommandSessionHandle:
         job = self._job(session_id)
         view = self._snapshot(job)
         prepared = (
@@ -569,7 +549,8 @@ class CommandSessions:
         if offset < 0 or not 1 <= max_bytes <= _MAX_READ_BYTES:
             raise ValueError(f"invalid read range: offset={offset}, max_bytes={max_bytes}")
         job = self._job(session_id)
-        data, end = self._read_log(job, stream, offset, max_bytes)
+        data, end = self._read_log(job, stream, offset, max_bytes + 3)
+        data = complete_text_page(data, max_bytes)
         view = self._snapshot(job, output=False)
         self._observe(job, view)
         return CommandLogChunk(_decode(data), offset + len(data), end, view.truncated)
@@ -625,7 +606,7 @@ class CommandSessions:
         except OSError as exc:
             raise CommandSessionError("command_session_lost", "could not open private command output") from exc
 
-    def _snapshot(self, job: Path, *, output: bool = True) -> CommandSessionView:
+    def _snapshot(self, job: Path, *, output: bool = True) -> CommandSessionHandle:
         started = self._record(job / "started.json") or {}
         pid = started.get("pid", 0)
         result = self._record(job / "result.json")
@@ -656,12 +637,16 @@ class CommandSessions:
             truncated = result.get("truncated") is True
         out = err = b""
         if output:
-            out, _ = self._read_log(job, "stdout", 0, MAX_STREAM_BUFFER_BYTES)
-            err, _ = self._read_log(job, "stderr", 0, MAX_STREAM_BUFFER_BYTES)
-        return CommandSessionView(job.name, pid, pid, status, exit_code, _decode(out), _decode(err), truncated)
+            suffix = ".preview" if status == "completed" and truncated else ""
+            out, _ = self._read_log(job, "stdout" + suffix, 0, MAX_STREAM_BUFFER_BYTES)
+            err, _ = self._read_log(job, "stderr" + suffix, 0, MAX_STREAM_BUFFER_BYTES)
+        return CommandSessionHandle(
+            job.name, pid, pid, status, exit_code, _decode(out), _decode(err), truncated,
+            result is not None and result.get("timed_out") is True,
+        )
 
     @staticmethod
-    def _observe(job: Path, view: CommandSessionView) -> None:
+    def _observe(job: Path, view: CommandSessionHandle) -> None:
         if view.status != "running":
             try:
                 mark_command_observed(job)
@@ -710,11 +695,7 @@ class CommandSessions:
         if worker is None or worker.get("status") not in ("completed", "cancelled") or worker.get("pid") != pid:
             return False
         timed_out = worker.get("timed_out")
-        expected_status = ResultStatus.OK
-        if timed_out is True:
-            expected_status = ResultStatus.TIMEOUT
-        elif receipt.get("tool_name") == "run_python" and worker.get("exit_code") != 0:
-            expected_status = ResultStatus.ERROR
+        expected_status = ResultStatus.TIMEOUT if timed_out else ResultStatus.OK
         return (
             type(timed_out) is bool and metadata.get("timed_out") is timed_out
             and metadata.get("state") == "completed" and metadata.get("exit_code") == worker.get("exit_code")
@@ -766,10 +747,10 @@ def _error_result(code: str, message: str) -> ToolResult:
     )
 
 
-def _view_result(view: CommandSessionView) -> ToolResult:
-    text = view.stdout_head
-    if view.stderr_head:
-        text = f"{text}\n{view.stderr_head}" if text else view.stderr_head
+def _view_result(view: CommandSessionHandle) -> ToolResult:
+    text = view.stdout
+    if view.stderr:
+        text = f"{text}\n{view.stderr}" if text else view.stderr
     if not text:
         text = f"command session {view.session_id} is {view.status}"
     return ToolResult(
@@ -783,12 +764,13 @@ def _view_result(view: CommandSessionView) -> ToolResult:
             "pgid": view.pgid,
             "status": view.status,
             "exit_code": view.exit_code,
+            "timed_out": view.timed_out,
             "truncated": view.truncated,
         },
     )
 
 
-def _read_result(view: CommandSessionView, chunk: CommandLogChunk) -> ToolResult:
+def _read_result(view: CommandSessionHandle, chunk: CommandLogChunk) -> ToolResult:
     """action=read 的结果:文本是本次字节窗口,metadata 带续读游标。"""
     text = chunk.data or (
         f"no data at offset {chunk.next_offset} "
@@ -805,6 +787,7 @@ def _read_result(view: CommandSessionView, chunk: CommandLogChunk) -> ToolResult
             "pgid": view.pgid,
             "status": view.status,
             "exit_code": view.exit_code,
+            "timed_out": view.timed_out,
             "truncated": chunk.truncated,
             "next_offset": chunk.next_offset,
             "end_offset": chunk.end_offset,
@@ -813,36 +796,57 @@ def _read_result(view: CommandSessionView, chunk: CommandLogChunk) -> ToolResult
 
 
 def create_manage_command_tool(sessions: CommandSessions) -> Tool:
-    validate_input = json_schema_input(
-        {
-            "type": "object",
-            "properties": {
-                "session_id": {"type": "string", "minLength": 1, "maxLength": 100},
-                "action": {
-                    "type": "string",
-                    "enum": ("status", "wait", "cancel", "read"),
-                    "default": "wait",
-                },
-                "wait_seconds": {
-                    "type": "number",
-                    "minimum": 0,
-                    "maximum": 60,
-                    "default": 10,
-                },
-                "stream": {"type": "string", "enum": ("stdout", "stderr"), "default": "stdout"},
-                "offset": {"type": "integer", "minimum": 0, "default": 0},
-                "max_bytes": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "maximum": _MAX_READ_BYTES,
-                    "default": 16_000,
-                },
+    schema: dict[str, JsonValue] = {
+        "type": "object",
+        "properties": {
+            "session_id": {
+                "type": "string",
+                "minLength": 1, "maxLength": 100,
+                "description": "Session id returned by bash (cmd_<32 hex>).",
             },
-            "required": ("session_id",),
-            "additionalProperties": False,
+            "action": {
+                "type": "string",
+                "enum": ("status", "wait", "cancel", "read"),
+                "default": "wait",
+                "description": (
+                    "Query immediately, wait for completion, cancel, or read a log "
+                    "window. Default wait."
+                ),
+            },
+            "wait_seconds": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 60,
+                "default": 10,
+                "description": "Response wait for action=wait, 0..60 (default 10).",
+            },
+            "stream": {
+                "type": "string",
+                "enum": ("stdout", "stderr"),
+                "default": "stdout",
+                "description": "Log stream for action=read.",
+            },
+            "offset": {
+                "type": "integer",
+                "minimum": 0,
+                "default": 0,
+                "description": "Byte offset in the retained log, for action=read.",
+            },
+            "max_bytes": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": _MAX_READ_BYTES,
+                "default": 16_000,
+                "description": (
+                    "Byte budget for action=read, 1..64000 (default 16000). "
+                    "Includes at least one UTF-8 character if available."
+                ),
+            },
         },
-        normalize_integers=True,
-    )
+        "required": ("session_id",),
+        "additionalProperties": False,
+    }
+    validate_input = json_schema_input(schema, normalize_integers=True)
 
     async def run(
         arguments: Mapping[str, JsonValue],
@@ -897,57 +901,11 @@ def create_manage_command_tool(sessions: CommandSessions) -> Tool:
                 "yield_time_seconds. action=status returns immediately; wait returns after "
                 "the command completes or wait_seconds, and an expired wait leaves it "
                 "running; cancel terminates and reaps its process group; read returns a "
-                "bounded byte window of retained stdout/stderr. The session ID remains usable "
+                "byte window in the stable log prefix. For truncated output, status and wait include the final "
+                "lines after completion. The session ID remains usable "
                 "from later processes in the same workspace. Management uses the original command's access."
             ),
-            input_schema={
-                "type": "object",
-                "properties": {
-                    "session_id": {
-                        "type": "string",
-                        "description": "Session id returned by bash (cmd_<32 hex>).",
-                    },
-                    "action": {
-                        "type": "string",
-                        "enum": ("status", "wait", "cancel", "read"),
-                        "default": "wait",
-                        "description": (
-                            "Query immediately, wait for completion, cancel, or read a log "
-                            "window. Default wait."
-                        ),
-                    },
-                    "wait_seconds": {
-                        "type": "number",
-                        "minimum": 0,
-                        "maximum": 60,
-                        "default": 10,
-                        "description": "Response wait for action=wait, 0..60 (default 10).",
-                    },
-                    "stream": {
-                        "type": "string",
-                        "enum": ("stdout", "stderr"),
-                        "default": "stdout",
-                        "description": "Log stream for action=read.",
-                    },
-                    "offset": {
-                        "type": "integer",
-                        "minimum": 0,
-                        "default": 0,
-                        "description": "Byte offset in the retained log, for action=read.",
-                    },
-                    "max_bytes": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "maximum": _MAX_READ_BYTES,
-                        "default": 16_000,
-                        "description": (
-                            "Maximum bytes returned by action=read, 1..64000 (default 16000)."
-                        ),
-                    },
-                },
-                "required": ("session_id",),
-                "additionalProperties": False,
-            },
+            input_schema=schema,
         ),
         validate_input=validate_input,
         run=run,

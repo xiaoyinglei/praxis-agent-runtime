@@ -142,6 +142,7 @@ from praxis.core.channels import Channels
 from praxis.core.compensation import UnresolvedCall, close_unresolved, unclosed_windows
 from praxis.core.events import Subscription
 from praxis.core.host_jobs import HostJobs
+from praxis.core.journal import journal_markdown
 from praxis.core.locks import ThreadBusy
 from praxis.core.memory import (
     MemoryConfigurationView,
@@ -239,6 +240,13 @@ class HistoryReader:
 
     def __init__(self, store: Store) -> None:
         self._store = store
+
+    def markdown(self, turn_id: str) -> str:
+        """Export public task history, including observations before any compaction."""
+        items = self._store.read_turn_items(turn_id)
+        if not items:
+            raise ValueError("unknown or empty Turn")
+        return journal_markdown(items)
 
     def verify(self) -> VerifyReport:
         return verify_store(self._store)
