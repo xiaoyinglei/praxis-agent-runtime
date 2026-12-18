@@ -240,7 +240,12 @@ class LocalBrowser:
             else:
                 raise ValueError("Choose click, fill, or press with the required value.")
             if wait_for is not None:
-                await page.get_by_text(wait_for, exact=True).wait_for(timeout=_TIMEOUT_MS)
+                # The input has already been dispatched. A failed postcondition
+                # is distinct from an exception during the click/fill/press.
+                try:
+                    await page.get_by_text(wait_for, exact=True).wait_for(timeout=_TIMEOUT_MS)
+                except self._load_api().TimeoutError:
+                    return {**await self.inspect(), "input_dispatched": True, "wait_timed_out": True}
             return await self.inspect()
         finally:
             self._write_window = False

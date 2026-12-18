@@ -809,13 +809,13 @@ def test_no_task_sync_shell(workspace: Path) -> None:
         names = set(session.tools)
         assert "task" not in names
         assert AGENT_TOOL_NAMES <= names
-        assert len(names) == 20  # 默认 15 + 五件(T6 口径)
+        assert len(names) == 19  # 默认 14 + 五件(T6 口径)
     finally:
         asyncio.run(session.aclose())
     default = open_session(workspace, ScriptedAdapter([]), thread_id="t2")
     try:
         assert not AGENT_TOOL_NAMES & set(default.tools)  # 开关默认关=零扰动
-        assert len(default.tools) == 15
+        assert len(default.tools) == 14
     finally:
         asyncio.run(default.aclose())
 

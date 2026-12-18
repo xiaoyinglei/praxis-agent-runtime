@@ -394,6 +394,8 @@ def test_live_session_rechecks_declared_policy_for_approval(workspace: Path, bef
 
 
 def test_exact_steering_survives_own_compaction_and_does_not_enter_next_turn(workspace: Path) -> None:
+    from praxis.adapters.models.tokenization import measure_request
+
     marker = "EXACT-TURN-INSTRUCTION"
 
     class Adapter(sdk.ScriptedAdapter):
@@ -412,7 +414,10 @@ def test_exact_steering_survives_own_compaction_and_does_not_enter_next_turn(wor
             found = any(marker in (message.content or "") for message in request.messages)
             return _response(marker if found else "history summary")
 
-    adapter = Adapter([_response("stale", "a.txt"), _response("A", "a.txt"), _response("first"), _response("second")])
+    # The superseded write has enough real content for a shorter replacement.
+    adapter = Adapter([
+        _response("stale " * 500, "a.txt"), _response("A", "a.txt"), _response("first"), _response("second"),
+    ])
     session = sdk.open_session(workspace, adapter, policy=_policy())
     try:
         paused = asyncio.run(session.submit("first turn"))
@@ -421,13 +426,17 @@ def test_exact_steering_survives_own_compaction_and_does_not_enter_next_turn(wor
         assert stale.payload["status"] == "not_executed"
         assert paused.pending_approvals[0].request_seq > stale.seq
         session._compact_limit_tokens = 1
-        session._measure_tokens = lambda _request: 1000
+        session._measure_tokens = lambda request: measure_request(request).count
+        session._context_window_tokens = 32_768
         completed = asyncio.run(session.resume(paused.turn_id, approval={"same": "deny"}))
         assert completed.status is sdk.TurnStatus.COMPLETED
         assert any(item.kind == ItemKind.SUMMARY for item in session.items())
+        boundary, = [i.payload for i in session.items() if i.kind == ItemKind.COMPACTION_BOUNDARY]
+        assert boundary["input_tokens_after"] < boundary["input_tokens_before"]
         assert adapter.last_request is not None
         assert [message.content for message in adapter.last_request.messages].count(marker) == 1
 
+        assert all(f"thread-wide note {n}" in [m.content for m in adapter.last_request.messages] for n in range(12))
         session._compact_limit_tokens = None
         second = asyncio.run(session.submit("second turn"))
         assert second.status is sdk.TurnStatus.COMPLETED

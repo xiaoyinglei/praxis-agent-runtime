@@ -80,8 +80,8 @@ from praxis.core.compensation import settlement_outcome
 from praxis.core.events import EventBus
 from praxis.core.instructions import instruction_scopes, project_instructions
 from praxis.core.locks import WorkspaceWriteLock
-from praxis.core.request import same_tool
 from praxis.core.statemachine import TurnStatus, transition
+from praxis.core.tool_discovery import same_tool
 from praxis.protocol.budget_facts import BROWSER_TOOL_NAMES
 from praxis.protocol.events import ApprovalRequested, ToolFinished, ToolStarted
 from praxis.protocol.floor import floor_reason, host_private_paths
@@ -167,6 +167,7 @@ class ExecCtx:
     reconcile_workspace_writers: Callable[[int], bool] | None = None
     checkpoints: WorkspaceCheckpoints | None = None
     delivery_enabled: bool = False
+    deferred: frozenset[str] = frozenset()
 
 
 # ---------------------------------------------------------------------------
@@ -871,6 +872,16 @@ async def execute(
         )
         _append_result_item(ctx, result, window_seq=call.window_seq)
         return result
+
+    if call.request_basis is not None and call.tool_name in ctx.deferred:
+        published = call.request_basis.get("published")
+        if isinstance(published, Mapping) and call.tool_name not in published:
+            result = _error_result(
+                call, status=ResultStatus.ERROR, error_code="tool_not_loaded",
+                message="Use discover_tools and wait for the definition in the next request before calling this tool.",
+            )
+            _append_result_item(ctx, result, window_seq=call.window_seq)
+            return result
 
     try:
         args = tool.validate_input(call.arguments)

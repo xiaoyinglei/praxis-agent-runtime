@@ -9,17 +9,20 @@ fail-open 读:algorithm_version 未知、boundary payload 畸形(非 int 区间�
 
 from __future__ import annotations
 
+import hashlib
 import json
+import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from typing import TYPE_CHECKING, Final, TypeGuard
 
 from praxis.core.planning import retained_plan_message
+from praxis.core.tool_output import render_tool_observation
 from praxis.protocol.attachments import ATTACHMENTS_KEY, AttachmentRef, read_attachments
 from praxis.protocol.call_history import DeclarationKey
 from praxis.protocol.call_history import pair_tool_results as pair_tool_results
 from praxis.protocol.items import Item, ItemKind
-from praxis.protocol.json import JsonValue
+from praxis.protocol.json import JsonValue, canonical_json
 from praxis.protocol.models import ModelMessage, ModelToolCall, reconstruct_tool_calls
 from praxis.protocol.models import declared_tool_calls as declared_tool_calls
 from praxis.protocol.skills import (
@@ -34,7 +37,7 @@ if TYPE_CHECKING:
     from praxis.core.memory import MemorySnapshot
 
 _SUPPORTED_BOUNDARY_VERSION: Final = "v1"
-CONTEXT_CHECKPOINT_VERSION: Final = "v2"
+CONTEXT_CHECKPOINT_VERSION: Final = "v4"
 _SUMMARY_PREFIX: Final = "[conversation summary]\n"
 _UNPAIRED_TOOL_RESULT_NOTE: Final = "[tool result unavailable: turn ended before execution]"
 
@@ -48,9 +51,44 @@ _ARTIFACT_POINTER_MARKER: Final = "artifact://"
 _ELIDED_FLAG: Final = "elided"
 
 
+_REFERENCE = re.compile(
+    r"(?<![a-z0-9_./-])(?:seq|event)(?:[ \t]*[:=：#][ \t]*|[ \t]+(?![0-9]+[ \t]+[0-9]))([0-9]+)"
+    r"(?![a-z0-9_/]|\.[a-z])", re.IGNORECASE,
+)
+
+
+def checked_summary_text(text: str, receipts: set[int]) -> str:
+    """Only fresh, effective results in *this fragment* may be cited."""
+    def checked(match: re.Match[str]) -> str:
+        digits = match[1]
+        if match[0][:3].lower() == "seq" and len(digits) <= 19 and int(digits) in receipts:
+            return f"seq:{int(digits)}"
+        return ""
+
+    return _REFERENCE.sub(checked, text).strip()
+
+
+def retained_digest(items: Sequence[Item]) -> str:
+    """Bind the original rows, not only their positions. Exclude mutable view metadata."""
+    digest = hashlib.sha256()
+    for item in sorted(items, key=lambda i: i.seq):
+        digest.update(canonical_json([item.thread_id, item.turn_id, item.seq, item.item_id,
+                                      item.kind, item.payload]).encode())
+    return digest.hexdigest()
+
+
+def checkpoint_digest(summary: Mapping[str, JsonValue], boundary: Mapping[str, JsonValue]) -> str:
+    """Seal the immutable handoff and manifest before the budget adds claim IDs."""
+    records = [{k: v for k, v in payload.items() if k not in ("claim_id", "checkpoint_digest")}
+               for payload in (summary, boundary)]
+    return hashlib.sha256(canonical_json(records).encode()).hexdigest()
+
+
 def context_checkpoint(item: Item) -> tuple[int, frozenset[int]] | None:
     """Return the input watermark and retained original item sequences."""
-    if item.kind != ItemKind.COMPACTION_BOUNDARY or item.payload.get("algorithm_version") != CONTEXT_CHECKPOINT_VERSION:
+    if item.kind != ItemKind.COMPACTION_BOUNDARY or item.payload.get("algorithm_version") not in (
+        "v2", "v3", CONTEXT_CHECKPOINT_VERSION,
+    ):
         return None
     through = item.payload.get("source_through_seq")
     retained = item.payload.get("retained_seqs")
@@ -133,9 +171,27 @@ def event_span(item: Item) -> tuple[int, int]:
     return item.seq, item.seq
 
 
+def journal_result(item: Item, name: object = None, arguments: object = None) -> bool:
+    """Journal pages may contain private steering. Keep the call pair, never share its body."""
+    metadata = item.payload.get("metadata")
+    if isinstance(metadata, Mapping) and metadata.get("journal_page") is True:
+        return True
+    if name != "read_artifact" or not isinstance(arguments, Mapping):
+        return False
+    query = arguments.get("find")
+    if not isinstance(query, str):
+        return False
+    if query.startswith("before:"):
+        query = query.partition(" ")[2]
+    return query in ("task.md", "history:", "receipts:") or query.startswith("event:")
+
+
+_JOURNAL_OMITTED = "[Turn-local journal page omitted]"
+
+
 def to_messages(
     items: Sequence[Item], *, attachment_content: Callable[[AttachmentRef], str] | None = None,
-    plan_item: Item | None = None,
+    plan_item: Item | None = None, active_turn_id: str | None = None,
 ) -> list[ModelMessage]:
     """把(已折叠的)Item 序列投影为模型可见消息;未知 kind 与畸形 payload 跳过,永不抛。
 
@@ -143,7 +199,7 @@ def to_messages(
     - model_response → assistant(payload["content"] + tool_calls 重建);content 缺失/非 str
       但 tool_calls 可重建时投 content=""(R7 读端 fail-open,保住配对 tool_result)。
       有来源标识的 reasoning 作为独立字段交给适配器，由适配器核对能否回传。
-    - tool_result → tool(文本口径与 protocol.tools.ToolResult.text 一致,tool_call_id=payload["call_id"])
+    - tool_result → tool(执行事实头部 + ToolResult.text 正文,tool_call_id=payload["call_id"])
     - v2 summary occupies the covered range's position. Legacy summaries retain
       their original prefix projection.
     - 其余 kind(turn_status/approval_*/tool_call/未知)→ 跳过
@@ -168,12 +224,17 @@ def to_messages(
         position, item = entry
         if item.kind == ItemKind.SUMMARY:
             if "source_through_seq" in item.payload:
+                directive = item.payload.get("before_instruction_seq")
+                if type(directive) is int and 0 < directive < item.seq:
+                    return (1, directive, -1, item.seq)
                 return (1, event_span(item)[1], 1, item.seq)
             return (0, item.seq, 0, position)
         return (1, item.seq, 0, position)
 
     # A restored plan belongs at its original receipt, before later steering
     # and tool windows. It must never look like a fresh end-of-turn request.
+    if active_turn_id is None:
+        active_turn_id = next((i.turn_id for i in reversed(items) if i.kind == ItemKind.USER_MESSAGE), None)
     saved_plan = retained_plan_message(plan_item, items)
     projection = list(enumerate(items))
     if saved_plan is not None and plan_item is not None:
@@ -192,12 +253,14 @@ def to_messages(
             if not isinstance(call_id, str):
                 continue
             if (item.turn_id, item.seq, call_id) in orphans:
-                message = _to_message(item)  # 孤儿:原样投影(fail-open,永不抛)
+                message = _to_message(item)
+                if message and active_turn_id and item.turn_id != active_turn_id and journal_result(item):
+                    message = replace(message, content=_JOURNAL_OMITTED)
                 if message is not None:
                     messages.append(message)
             # 已配对/被更新结果覆盖的结果由其声明窗口统一投影,自身位置不再重复
             continue
-        message = _to_message(item)
+        message = _to_message(item, historical=active_turn_id is not None and item.turn_id != active_turn_id)
         if message is None:
             continue
         if attachment_content is not None and item.kind == ItemKind.USER_MESSAGE and ATTACHMENTS_KEY in item.payload:
@@ -214,7 +277,11 @@ def to_messages(
                 used_keys.add(key)
                 result_position = latest_position.get(key)
                 if result_position is not None:
-                    result_message = _to_message(items[result_position])
+                    result = items[result_position]
+                    result_message = _to_message(result)
+                    if (result_message and active_turn_id and item.turn_id != active_turn_id
+                            and journal_result(result, call.name, call.arguments)):
+                        result_message = replace(result_message, content=_JOURNAL_OMITTED)
             if result_message is None:  # 未闭合/不可重建 → R9 合成
                 result_message = ModelMessage(
                     role="tool",
@@ -439,9 +506,18 @@ def elide_old_tool_outputs(
         if isinstance(metadata, Mapping) and type(code := metadata.get("exit_code")) is int:
             timeout = " timed_out=true" if metadata.get("timed_out") is True else ""
             marker += f" [seq:{item.seq} exit_code={code}{timeout}]"
-        pointer_lines = [
-            line for line in text.splitlines() if _ARTIFACT_POINTER_MARKER in line
-        ]
+        else:
+            marker += f" [seq:{item.seq}]"
+        # The original is always addressable by seq. Never copy an arbitrary
+        # log line just because it happens to mention the artifact scheme.
+        pointer_lines: list[str] = []
+        if _ARTIFACT_POINTER_MARKER in text:
+            for line in text.splitlines():
+                match = re.search(r"artifact://[a-f0-9]{64}(?![a-f0-9])", line)
+                if match:
+                    pointer_lines.append(line if len(line) <= 256 else match[0])
+                    if len(pointer_lines) == 4:
+                        break
         if pointer_lines:
             marker = "\n".join([marker, *pointer_lines])
         block: JsonValue = {"type": "text", "data": {"text": marker}}
@@ -484,7 +560,7 @@ def _boundary_range(payload: Mapping[str, JsonValue]) -> tuple[int, int] | None:
 # ---------------------------------------------------------------------------
 
 
-def _to_message(item: Item) -> ModelMessage | None:
+def _to_message(item: Item, *, historical: bool = False) -> ModelMessage | None:
     # payload 为 Mapping 由 Item 契约保证,不做运行时 isinstance 防御
     kind = item.kind
     payload = item.payload
@@ -501,10 +577,25 @@ def _to_message(item: Item) -> ModelMessage | None:
         return _tool_result_message(payload)
     if kind == ItemKind.SUMMARY:
         text = _text_field(payload, "text")
+        prior = _text_field(payload, "prior_text")
+        if text and prior:
+            text = f"[Earlier unverified history]\n{prior}\n[Later historical events]\n{text}"
         low, high = payload.get("covered_from"), payload.get("covered_to")
         if text is not None and "source_through_seq" in payload and _is_int(low) and _is_int(high):
             text = (f"Historical events {low}–{high}. Use later observations and the current task plan for progress.\n"
                     f"{text}")
+        if text and historical:
+            # Shared history must not advertise private recovery handles.
+            return ModelMessage(role="user", content=_SUMMARY_PREFIX + checked_summary_text(text, set()))
+        if text and "source_through_seq" in payload:
+            # Old summaries may cite a dispatch rather than an effective receipt.
+            refs_in_window = payload.get("receipt_seqs")
+            allowed = {r for r in refs_in_window if type(r) is int} if isinstance(refs_in_window, tuple) else set()
+            text = checked_summary_text(text, allowed)
+        dialogue = payload.get("dialogue_seqs")
+        if text and isinstance(dialogue, tuple) and dialogue:
+            refs = ", ".join(f"event:{n}" for n in dialogue[-8:] if type(n) is int)
+            text += f"\n[Historical dialogue, current Turn only. read_artifact find=history: or {refs}]"
         evidence = _text_field(payload, "evidence_artifact")
         if text is not None and evidence is not None:
             notes = payload.get("receipt_notes")
@@ -549,7 +640,7 @@ def _model_response_message(payload: Mapping[str, JsonValue]) -> ModelMessage | 
 
 
 def tool_result_text(payload: Mapping[str, JsonValue]) -> str:
-    """``tool_result`` 的模型可见文本(与 ``_tool_result_message`` 同一口径)。
+    """``tool_result`` 的原始正文(不含模型投影附加的执行事实)。
 
     与投影不同,这里对畸形块**逐块跳过**而不是整条放弃:省略函数永不抛,
     且只关心"这段正文有多大 / 有没有指针"。
@@ -596,4 +687,4 @@ def _tool_result_message(payload: Mapping[str, JsonValue]) -> ModelMessage | Non
         value = data.get("text")
         if isinstance(value, str):
             parts.append(value)
-    return ModelMessage(role="tool", content="\n".join(parts), tool_call_id=call_id)
+    return ModelMessage(role="tool", content=render_tool_observation(payload, "\n".join(parts)), tool_call_id=call_id)

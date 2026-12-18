@@ -1195,3 +1195,44 @@ def test_delivery_read_and_write_share_raw_file_evidence(tmp_path: Path, page: d
         },
     },)
     assert target.read_bytes() == b"written\n"
+
+
+def test_directory_pages_resume_inclusive_and_recheck_visibility(tmp_path: Path) -> None:
+    for name in ("a", "b with spaces", "c", "d"):
+        (tmp_path / name).write_text(name)
+    tool = create_list_files_tool(tmp_path)
+    assert "cursor" in tool.definition.input_schema["properties"]
+    first = run(tool, {"max_entries": 1})
+    cursor = first.metadata["next_cursor"]
+    second = run(tool, {"max_entries": 2, "cursor": cursor})
+    assert [line.split("\t")[-1] for line in second.text.splitlines()] == ["b with spaces", "c"]
+    third = run(tool, {"cursor": second.metadata["next_cursor"]})
+    assert third.text.endswith("d") and not third.truncated
+    (tmp_path / "b with spaces").unlink()
+    assert run(tool, {"cursor": cursor}).error_code == "invalid_cursor"
+    assert run(tool, {"cursor": "../outside"}).error_code == "invalid_cursor"
+
+
+def test_search_matches_resume_across_files(tmp_path: Path) -> None:
+    (tmp_path / "a").write_text("hit 1\nhit 2\nhit 3\n")
+    (tmp_path / "b").write_text("hit 4\nhit 5\n")
+    tool = create_search_text_tool(tmp_path)
+    assert "offset" in tool.definition.input_schema["properties"]
+    args = {"pattern": "hit", "max_results": 2, "context_lines": 0}
+    first = run(tool, args)
+    second = run(tool, {**args, "offset": first.metadata["next_offset"]})
+    third = run(tool, {**args, "offset": second.metadata["next_offset"]})
+    assert [line[-1] for result in (first, second, third) for line in result.text.splitlines()] == list("12345")
+    assert third.metadata["next_offset"] is None and not third.truncated
+
+
+def test_directory_cursor_cannot_resume_at_newly_denied_path(tmp_path: Path) -> None:
+    (tmp_path / "a").touch()
+    (tmp_path / "private").touch()
+    tool = create_list_files_tool(tmp_path)
+    cursor = run(tool, {"max_entries": 1}).metadata["next_cursor"]
+    assert cursor == "private"
+    permissions = _permission_ctx(tmp_path, PathRule(path="private", access="deny"))
+    result = run_with(tool, {"cursor": cursor}, ToolExecContext(permissions=permissions))
+    assert result.error_code == "invalid_cursor"
+    assert "private" not in result.text

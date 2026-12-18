@@ -116,7 +116,8 @@ class BrowserTools:
                 "browser_interact",
                 "Click, fill, or press a key on the active page. For a local page use the exact accessibility "
                 "role and name from browser_inspect. For a shared tab use its exact returned ref. "
-                "Use wait_for to verify expected text on a local page after an action.",
+                "Only set wait_for for known exact text on a local page. Omit it for unknown results and read "
+                "the returned page snapshot.",
                 _schema({
                     "action": {"enum": ("click", "fill", "press")},
                     "role": _string(40), "name": _string(500), "ref": _string(60),
@@ -188,13 +189,18 @@ class BrowserTools:
                         if uncertain else "Chrome did not return the requested page evidence.",
                         uncertain=uncertain,
                     )
-                return ToolResult(
-                    tool_call_id="pending", tool_name=name,
-                    content=(ToolContentBlock(type="text", data={"text": json.dumps(data, ensure_ascii=False)}),),
-                    metadata=data,
-                )
+                content = (ToolContentBlock(type="text", data={"text": json.dumps(data, ensure_ascii=False)}),)
+                if data.get("wait_timed_out") is True:
+                    return ToolResult(
+                        "pending", name, content, status=ResultStatus.ERROR, is_error=True,
+                        error_code="browser_wait_timeout", metadata=data,
+                        error_message="Input dispatched. Exact text wait timed out. Check snapshot before retrying.",
+                    )
+                return ToolResult("pending", name, content, metadata=data)
 
         return Tool(
+            discovery_group="browser", search_hint="live pages inspect interact screenshot 浏览器 交互 截图",
+            active=lambda: bool(self._page_binding),
             definition=ToolDefinition(name, description, schema), validate_input=validate, run=run,
             static_effects=_NETWORK, resolve_use=use, idempotent=idempotent, concurrency_safe=False,
             cancellation_mode=CancellationMode.REMOTE_BEST_EFFORT, interrupt_behavior=InterruptBehavior.CANCEL,

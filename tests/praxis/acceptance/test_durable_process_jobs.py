@@ -404,21 +404,21 @@ def test_dependency_directories_are_readable_and_executable_but_not_writable(tmp
 
 
 @pytest.mark.skipif(not probe_backend().available, reason="no sandbox backend")
-@pytest.mark.parametrize("mode", ["bash", "run_python"])
+@pytest.mark.parametrize("mode", ["shell", "script"])
 def test_waiting_writer_recovers_foreground_command_after_controller_exit(tmp_path: Path, mode: str) -> None:
     workspace = _prepare(tmp_path, f"foreground-{mode}")
     arguments = (
         {"command": "printf '%s\\n' \"$$\" > command-pid; while :; do sleep .05; done"}
-        if mode == "bash"
-        else {"code": (
+        if mode == "shell"
+        else {"command": ("exec python3 - <<'PY'\n"
             "import os, pathlib, time\n"
             "pathlib.Path('command-pid').write_text(str(os.getpid()))\n"
-            "while True: time.sleep(.05)\n"
+            "while True: time.sleep(.05)\nPY"
         )}
     )
     controller = _start_child(
         tmp_path, workspace,
-        [_tool_resp("foreground", mode, arguments), RESP_DONE], "controller", "foreground",
+        [_tool_resp("foreground", "bash", arguments), RESP_DONE], "controller", "foreground",
     )
     store = _open_store(workspace)
     writer: subprocess.Popen[bytes] | None = None
@@ -453,21 +453,21 @@ def test_waiting_writer_recovers_foreground_command_after_controller_exit(tmp_pa
 
 
 @pytest.mark.skipif(not probe_backend().available, reason="no sandbox backend")
-@pytest.mark.parametrize("tool", ["bash", "run_python"])
+@pytest.mark.parametrize("tool", ["shell", "script"])
 def test_foreground_completion_preserves_a_replacement_scratch_directory(tmp_path: Path, tool: str) -> None:
     workspace = _prepare(tmp_path, "foreground-scratch")
     arguments = (
         {"command": "touch started; while [ ! -f release ]; do sleep .05; done"}
-        if tool == "bash" else
-        {"code": (
+        if tool == "shell" else
+        {"command": ("exec python3 - <<'PY'\n"
             "import time\nfrom pathlib import Path\n"
             "Path('started').touch()\n"
-            "while not Path('release').is_file(): time.sleep(.05)\n"
+            "while not Path('release').is_file(): time.sleep(.05)\nPY"
         )}
     )
     controller = _start_child(
         tmp_path, workspace,
-        [_tool_resp("foreground", tool, arguments), RESP_DONE], "foreground", "foreground",
+        [_tool_resp("foreground", "bash", arguments), RESP_DONE], "foreground", "foreground",
     )
     store = _open_store(workspace)
     record = None

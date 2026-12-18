@@ -743,7 +743,8 @@ def test_repeated_partial_reads_keep_both_pages_and_do_not_claim_files_unchanged
     deps = _deps(store, bus, workspace, adapter, {"read": create_read_tool(workspace)})
     assert asyncio.run(run_turn(deps, TurnState(TURN, THREAD))).status is TurnStatus.COMPLETED
     tools = [m.content for m in adapter.last_request.messages if m.role == "tool"]
-    assert tools == ["abcd" * 512] * 2
+    # A repeated partial observation must still carry both the cursor and the complete page.
+    assert tools == ["[truncated=true size_bytes=6000 next_offset=2048]\n" + "abcd" * 512] * 2
 
 
 def test_loop_restores_prior_observation_after_checkpoint_and_reopen(store, bus, workspace):

@@ -102,7 +102,6 @@ from praxis.tools.builtins.command_sessions import CommandSessions, create_manag
 from praxis.tools.builtins.filesystem import create_read_tool, create_write_tool
 from praxis.tools.builtins.patch import create_apply_patch_tool
 from praxis.tools.builtins.planning import create_update_plan_tool
-from praxis.tools.builtins.python_tool import create_run_python_tool
 from praxis.tools.builtins.search import create_search_text_tool
 from praxis.tools.builtins.skills import (
     create_invoke_skill_tool,
@@ -127,7 +126,6 @@ _TOOL_NAMES = (
     "apply_patch",
     "update_plan",
     "manage_command",
-    "run_python",
     # T21 扩展:3B 四个新 builtin 纳入同一一致性属性(默认表 T20 已装配)。
     "web_fetch",
     "web_search",
@@ -269,8 +267,7 @@ def observe_first_decision(items: list[Item], call_id: str, workspace: Path) -> 
             return Observation("denied", _normalize_reason(str(message), workspace))
         if calls:
             # executed = decide 放行且管道已 dispatch(存在 tool_call item)。
-            # 工具自身的业务错误(manage_command 的未知 session、run_python 的
-            # 非零退出)不改变**决策类别**——目标正是四入口同一 decide。
+            # 工具自身的业务错误(manage_command 的未知 session)不改变**决策类别**——目标正是四入口同一 decide。
             return Observation("executed", "executed")
         raise AssertionError(f"unexpected first result shape: {result!r}")
     if requests and not decisions:
@@ -447,10 +444,13 @@ def _effective_mode(scenario: Scenario) -> PermissionMode:
     return scenario.mode if scenario.mode is not None else scenario.policy.approval
 
 
+# These fixtures dispatch a fixed first call to compare permission decisions across entries.
+# Publish all allowed definitions so an unloaded call cannot mask the policy under test.
 def run_via_model(workspace: Path, call: Call, scenario: Scenario, example_root: Path) -> Observation:
     adapter = ScriptedAdapter([_resp_call(call), _resp_done()])
     if MCP_WIRING is None:
-        session = open_session(workspace, adapter, policy=scenario.policy, mode=scenario.mode, thread_id="model")
+        session = open_session(workspace, adapter, policy=scenario.policy, mode=scenario.mode,
+                               tool_mode="full", thread_id="model")
         try:
             asyncio.run(session.submit("three-entry property"))
         finally:
@@ -461,7 +461,8 @@ def run_via_model(workspace: Path, call: Call, scenario: Scenario, example_root:
         async def _go() -> None:
             extra_tools, integrations = await wiring(workspace, scenario)
             session = open_session(
-                workspace, adapter, policy=scenario.policy, mode=scenario.mode, thread_id="model",
+                workspace, adapter, policy=scenario.policy, mode=scenario.mode,
+                tool_mode="full", thread_id="model",
                 extra_tools=extra_tools, integrations=integrations,
             )
             try:
@@ -487,7 +488,7 @@ def run_via_cli(workspace: Path, call: Call, scenario: Scenario, example_root: P
         encoding="utf-8",
     )
     args = [
-        "run", "three-entry property", "--workspace", str(workspace), "--thread", "cli",
+        "run", "three-entry property", "--tool-mode", "full", "--workspace", str(workspace), "--thread", "cli",
         "--scripted", str(script_file), "--policy", str(policy_file),
     ]
     if scenario.mode is not None:
@@ -500,7 +501,8 @@ def run_via_cli(workspace: Path, call: Call, scenario: Scenario, example_root: P
 def run_via_resume(workspace: Path, call: Call, scenario: Scenario, example_root: Path) -> Observation:
     adapter = ScriptedAdapter([_resp_call(call), _resp_done()])
     if MCP_WIRING is None:
-        session = open_session(workspace, adapter, policy=scenario.policy, mode=scenario.mode, thread_id="resume")
+        session = open_session(workspace, adapter, policy=scenario.policy, mode=scenario.mode,
+                               tool_mode="full", thread_id="resume")
         try:
             result = asyncio.run(session.submit("three-entry property"))
             first = observe_first_decision(session.items(), CALL_ID, workspace)
@@ -515,7 +517,8 @@ def run_via_resume(workspace: Path, call: Call, scenario: Scenario, example_root
     async def _go() -> Observation:
         extra_tools, integrations = await wiring(workspace, scenario)
         session = open_session(
-            workspace, adapter, policy=scenario.policy, mode=scenario.mode, thread_id="resume",
+            workspace, adapter, policy=scenario.policy, mode=scenario.mode,
+            tool_mode="full", thread_id="resume",
             extra_tools=extra_tools, integrations=integrations,
         )
         try:
@@ -662,7 +665,7 @@ def run_via_child(workspace: Path, call: Call, scenario: Scenario, example_root:
         if MCP_WIRING is None:
             session = open_session(
                 workspace, adapter, policy=scenario.policy, mode=scenario.mode,
-                thread_id=_CHILD_PARENT_THREAD, enable_subagents=True,
+                thread_id=_CHILD_PARENT_THREAD, enable_subagents=True, tool_mode="full",
             )
             store_holder.append(session.store)
             try:
@@ -677,7 +680,7 @@ def run_via_child(workspace: Path, call: Call, scenario: Scenario, example_root:
                 extra_tools, integrations = await wiring(workspace, scenario)
                 session = open_session(
                     workspace, adapter, policy=scenario.policy, mode=scenario.mode,
-                    thread_id=_CHILD_PARENT_THREAD, enable_subagents=True,
+                    thread_id=_CHILD_PARENT_THREAD, enable_subagents=True, tool_mode="full",
                     extra_tools=extra_tools, integrations=integrations,
                 )
                 store_holder.append(session.store)
@@ -715,7 +718,6 @@ def _reference_decision(workspace: Path, call: Call, scenario: Scenario, sandbox
         "apply_patch": create_apply_patch_tool(workspace),
         "update_plan": create_update_plan_tool(),
         "manage_command": create_manage_command_tool(sessions),
-        "run_python": create_run_python_tool(workspace),
         # T21:与组合根默认表同工厂/同配置源(web.json 缺失 ⇒ unconfigured,
         # 与三入口实际装配一致);render=false 的 resolve_use 与 renderer
         # 注入与否无关(只 NETWORK),decide 输入逐字相同。
@@ -787,7 +789,7 @@ def test_detached_host_matches_the_four_reference_entry_decisions(
         {"content": "", "tool_calls": [{"call_id": CALL_ID, "name": call.tool, "arguments": dict(call.arguments)}]},
         {"content": "done"},
     ]), encoding="utf-8")
-    cli.run("host", "start", "--scripted", str(script))
+    cli.run("host", "start", "--tool-mode", "full", "--scripted", str(script))
     try:
         receipt = json.loads(cli.run("run", "Detached host property.", "--background", "--thread", "host"))
         with contextlib.closing(open_session_controls(cli.workspace, thread_id="host")) as controls:
@@ -860,8 +862,8 @@ _NET_DENY = PermissionPolicy(network=NetworkPolicy(decision="deny"))
         ("floor-bypass-immune", Call("write", {"path": ".git/config", "content": "x"}), Scenario(PermissionPolicy(), "bypass"), "denied"),
         ("never-ask-to-deny", Call("bash", {"command": "echo ok", "network_domains": ["example.com"]}), Scenario(PermissionPolicy(), "never"), "denied"),
         ("deny-floor-despite-ask-rule", Call("read", {"path": ".praxis/state.json"}), Scenario(PermissionPolicy(tools=(ToolRule(pattern="read", decision="ask"),)), None), "denied"),
-        # Task 18 Step 5:新增五个工具也走同一 decide(每类至少一例)。
-        # search_text 和 run_python 与不带网络目的地的 bash 一样走离线沙箱。
+        # Task 18 Step 5:新增工具也走同一 decide(每类至少一例)。
+        # search_text 与不带网络目的地的 bash 一样走离线沙箱。
         ("allow-search-text", Call("search_text", {"pattern": "seed"}), Scenario(_NET_ALLOW, None), "executed"),
         ("deny-floor-search-praxis", Call("search_text", {"pattern": "x", "path": ".praxis"}), Scenario(_NET_ALLOW, None), "denied"),
         ("allow-search-text-offline", Call("search_text", {"pattern": "seed"}), Scenario(PermissionPolicy(), None), "executed"),
@@ -871,9 +873,12 @@ _NET_DENY = PermissionPolicy(network=NetworkPolicy(decision="deny"))
         ("allow-update-plan", Call("update_plan", {"plan": [{"step": "check state", "status": "in_progress"}]}), Scenario(PermissionPolicy(), None), "executed"),
         ("allow-manage-command", Call("manage_command", {"session_id": _CMD_ID, "action": "status"}), Scenario(PermissionPolicy(), None), "executed"),
         ("ask-manage-command", Call("manage_command", {"session_id": _CMD_ID, "action": "status"}), Scenario(PermissionPolicy(tools=(ToolRule(pattern="manage_command", decision="ask"),)), None), "asked"),
-        ("allow-run-python", Call("run_python", {"code": "print('ok')"}), Scenario(_NET_ALLOW, None), "executed"),
-        ("allow-run-python-offline", Call("run_python", {"code": "print('ok')"}), Scenario(PermissionPolicy(), None), "executed"),
-        ("deny-tool-rule-run-python", Call("run_python", {"code": "print('ok')"}), Scenario(PermissionPolicy(tools=(ToolRule(pattern="run_python", decision="deny"),)), None), "denied"),
+        ("allow-bash-script", Call("bash", {"command": "python3 -c 'print(1)'"}),
+         Scenario(_NET_ALLOW, None), "executed"),
+        ("allow-bash-script-offline", Call("bash", {"command": "python3 -c 'print(1)'"}),
+         Scenario(PermissionPolicy(), None), "executed"),
+        ("deny-tool-rule-bash-script", Call("bash", {"command": "python3 -c 'print(1)'"}),
+         Scenario(PermissionPolicy(tools=(ToolRule(pattern="bash", decision="deny"),)), None), "denied"),
         # T21 扩展:3B 四个新 builtin 每类至少一例(同一 decide、同一观测口径)。
         # web_fetch:URL target 走 network 面——allow ⇒ 离线抓取执行;默认 ask ⇒
         # 第 2 步暂停;deny ⇒ 第 1 步拒。web_search 未配置(隔离宿主无 web.json):

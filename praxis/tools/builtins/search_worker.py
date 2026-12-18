@@ -312,6 +312,7 @@ def _search(payload: dict[str, Any]) -> dict[str, Any]:
     output_bytes = 0
     context = request["context_lines"]
     limit = request["max_results"]
+    offset = skip = request.get("offset", 0)
     target = Path(payload["target"])
     exact = target.is_file()
 
@@ -328,6 +329,18 @@ def _search(payload: dict[str, Any]) -> dict[str, Any]:
         return validated
 
     counters = _Counters()
+
+    def page(*, more: bool = False) -> dict[str, Any]:
+        return {
+            "matches": matches,
+            "total_matches": len(matches),
+            "truncated": truncated or more,
+            "source_truncated": truncated,
+            "next_offset": offset + len(matches) if more and matches else None,
+            "searched_file_path": searched_file_path,
+            "skipped_denied": counters.skipped_denied,
+        }
+
     try:
         for path, label in _files(
             root, target, request["glob"], sources, counters, private_paths
@@ -353,7 +366,7 @@ def _search(payload: dict[str, Any]) -> dict[str, Any]:
             raw = raw.decode("utf-8", "replace").encode("utf-8")
             backend_result = _backend(
                 payload["binary"], request["pattern"], payload["regex"], raw,
-                limit - len(matches), context,
+                skip + limit - len(matches), context,
             )
             if isinstance(backend_result, dict):
                 return backend_result
@@ -378,9 +391,11 @@ def _search(payload: dict[str, Any]) -> dict[str, Any]:
                 if event["type"] == "match":
                     found.append(data)
             for data in found:
+                if skip:
+                    skip -= 1
+                    continue
                 if len(matches) >= limit:
-                    truncated = True
-                    break
+                    return page(more=True)
                 number = data["line_number"]
                 line = lines.get(number)
                 if line is None:
@@ -403,14 +418,9 @@ def _search(payload: dict[str, Any]) -> dict[str, Any]:
                 }
                 size = len(json.dumps(match).encode())
                 if output_bytes + size > _MAX_OUTPUT_BYTES:
-                    truncated = True
-                    return {
-                        "matches": matches,
-                        "total_matches": len(matches),
-                        "truncated": truncated,
-                        "searched_file_path": searched_file_path,
-                        "skipped_denied": counters.skipped_denied,
-                    }
+                    if not matches:
+                        truncated = True
+                    return page(more=True)
                 output_bytes += size
                 matches.append(match)
                 if any(
@@ -419,18 +429,9 @@ def _search(payload: dict[str, Any]) -> dict[str, Any]:
                     if n in lines
                 ):
                     truncated = True
-            if len(matches) >= limit and (len(found) > limit or not exact):
-                truncated = True
-                break
     except _TraversalLimitError:
         truncated = True
-    return {
-        "matches": matches,
-        "total_matches": len(matches),
-        "truncated": truncated,
-        "searched_file_path": searched_file_path,
-        "skipped_denied": counters.skipped_denied,
-    }
+    return page()
 
 
 def main(argv: Sequence[str] | None = None) -> int:

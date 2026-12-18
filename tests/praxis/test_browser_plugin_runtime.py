@@ -99,7 +99,8 @@ def _site() -> Iterator[tuple[str, list[str]]]:
 
 
 @pytest.mark.skipif(sys.platform != "darwin" or not _CHROME.is_dir(), reason="requires installed macOS Google Chrome")
-def test_system_chrome_executes_javascript_and_local_post_once() -> None:
+@pytest.mark.parametrize("exact", [True, False])
+def test_system_chrome_executes_javascript_and_local_post_once(exact, monkeypatch) -> None:
     pytest.importorskip("playwright.async_api")
 
     async def run(url: str) -> None:
@@ -108,8 +109,13 @@ def test_system_chrome_executes_javascript_and_local_post_once() -> None:
             await browser.open(url, visible=False)
             initial = await browser.inspect()
             assert "JavaScript rendered" in json.dumps(initial)
-            result = await browser.interact("click", "button", "Save", wait_for="saved exactly once")
-            assert "saved exactly once" in json.dumps(result)
+            if not exact:
+                monkeypatch.setattr("praxis.adapters.browser_plugin.local._TIMEOUT_MS", 1500)
+            result = await browser.interact(
+                "click", "button", "Save", wait_for="saved exactly once" if exact else "saved",
+            )
+            assert "saved exactly once" in result["snapshot"]
+            assert bool(result.get("wait_timed_out")) is (not exact)
             assert (await browser.screenshot()).startswith(b"\x89PNG\r\n\x1a\n")
         finally:
             await browser.aclose()

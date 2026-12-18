@@ -506,6 +506,10 @@ class Tool:
     check_permission: CheckPermission | None = None
     source: ToolSource = ToolSource.BUILTIN
     approval_binding: str | None = None
+    # Host-only discovery metadata. Never expose callbacks or raw catalogs in model schemas.
+    discovery_group: str | None = None
+    search_hint: str = ""
+    active: Callable[[], bool] | None = None
     recover_result: Callable[[str], ToolResult | None] | None = None
     # Observe a conditional mutation under the workspace lease, without changing files.
     prepare_write: Callable[[Mapping[str, JsonValue], ResolvedUse, int], Mapping[str, JsonValue] | None] | None = None
@@ -517,6 +521,12 @@ class Tool:
         for name in ("validate_input", "run", "resolve_use"):
             if not callable(getattr(self, name)):
                 raise TypeError(f"{name} must be callable")
+        if self.discovery_group is not None:
+            _require_non_empty_string(self.discovery_group, field_name="discovery_group")
+        if not isinstance(self.search_hint, str):
+            raise TypeError("search_hint must be a string")
+        if self.active is not None and not callable(self.active):
+            raise TypeError("active must be callable or None")
         if self.check_permission is not None and not callable(self.check_permission):
             raise TypeError("check_permission must be callable or None")
         if self.recover_result is not None and not callable(self.recover_result):

@@ -214,7 +214,7 @@ def _host_alive(pid: int) -> bool:
 def _command_matches(command_prefix: str, observed: str) -> bool:
     """命令行匹配:折叠空白后,实测 args 以空格边界包含记录的命令前缀。
 
-    命令是 ``bash -lc <command>`` 的最后一个 argv 元素(sandbox-exec 也保留完整
+    命令是 ``bash --noprofile --norc -c <command>`` 的最后一个 argv 元素(sandbox-exec 也保留完整
     argv),简单命令被 bash tail-exec 后 ps 的 args 直接就是命令文本。用
     "空格边界包含"而不是裸子串,避免 ``true`` 命中 ``/usr/bin/true`` 之类误杀;
     pgid 一致仍是第一道守卫(PID 复用防线,Review Focus 5)。

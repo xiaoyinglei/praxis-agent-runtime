@@ -6,8 +6,8 @@ build_session 把分层组件装配成一个可用会话,顺序即依赖序:
 → **CommandSessions + 孤儿命令进程组清扫**(Task 15:同一实例注入 bash 与
 manage_command;marker 清扫结果只记日志) → 默认内置工具(read/write/bash/
 manage_command/list_files/search_text/inspect_data_file/apply_patch/
-update_plan/run_python/read_artifact/web_fetch/web_search/invoke_skill/
-materialize_skill_asset = 15 builtin;顺序稳定,可由 tools 参数整体替换)
+update_plan/read_artifact/web_fetch/web_search/invoke_skill/
+materialize_skill_asset = 14 builtin;顺序稳定,可由 tools 参数整体替换)
 → PermissionContext(``probe_backend()`` 真实沙箱探测)→ 线程 ensure/create →
 Session(注入 ``compile_sandbox``/``finalize_sandbox``、后台会话收尾面与唯一
 重试机制 ``retry_stream``——core 经结构签名消费,不 import adapters)。
@@ -92,7 +92,6 @@ from praxis.core.locks import WorkspaceWriteLock, validate_thread_id
 from praxis.core.memory import MemoryDriver, memory_scope_matches, read_memory_state
 from praxis.core.permission import network_verdict, web_execution_verdict
 from praxis.core.recovery import sweep, sweep_orphan_command_jobs
-from praxis.core.request import discovery_tool
 from praxis.core.session import AsyncCloser, Session
 from praxis.core.verification import verification_check
 from praxis.process_identity import may_own_process, probe_process_group
@@ -197,7 +196,6 @@ from praxis.tools.builtins.process import (
     signal_group,
     signal_registered_group,
 )
-from praxis.tools.builtins.python_tool import create_run_python_tool
 from praxis.tools.builtins.read_access import is_read_denied, permission_sources, require_snapshot_access
 from praxis.tools.builtins.search import create_search_text_tool
 from praxis.tools.builtins.skills import (
@@ -449,7 +447,6 @@ _BUILTIN_TOOL_NAMES: frozenset[str] = frozenset(
         "inspect_data_file",
         "apply_patch",
         "update_plan",
-        "run_python",
         "read_artifact",
         "web_fetch",
         "web_search",
@@ -476,7 +473,7 @@ def _default_tools(
     external_read_dirs: tuple[str, ...] = (),
     desktop_approval: bool = False,
 ) -> tuple[tuple[Tool, ...], PublicHttpClient]:
-    """T20 默认工具表(15 builtin)与配套 web client。
+    """T20 默认工具表(14 builtin)与配套 web client。
 
     顺序是稳定契约(测试钉死)。web client 与 web_fetch/web_search 共用**同一**
     ``WebLimits`` 与**同一** authorize 闭包;authorize 经 ``session.permissions``
@@ -502,10 +499,9 @@ def _default_tools(
         create_inspect_data_file_tool(root, external_read_dirs=external_read_dirs),
         create_apply_patch_tool(root),
         create_update_plan_tool(),
-        create_run_python_tool(root, sessions=sessions, isolated=isolated_commands),
         create_read_artifact_tool(
             artifact_store, find_original=lambda turn_id, query: find_compacted_evidence(
-                store, artifact_store, session_holder[0].thread_id, turn_id, query,
+                store, artifact_store, session_holder[0].thread_id, turn_id, query, include_live=True,
             ),
         ),
         *create_web_fetch_tools(
@@ -1101,7 +1097,7 @@ def build_session(
     hooks: HookSetup | None = None,
     skills_catalog: SkillCatalog | None = None,
     extra_tools: Sequence[Tool] = (),
-    defer_extensions: bool = False,
+    tool_mode: str = "auto",
     integrations: Sequence[AsyncCloser] = (),
     db_path: Path | None = None,
     unit_costs: CostMicros | None = None,
@@ -1150,7 +1146,7 @@ def build_session(
     (MCP bundle)注入 Session,``close()/aclose()`` 在 command_sessions 之后、
     store 之前收尾。
 
-    T20:默认表 15 builtin(web_fetch/web_search/invoke_skill/
+    T20:默认表 14 builtin(web_fetch/web_search/invoke_skill/
     materialize_skill_asset 在此装配)。web 面与 Session 同源:client 的
     authorize 闭包读 live ``session.permissions``;``tools`` 整体替换时**不**
     构造 web client、不装渲染器(capability coupling:没有 web 工具就没有 web
@@ -1186,7 +1182,7 @@ def build_session(
 
     阶段4 T6(模型工具面,尾部默认零扰动):
     - ``enable_subagents``(缺省 False,旧 parity):True 时表尾追加 agent
-      五件套(15+5=20;``tools=`` 整体替换路径同样追加,重名边界拒绝),
+      五件套(14+5=19;``tools=`` 整体替换路径同样追加,重名边界拒绝),
       并自动附加四件编排的 **session 域 ToolRule allow**(预算份额+子限额
       才是闸门;allow 只活在内存,绝不进 always 落盘);integrate 是
       DESTRUCTIVE,显式审批不可豁免(S5)。SubagentManager 在 Session 之后
@@ -1221,7 +1217,7 @@ def build_session(
         if budget.steps is not None and budget.steps != max_steps:
             raise ValueError("max_steps conflicts with budget.steps")
         budget = replace(budget, steps=max_steps)
-    options = SessionOptions(budget, enable_memory, enable_delivery, selected_completion, defer_extensions)
+    options = SessionOptions(budget, enable_memory, enable_delivery, selected_completion, tool_mode)
     enable_delivery = options.enable_delivery
     enable_subagents = enable_subagents or (
         selected_completion is not None and selected_completion.integrate_write_children
@@ -1276,7 +1272,7 @@ def build_session(
                             db_path = location.db_path
                             thread_id = location.thread_id
                             validate_thread_id(thread_id)
-                            defer_extensions = resume_turn.binding.get("defer_extensions") is True
+                            tool_mode = str(resume_turn.binding.get("tool_mode", "full"))
                             resume_maintenance = resume_turn.binding.get("memory_maintenance") is True
                             enable_delivery = enable_delivery or resume_turn.binding.get("enable_delivery") is True
                             stored_completion = completion_from_binding(resume_turn.binding)
@@ -1302,6 +1298,10 @@ def build_session(
     compact_limit_tokens = (
         default_compact_limit(resolved_spec) if resolved_spec is not None else None
     )
+    # A derived zero means there is no room for the normal reserve. Trigger
+    # only at hard capacity. An explicit zero still disables automatic work.
+    if resolved_spec and resolved_spec.auto_compact_token_limit is None and compact_limit_tokens == 0:
+        compact_limit_tokens = max(1, resolved_spec.context_window_tokens - resolved_spec.max_output_tokens)
     # R-T3-4:单价只在这里取一次(spec.cost 全零 = 未配置计价,admit 判据
     # 对 cost 限额 fail-closed);显式 adapter 无 spec → None。
     # T5:显式 unit_costs 参数优先(子 Session 继承父单价,不重解析注册库)。
@@ -1315,7 +1315,7 @@ def build_session(
     # K-4:摘要请求正文上限也按模型上下文窗口推导——小窗口本地模型上 16k
     # 字符的常量上限会让摘要请求被 provider 拒收(静默不压缩)。
     summary_prompt_max_chars = (
-        default_summary_prompt_max_chars(resolved_spec)
+        default_summary_prompt_max_chars(resolved_spec, measured=True)
         if resolved_spec is not None
         else SUMMARY_PROMPT_MAX_CHARS
     )
@@ -1473,10 +1473,8 @@ def build_session(
                     f"tool name {name!r} from extra tools collides with {origin}"
                 )
             tool_map[name] = extra
-        if defer_extensions and any(t.source is ToolSource.MCP for t in tool_map.values()):
-            if "discover_tools" in tool_map:
-                raise ValueError("discover_tools collides with another configured tool")
-            tool_map["discover_tools"] = discovery_tool(tool_map)
+        if "discover_tools" in tool_map:
+            raise ValueError("discover_tools is reserved for tool discovery")
         # T6:agent 五件套(enable_subagents=True)。manager 需要 parent=Session
         # 引用,只能在 Session 之后构造——工具面经 holder 闭包延迟绑定(与
         # web authorizer 的 session_holder 同先例)。重名与 extra_tools 同纪律。
@@ -1687,7 +1685,7 @@ def build_session(
         if enable_delivery:
             bundles = BundleJournal(store, resolved_thread, root, artifact_store)
             if tools is None and parent_tools is None:
-                for name in ("bash", "run_python", "manage_command"):
+                for name in ("bash", "manage_command"):
                     if name in tool_map:
                         tool_map[name] = _command_bundle_tool(
                             tool_map[name], root, checkpoints, provisioner, sessions, bundles,
@@ -1745,7 +1743,7 @@ def build_session(
             checkpoints=checkpoints,
             operator_tools=operator_tools,
             enable_delivery=enable_delivery,
-            defer_extensions=defer_extensions,
+            tool_mode=tool_mode,
             completion_policy=selected_completion,
             completion_evaluator=completion_evaluator,
         )
@@ -1885,6 +1883,7 @@ def build_child_session(
     return build_session(
         workspace,
         parent.adapter,
+        tool_mode=parent.tool_mode,
         thread_id=thread_id,
         # R-T8-1(i):不再复用父工具实例(根绑父仓)——builtin 按子工作区根
         # 重构,非 builtin 保留;tool_subset 仍供上方 read_only ceiling 判据。

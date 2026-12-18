@@ -37,7 +37,7 @@ _MAX_REFUSAL_REASON_CHARS = 512
 type ProcessSignaler = Callable[[int, signal.Signals], bool]
 
 # T16 同族(R-T15-7 注入纪律):adapters 不得 import tools,而 MCP stdio 与
-# bash/run_python 一样需要"子进程最小环境"与"执行可写临时区"。两者在此只留
+# bash 一样需要"子进程最小环境"与"执行可写临时区"。两者在此只留
 # 结构签名,composition(T19/T20)绑定 ``tools.builtins.child_env`` 的**唯一**
 # 实现注入;``child_env``/``scratch_dir_for`` 的定义点仍只有一份(T20 规则⑲)。
 # EnvBuilder 的两个入参依次是 scratch_dir 与 workspace(与 child_env 同序)。

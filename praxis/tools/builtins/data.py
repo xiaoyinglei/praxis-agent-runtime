@@ -266,6 +266,7 @@ def create_inspect_data_file_tool(workspace: Path, *, external_read_dirs: tuple[
         )
 
     return Tool(
+        discovery_group="data", search_hint="inspect tables spreadsheets XLSX CSV PDF JSON 表格 数据 电子表格 文档",
         definition=ToolDefinition(
             name="inspect_data_file",
             description=(

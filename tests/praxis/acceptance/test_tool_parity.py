@@ -6,7 +6,7 @@
 - 阈值以 praxis 的**公开契约**钉住——工具 ``validate_input``(运行时真校验)、
   tool 的 ``definition``/``timeout_seconds``/``max_model_output_bytes``、以及
   真实执行行为(真子进程/真文件系统),不 import 任何模块私有常量；
-- 有意差异显式断言而非省略：``run_python``/``apply_patch`` 不接收
+- 有意差异显式断言而非省略：``apply_patch`` 不接收
   ``workspace_write``/``network``(D1 授权来自 policy)；``search_text`` 输出改为
   模型可读文本行 + ``metadata``(旧为 structured_content 主体)；``apply_patch``
   的失败提示语义一致但去掉 ``Codex`` 前缀(H-4:不携带第三方产品名)；
@@ -26,8 +26,6 @@
   ``:88-108``(默认 120、yield ≤60)、``:322``(tool timeout 605)；
 - manage_command：``agent_runtime/tools/builtins/command_sessions.py:39``(32)、
   ``:52-56``(wait ≤60、read ≤64_000)；
-- run_python：``agent_runtime/tools/builtins/shell.py:201``(100_000)、
-  ``:228``(≤600)、``:56``(头尾截断标记文案)。
 """
 
 from __future__ import annotations
@@ -57,7 +55,6 @@ from praxis.tools.builtins.data import create_inspect_data_file_tool
 from praxis.tools.builtins.patch import create_apply_patch_tool
 from praxis.tools.builtins.planning import create_update_plan_tool
 from praxis.tools.builtins.process import try_job_lock
-from praxis.tools.builtins.python_tool import create_run_python_tool
 from praxis.tools.builtins.search import create_search_text_tool
 from praxis.tools.builtins.search_worker import LIMITS
 
@@ -409,42 +406,19 @@ def test_command_sessions_capacity_is_32(tmp_path: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# run_python：100_000 字符 / ≤600 秒 / 16_000 头尾截断
+# bash retains both ends of large command output.
 # ---------------------------------------------------------------------------
 
 
-def test_run_python_code_and_timeout_bounds(tmp_path: Path) -> None:
-    # 旧 shell.py:201 code max_length=100_000;:228 timeout le=600;
-    # :322 工具级硬超时 605。
-    tool = create_run_python_tool(tmp_path)
-    assert tool.timeout_seconds == 605
-    assert tool.validate_input({"code": "x" * 100_000})["code"] == "x" * 100_000
-    assert tool.validate_input({"code": "print(1)", "timeout_seconds": 600})["timeout_seconds"] == 600
-    _assert_rejects(tool, {"code": "x" * 100_001})
-    _assert_rejects(tool, {"code": "print(1)", "timeout_seconds": 601})
-    _assert_rejects(tool, {"code": "print(1)", "timeout_seconds": None})
-
-
-def test_run_python_does_not_accept_policy_flags(tmp_path: Path) -> None:
-    # addenda 第 2 条/D1:run_python 与 apply_patch 一样不接收写/网旗标。
-    tool = create_run_python_tool(tmp_path)
-    properties = _schema_properties(tool)
-    assert "workspace_write" not in properties
-    assert "network" not in properties
-    _assert_rejects(tool, {"code": "print(1)", "network": True})
-
-
-def test_run_python_truncation_marker_is_verbatim_head_and_tail(tmp_path: Path) -> None:
-    # 旧 shell.py:56 的标记文案逐字;:2277-2285 头尾各保留一半。
-    tool = create_run_python_tool(tmp_path)
-    code = 'import sys; sys.stdout.write("A" * 20000 + "B" * 10000)'
-    result = _run(tool, {"code": code})
-    text = result.content[0].data["text"]
-    assert result.truncated is True
-    assert _TRUNCATION_MARKER in text
-    assert text.startswith("A")
-    assert text.endswith("B")
-    assert len(text) == 16_000  # 缓冲上限即标记替换后的总长
+def test_shell_script_preserves_head_tail_and_exit_code(tmp_path: Path) -> None:
+    (tmp_path / "example.py").write_text(
+        'import sys\nsys.stdout.write("A" * 20000 + "B" * 10000)\nsys.exit(13)\n'
+    )
+    result = _run(create_bash_tool(tmp_path), {"command": "python3 example.py"})
+    assert result.metadata["exit_code"] == 13
+    assert result.truncated and _TRUNCATION_MARKER in result.text
+    assert result.text.startswith("A") and result.text.endswith("B")
+    assert len(result.text.encode()) == 16_000
 
 
 # ---------------------------------------------------------------------------

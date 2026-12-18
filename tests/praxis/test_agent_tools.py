@@ -2,7 +2,7 @@
 
 覆盖面:
 - schema 校验边界逐值(task/context_summary 20_000/20_001;wait timeout ≤60);
-- 开关默认关=零扰动;enable_subagents=True → 15+5=20(口径同步见
+- 开关默认关=零扰动;enable_subagents=True → 14+5=19(口径同步见
   test_default_table3b);子工具表不含五件(结构深度门);
 - spawn→wait 端到端(scripted 父子,真实管道);错误码面
   (grant_exhausted/child_limit_reached/child_not_found/child_still_active;

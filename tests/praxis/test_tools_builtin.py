@@ -257,3 +257,18 @@ def test_bash_cancellation_cleans_up(tmp_path: Path, capfd: Any) -> None:
     assert_dead(pidfile)
     captured = capfd.readouterr()
     assert "Event loop is closed" not in captured.err
+
+
+def test_command_limits_are_published_and_long_diagnostics_keep_both_streams(tmp_path: Path) -> None:
+    tool = create_bash_tool(tmp_path)
+    props = tool.definition.input_schema["properties"]
+    assert props["command"]["minLength"] == 1
+    assert props["timeout_seconds"]["maximum"] == 600
+    assert props["yield_time_seconds"]["exclusiveMinimum"] == 0
+    result = run(tool, {"command": (
+        "python3 - <<'PY'\nimport sys\nprint('out'+'a'*20000+'out-end')\n"
+        "print('err'+'b'*20000+'err-end',file=sys.stderr)\nPY"
+    )})
+    assert result.truncated and len(result.text.encode()) <= tool.max_model_output_bytes
+    assert result.text.startswith("out") and result.text.endswith("err-end\n")
+    assert "out-end" in result.text and "\nerr" in result.text

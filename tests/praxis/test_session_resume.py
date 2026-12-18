@@ -143,6 +143,7 @@ def test_submit_completes_and_result_reconstructs(workspace: Path, open_ws: Call
     # T15(Q8):默认 root limits 折入 web 维默认(32/64);adapter spec id 进 binding。
     assert turn.binding == {
         "model": "scripted",
+        "tool_mode": "auto",
         "execution_workspace": str(workspace.resolve()),
         "workspace_identity": {"device": workspace.stat().st_dev, "inode": workspace.stat().st_ino},
         "budget": {"web_requests": 32, "browser_requests": 64},

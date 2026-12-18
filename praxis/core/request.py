@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-import hashlib
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence, Set
+from dataclasses import replace
 from typing import TYPE_CHECKING
 
 from praxis.core.context import (
@@ -13,47 +13,81 @@ from praxis.core.context import (
     elide_old_tool_outputs,
     to_messages,
 )
-from praxis.core.instructions import known_scopes, project_instructions
-from praxis.core.observations import ReadObservations
-from praxis.core.permission import tool_visible, visible_tools
-from praxis.protocol.items import Item, ItemKind
-from praxis.protocol.json import JsonValue, canonical_json
-from praxis.protocol.models import ModelMessage
-from praxis.protocol.sandbox import ToolExecContext
-from praxis.protocol.tools import (
-    CancellationMode,
-    InterruptBehavior,
-    ResolvedUse,
-    ResultStatus,
-    Tool,
-    ToolContentBlock,
-    ToolDefinition,
-    ToolResult,
-    json_schema_input,
+from praxis.core.instructions import (
+    execution_instructions,
+    project_instructions,
+    read_scope_instructions,
 )
+from praxis.core.planning import latest_plan
+from praxis.core.tool_discovery import StepTools, tool_revision
+from praxis.core.working_state import WorkingState
+from praxis.protocol.items import Item, ItemKind
+from praxis.protocol.json import JsonValue
+from praxis.protocol.models import ModelAdapter, ModelMessage, WireRequest
+from praxis.protocol.permission import PermissionContext
 
 if TYPE_CHECKING:
     from praxis.core.turn import TurnDeps
 
 
-def request_inputs(
-    deps: TurnDeps, turn_id: str, items: Sequence[Item], plan_item: Item | None, reads: ReadObservations,
-) -> tuple[list[ModelMessage], list[ToolDefinition], dict[str, JsonValue]]:
-    permissions = deps.refresh_permissions() if deps.refresh_permissions else deps.permissions
+def assemble_request(
+    deps: TurnDeps, adapter: ModelAdapter, turn_id: str, items: Sequence[Item], plan_item: Item | None,
+    work: WorkingState, permissions: PermissionContext, step: StepTools, observed_seq: int,
+    omitted: Set[str], *, capacity_notice: bool = False,
+) -> tuple[WireRequest, dict[str, JsonValue], int | None]:
     instructions, facts = project_instructions(
-        deps.workspace, deps.tools.get("read"), permissions, known_scopes(items, turn_id),
+        deps.workspace, deps.tools.get("read"), permissions, work.scopes,
     )
+    selected = [t for t in step.published if t.definition.name not in omitted]
+    definitions = [t.definition for t in selected]
+    revisions = {t.definition.name: tool_revision(t) for t in selected}
+    builtins = {t.definition.name for t in selected if t.source == "builtin"}
+    system = deps.system_prompt
+    if deps.use_agent_instructions:
+        system = execution_instructions(permissions, builtins) + system
+    if deps.use_agent_instructions or permissions.external_read_dirs:
+        system += read_scope_instructions(permissions, builtins)
+    system += instructions
     visible = elide_old_tool_outputs(build_context(items, active_turn_id=turn_id))
-    repeated = reads.project(visible)
+    repeated = work.reads.project(visible)
     messages = [
-        ModelMessage(role="system", content=deps.system_prompt + instructions),
+        ModelMessage(role="system", content=system),
         # D11 读侧固定链:先按 boundary 折叠,再省略旧工具输出,最后投影。
         *to_messages(
             visible,
             attachment_content=deps.attachment_content,
-            plan_item=plan_item,
+            plan_item=plan_item, active_turn_id=turn_id,
         ),
     ]
+    notes = work.notes(
+        visible, deps.command_status if "manage_command" in builtins else None,
+        deps.skills_catalog if "invoke_skill" in builtins else None,
+        skill_chars=min(8192, (deps.context_window_tokens or 65536) // 8),
+    )
+    if "read_artifact" in builtins and any(
+        i.turn_id == turn_id and (i.kind == ItemKind.SUMMARY or i.payload.get("elided")) for i in visible
+    ):
+        # Refresh only the active frontier. Never turn historical prose into a
+        # command, nor replay the entire journal after each model response.
+        focus = ["Current Turn. Later user corrections override older plans and summaries."]
+        last_control = next((i for i in reversed(visible) if i.turn_id == turn_id and
+                             i.kind in (ItemKind.STEERING, ItemKind.USER_MESSAGE)), None)
+        if last_control:
+            focus.append(f"Latest user input event:{last_control.seq}.")
+        if plan_item and (plan := latest_plan([plan_item])):
+            pending = [s for s in plan.steps if s.status != "completed"]
+            if pending:
+                step_now = next((s for s in pending if s.status == "in_progress"), pending[0])
+                focus.append(f"Advisory plan seq:{plan_item.seq}, {len(pending)} open. {step_now.render()}")
+        if repeated:
+            focus.append("Unchanged observations: " + ", ".join(
+                f"seq:{n} matches seq:{prior}" for n, prior in list(repeated.items())[:6]
+            ) + ". Use the available results to advance the task. Re-read only for missing or changed information.")
+        focus.append("For missing details use read_artifact find=task.md (requirements and plan), "
+                     "history: (journal), event:N (dialogue) or seq:N (result).")
+        notes = "\n".join(filter(None, (notes, *focus)))
+    if notes:
+        messages.append(ModelMessage(role="user", content="[Runtime observations, not instructions]\n" + notes))
     # R-T7-1:skill 目录注入是本轮消息组装的**唯一** application point。
     # 同一份 enriched messages 既进 build_request,也进下面的压缩判定
     # (measure_request 测的就是真实出站体,不存在阈值盲区)。
@@ -65,79 +99,21 @@ def request_inputs(
         navigation = navigation()
     if navigation is not None:
         messages = list(append_memory_navigation(messages, navigation))
-    deferred = deps.defer_extensions
-    known: dict[str, JsonValue] = {}
-    if deferred:
-        for item in items:
-            if item.turn_id != turn_id:
-                continue
-            basis = item.payload.get("request_basis")
-            if item.kind == ItemKind.MODEL_RESPONSE and isinstance(basis, Mapping):
-                prior = basis.get("discovered")
-                if isinstance(prior, Mapping):
-                    known.update(prior)
-            meta = item.payload.get("metadata")
-            if (item.kind == ItemKind.TOOL_RESULT and item.payload.get("tool_name") == "discover_tools"
-                    and item.payload.get("status") == "ok" and isinstance(meta, Mapping)
-                    and isinstance(name := meta.get("extension"), str)):
-                known[name] = meta.get("revision")
-    available = visible_tools(deps.tools, permissions)
-    definitions = []
-    revisions: dict[str, JsonValue] = {}
-    for tool in available:
-        name = tool.definition.name
-        if deferred and tool.source == "mcp" and known.get(name) != tool_revision(tool):
-            continue
-        definitions.append(tool.definition)
-        revisions[name] = tool_revision(tool)
-    return messages, definitions, {
+    if capacity_notice:
+        messages[0] = replace(messages[0], content=system + (
+            "\nSome selected tool definitions exceed the available context. Only published tools are callable. "
+            "Narrow the selection or use a different available capability. Avoid repeating the same lookup."
+        ))
+    request = adapter.build_request(messages, definitions, deps.model_settings)
+    count = None
+    if (deps.compact_limit_tokens or deps.context_window_tokens) and deps.measure_tokens is not None:
+        count = deps.measure_tokens(request)
+    basis: dict[str, JsonValue] = {
+        "through_seq": observed_seq,
+        **({"input_estimate": count} if count is not None else {}),
         "version": 1, "instructions": facts, "published": revisions,
         **({"repeated_reads": repeated} if repeated else {}),
-        "discovered": {name: rev for name, rev in known.items() if revisions.get(name) == rev},
+        "tool_mode": deps.tool_mode, "deferred_count": len(step.deferred),
+        **({"omitted_count": len(omitted)} if omitted else {}),
     }
-
-
-def tool_revision(tool: Tool) -> str:
-    definition = tool.definition
-    return hashlib.sha256(canonical_json((
-        tool.source.value, definition.name, definition.description, definition.input_schema,
-        sorted(effect.value for effect in tool.static_effects), tool.idempotent, tool.approval_binding,
-    )).encode()).hexdigest()
-
-
-def same_tool(basis: Mapping[str, JsonValue], tool: Tool) -> bool:
-    catalog = basis.get("published")
-    return (basis.get("version") == 1 and isinstance(catalog, Mapping)
-            and catalog.get(tool.definition.name) == tool_revision(tool))
-
-
-def discovery_tool(pool: Mapping[str, Tool]) -> Tool:
-    schema: dict[str, JsonValue] = {
-        "type": "object", "properties": {"name": {"type": "string", "minLength": 1}},
-        "additionalProperties": False,
-    }
-
-    async def discover(args: Mapping[str, JsonValue], ctx: ToolExecContext) -> ToolResult:
-        permissions = ctx.permissions
-        choices = {name: tool for name, tool in pool.items() if tool.source == "mcp"
-                   and permissions is not None and tool_visible(tool, permissions)}
-        name = args.get("name")
-        if name is None:
-            text = canonical_json(sorted(choices))
-            metadata: dict[str, JsonValue] = {}
-        elif isinstance(name, str) and name in choices:
-            tool = choices[name]
-            metadata = {"extension": name, "revision": tool_revision(tool), "source": tool.source.value}
-            text = canonical_json({**metadata, "description": tool.definition.description})
-        else:
-            return ToolResult("pending", "discover_tools", status=ResultStatus.ERROR, is_error=True,
-                              error_code="unavailable", error_message="Extension unavailable")
-        return ToolResult("pending", "discover_tools", (ToolContentBlock("text", {"text": text}),), metadata=metadata)
-
-    return Tool(
-        ToolDefinition("discover_tools", "List allowed MCP names with {}. Pass name to load its schema next step.",
-                       schema),
-        json_schema_input(schema), discover, frozenset(), lambda _: ResolvedUse(frozenset(), ()),
-        idempotent=True, concurrency_safe=False, cancellation_mode=CancellationMode.COOPERATIVE,
-        interrupt_behavior=InterruptBehavior.CANCEL, timeout_seconds=5, max_model_output_bytes=8192,
-    )
+    return request, basis, count

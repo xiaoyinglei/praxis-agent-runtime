@@ -131,6 +131,16 @@ async def _execute(job: Path, request: dict[str, object]) -> dict[str, object]:
                         }
                     await asyncio.wait({task}, timeout=0.05)
                 outcome = task.result()
+                if outcome.truncated:
+                    # Publish terminal previews before result.json. Leave the
+                    # running byte logs untouched for clients holding offsets.
+                    for stream, data in (("stdout", execution.stdout_bytes()), ("stderr", execution.stderr_bytes())):
+                        path = job / f"{stream}.preview.log"
+                        fd = private_file(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL)
+                        with os.fdopen(fd, "wb") as preview:
+                            preview.write(data)
+                            preview.flush()
+                            os.fsync(preview.fileno())
             except BaseException:
                 await execution.cancel()
                 raise

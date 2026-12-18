@@ -324,11 +324,8 @@ def _trusted_toolchain_roots(workspace_root: Path) -> tuple[Path, ...]:
     readable explicitly. Only the one referenced CPython distribution is
     admitted, and only when it lives below a standard uv-managed Python root.
 
-    R-T17-4 always adds the interpreter running Praxis itself (see
-    ``_runtime_interpreter_roots``): workspaces without ``.venv`` must still be
-    able to execute ``run_python``. N-1 also adds the praxis package root
-    (``_praxis_package_root``) read-only so the sandboxed search worker can
-    import ``praxis`` from a source checkout outside the workspace.
+    The sandboxed search worker needs the Praxis interpreter and package
+    read-only even when the workspace has no virtual environment.
     """
     workspace = Path(workspace_root).resolve()
     uv_python_roots = tuple(

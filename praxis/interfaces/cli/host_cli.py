@@ -8,6 +8,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import NoReturn
 
+import click
 import typer
 
 from praxis.interfaces.host_process import HostPaths, host_status, launch_host, stop_host
@@ -40,6 +41,7 @@ def start(
     scripted: Path | None = _SCRIPTED,
     scripted_delay: float = _SCRIPTED_DELAY,
     enable_memory: bool = _MEMORY,
+    tool_mode: str = typer.Option("auto", "--tool-mode", click_type=click.Choice(["auto", "full"])),
 ) -> None:
     """Start the worker and report its readiness."""
     if model is not None and scripted is not None:
@@ -50,7 +52,7 @@ def start(
     try:
         result = launch_host(
             HostPaths.resolve(root, db_path), root, model=model, scripted=scripted, scripted_delay=scripted_delay,
-            enable_memory=enable_memory,
+            enable_memory=enable_memory, tool_mode=tool_mode,
         )
     except OSError as exc:
         result = {"outcome": "error", "error_code": "launch_failed", "message": str(exc)}

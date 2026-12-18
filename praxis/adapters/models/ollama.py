@@ -26,7 +26,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
-from praxis.adapters.models.base import WIRE_OWNED_FIELDS, to_openai_tools, wire_json
+from praxis.adapters.models.base import WIRE_OWNED_FIELDS, paired_messages, to_openai_tools, wire_json
 from praxis.protocol.json import thaw_json
 from praxis.protocol.models import (
     ModelEvent,
@@ -129,7 +129,7 @@ def ollama_payload(req: WireRequest) -> dict[str, Any]:
 
     payload: dict[str, Any] = {
         "model": req.model,
-        "messages": to_ollama_messages(req.messages),
+        "messages": to_ollama_messages(paired_messages(req.messages)),
         "stream": True,
         "options": options,
     }

@@ -497,6 +497,7 @@ def create_web_fetch_tools(
     )
     return (
         Tool(
+            discovery_group="web", search_hint="fetch public pages 读取网页 链接",
             definition=definition,
             validate_input=_validate_web_fetch_input,
             run=run,

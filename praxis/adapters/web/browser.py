@@ -69,6 +69,7 @@ PlaywrightError ⇒ ``render_unavailable``(浏览器不可用);渲染中
 from __future__ import annotations
 
 import asyncio
+import importlib
 import os
 import shutil
 import signal
@@ -84,23 +85,6 @@ from praxis.adapters.web.extract import extract_text
 from praxis.adapters.web.limits import WebLimits
 from praxis.adapters.web.urls import PublicWebError, validate_public_url
 from praxis.protocol.sandbox import ProcessSignaler
-
-try:
-    from playwright.async_api import Error as PlaywrightError
-    from playwright.async_api import TimeoutError as PlaywrightTimeoutError
-    from playwright.async_api import async_playwright
-except ImportError:  # pragma: no cover - 可选 browser extra 缺失时的占位形状
-    _PLAYWRIGHT_AVAILABLE = False
-
-    class PlaywrightError(Exception):  # type: ignore[no-redef]
-        """占位异常:playwright 缺失时 render 在触达 API 前已拒绝。"""
-
-    class PlaywrightTimeoutError(PlaywrightError):  # type: ignore[no-redef]
-        """占位超时异常(同上,永不被真实 raise)。"""
-
-    async_playwright = None  # type: ignore[assignment]
-else:
-    _PLAYWRIGHT_AVAILABLE = True
 
 __all__ = [
     "MAX_DOM_BYTES",
@@ -241,8 +225,6 @@ class PageRenderer:
         web_content_empty(DOM 无可读文本)。
         """
         validate_public_url(url)
-        if self._api_loader is None and not _PLAYWRIGHT_AVAILABLE:
-            raise PublicWebError("render_unavailable", _RENDER_UNAVAILABLE_MESSAGE)
         state = _RenderState(self._limits)
         deadline = asyncio.get_running_loop().time() + RENDER_TIMEOUT_SECONDS
         try:
@@ -261,12 +243,14 @@ class PageRenderer:
         deadline: float,
     ) -> RenderedPage:
         try:
-            api = self._api_loader() if self._api_loader is not None else None
+            # Resolve the selected driver only on use. An eager import here would
+            # shadow the browser plugin's isolated Playwright installation.
+            api = self._api_loader() if self._api_loader else importlib.import_module("playwright.async_api")
         except (ImportError, OSError):
             raise PublicWebError("render_unavailable", _RENDER_UNAVAILABLE_MESSAGE) from None
-        start_driver = async_playwright if api is None else api.async_playwright
-        driver_error = PlaywrightError if api is None else api.Error
-        driver_timeout = PlaywrightTimeoutError if api is None else api.TimeoutError
+        start_driver = api.async_playwright
+        driver_error = api.Error
+        driver_timeout = api.TimeoutError
         if initial is None:
             # 主文档与子资源同一预算口径:min(单响应 8MB, 剩余 browser 预算)。
             # 有意差异(legacy):旧 Document 走客户端普通响应上限(默认 2MB),

@@ -1,6 +1,6 @@
 """子进程环境的唯一构造入口(R-T16-2;findings S7 同族)。
 
-``bash`` 与 ``run_python`` 派生的一切子进程都必须使用 ``child_env``:
+``bash`` 派生的一切子进程都必须使用 ``child_env``:
 宿主环境变量一律**不继承**。这是"凭据不进沙箱"的结构保证——Praxis 进程
 自身持有模型 API key(见 ``api_key_env``),若把 ``os.environ`` 透传给
 ``/bin/bash`` 或 Python 脚本,``printenv``/``os.environ`` 就能把密钥写进
@@ -18,7 +18,7 @@ tool_result、item 日志与模型上下文,文件层的地板/私有目录 deny
 已知取舍(与旧沙箱 bash 相同,不是回归):旧 ``_command_environment`` 还会
 传 ``LANG``/``PIP_CACHE_DIR``/``PYTHONDONTWRITEBYTECODE``/``SHELL``/
 ``UV_CACHE_DIR``/``XDG_CACHE_HOME``;这里一律不带。因此 ``uv``/``cargo`` 等
-装在用户目录的工具在沙箱内通常不可解析——需要时用 ``run_python``/绝对路径,
+装在用户目录的工具在沙箱内通常不可解析——需要时用已授权的绝对路径,
 或由运维把工作区工具链放进 ``.venv/bin``。
 
 除此之外没有任何键。本模块从不读取 ``os.environ``——"最小环境"不是调用方

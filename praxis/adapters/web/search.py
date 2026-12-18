@@ -590,6 +590,7 @@ def create_web_search_tools(
     )
     return (
         Tool(
+            discovery_group="web", search_hint="search public web 联网搜索 检索",
             definition=definition,
             validate_input=_validate_search_schema,
             run=run,

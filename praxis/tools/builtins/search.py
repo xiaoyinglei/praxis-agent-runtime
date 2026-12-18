@@ -3,9 +3,9 @@
 公开契约(对照旧 agent_runtime/tools/builtins/search.py,只抄语义、禁止 import):
 - 输入 ``pattern``(1..2000)、``path``(默认 ".")、``glob``、``regex``(缺省按
   旧标记表自动探测)、``context_lines``(默认 2,0..50)、``max_results``
-  (默认 40,1..200);
+  (默认 40,1..200)、``offset``(跳过的匹配行数,默认 0);
 - 输出 content 每条匹配 ``<相对路径>:<行号>: <行内容>``,上下文行前缀 ``- ``;
-  metadata = ``{total_matches, truncated, searched_file_path, backend,
+  metadata = ``{total_matches, truncated, next_offset, source_truncated, searched_file_path, backend,
   limits, skipped_denied}``。
 
 执行纪律:
@@ -189,30 +189,56 @@ async def _stop_worker(proc: asyncio.subprocess.Process) -> None:
 
 
 def create_search_text_tool(workspace: Path) -> Tool:
-    validate_input = json_schema_input(
-        {
-            "type": "object",
-            "properties": {
-                "pattern": {"type": "string", "minLength": 1, "maxLength": _MAX_PATTERN_CHARS},
-                "path": {"type": "string", "maxLength": _MAX_PATH_CHARS},
-                "glob": {"type": ("string", "null"), "maxLength": _MAX_GLOB_CHARS},
-                "regex": {"type": ("boolean", "null")},
-                "context_lines": {
-                    "type": "integer",
-                    "minimum": 0,
-                    "maximum": _MAX_CONTEXT_LINES,
-                },
-                "max_results": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "maximum": _MAX_RESULTS,
-                },
+    schema: dict[str, JsonValue] = {
+        "type": "object",
+        "properties": {
+            "pattern": {
+                "type": "string",
+                "minLength": 1, "maxLength": _MAX_PATTERN_CHARS,
+                "description": "Literal text or regular expression to find.",
             },
-            "required": ("pattern",),
-            "additionalProperties": False,
+            "path": {
+                "type": "string",
+                "maxLength": _MAX_PATH_CHARS,
+                "description": "Workspace-relative file or directory to search (default '.').",
+            },
+            "glob": {
+                "type": ("string", "null"), "maxLength": _MAX_GLOB_CHARS,
+                "description": "Optional file glob such as '*.py' or 'src/**/*.ts'.",
+            },
+            "regex": {
+                "type": ("boolean", "null"),
+                "description": (
+                    "true = ripgrep (Rust) regex, false = exact literal text; "
+                    "omit to auto-detect common regex syntax."
+                ),
+            },
+            "context_lines": {
+                "type": "integer",
+                "minimum": 0, "maximum": _MAX_CONTEXT_LINES,
+                "description": (
+                    f"Context lines before/after each match, 0..{_MAX_CONTEXT_LINES} "
+                    f"(default {_DEFAULT_CONTEXT_LINES})."
+                ),
+            },
+            "offset": {
+                "type": "integer", "minimum": 0, "maximum": LIMITS["max_total_bytes"],
+                "description": "Matching lines to skip. Pass next_offset with the same query on unchanged "
+                "files. total_matches counts this page. If source_truncated, narrow scope or read the file.",
+            },
+            "max_results": {
+                "type": "integer",
+                "minimum": 1, "maximum": _MAX_RESULTS,
+                "description": (
+                    f"Maximum matching lines, 1..{_MAX_RESULTS} "
+                    f"(default {_DEFAULT_MAX_RESULTS})."
+                ),
+            },
         },
-        normalize_integers=True,
-    )
+        "required": ("pattern",),
+        "additionalProperties": False,
+    }
+    validate_input = json_schema_input(schema, normalize_integers=True)
 
     async def run(
         arguments: Mapping[str, JsonValue], exec_ctx: ToolExecContext  # S-1:EXECUTE_PROCESS → 消费沙箱
@@ -261,6 +287,7 @@ def create_search_text_tool(workspace: Path) -> Tool:
                     "glob": glob,
                     "context_lines": context_lines,
                     "max_results": max_results,
+                    "offset": args.get("offset", 0),
                 },
                 "regex": _uses_regular_expression(pattern, requested_regex),
                 "binary": str(binary),
@@ -347,6 +374,8 @@ def create_search_text_tool(workspace: Path) -> Tool:
             truncated=truncated,
             metadata={
                 "total_matches": len(matches),
+                "next_offset": worker_result.get("next_offset"),
+                "source_truncated": worker_result.get("source_truncated", False),
                 "truncated": truncated,
                 "searched_file_path": worker_result.get("searched_file_path"),
                 "backend": "ripgrep-bin",
@@ -379,46 +408,7 @@ def create_search_text_tool(workspace: Path) -> Tool:
                 "available sandbox backend this tool reports "
                 "'search_backend_unavailable' instead of running unsandboxed."
             ),
-            input_schema={
-                "type": "object",
-                "properties": {
-                    "pattern": {
-                        "type": "string",
-                        "description": "Literal text or regular expression to find.",
-                    },
-                    "path": {
-                        "type": "string",
-                        "description": "Workspace-relative file or directory to search (default '.').",
-                    },
-                    "glob": {
-                        "type": ("string", "null"),
-                        "description": "Optional file glob such as '*.py' or 'src/**/*.ts'.",
-                    },
-                    "regex": {
-                        "type": ("boolean", "null"),
-                        "description": (
-                            "true = ripgrep (Rust) regex, false = exact literal text; "
-                            "omit to auto-detect common regex syntax."
-                        ),
-                    },
-                    "context_lines": {
-                        "type": "integer",
-                        "description": (
-                            f"Context lines before/after each match, 0..{_MAX_CONTEXT_LINES} "
-                            f"(default {_DEFAULT_CONTEXT_LINES})."
-                        ),
-                    },
-                    "max_results": {
-                        "type": "integer",
-                        "description": (
-                            f"Maximum matching lines, 1..{_MAX_RESULTS} "
-                            f"(default {_DEFAULT_MAX_RESULTS})."
-                        ),
-                    },
-                },
-                "required": ("pattern",),
-                "additionalProperties": False,
-            },
+            input_schema=schema,
         ),
         validate_input=validate_input,
         run=run,

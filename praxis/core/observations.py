@@ -58,12 +58,14 @@ class ReadObservations:
             self._last[key] = digest, seq
         self._through = max(i.seq for i in recent)
 
+    def retain(self, visible: Sequence[Item]) -> None:
+        """Only prune after a committed checkpoint, never during candidate measurement."""
+        self._previous = {i.seq: self._previous[i.seq] for i in visible if i.seq in self._previous}
+
     def project(self, visible: list[Item]) -> dict[str, int]:
         """Keep the latest body in full, preserve every call pair, and report fresh matches."""
         matches: dict[str, int] = {}
         latest: dict[int, int] = {}
-        # Only live receipts need links to their predecessors after compaction.
-        self._previous = {i.seq: self._previous[i.seq] for i in visible if i.seq in self._previous}
         fresh = True
         for index in reversed(range(len(visible))):
             item = visible[index]

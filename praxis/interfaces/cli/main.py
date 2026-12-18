@@ -140,6 +140,10 @@ _EXTEND_BROWSER_REQUESTS_OPT = typer.Option(
     help="Add browser renders to the turn's budget and resume (budget_extension item).",
 )
 # 阶段4 T13:memory 开关与 composition 参数一致(默认 False = 历史路径零扰动)。
+_TOOL_MODE_OPT = typer.Option(
+    "auto", "--tool-mode", click_type=click.Choice(["auto", "full"]),
+    help="Discover optional tools on demand (auto) or publish all allowed definitions (full).",
+)
 _ENABLE_MEMORY_OPT = typer.Option(
     False,
     "--enable-memory",
@@ -337,7 +341,7 @@ def _open_session_guarded(
     db_path: Path | None = None,
     resume_turn_id: str | None = None,
     enable_delivery: bool = False,
-    defer_extensions: bool = False,
+    tool_mode: str = "auto",
     completion_policy: CompletionPolicy | None = None,
 ) -> Session:
     """R12:open_session 的 ValueError(损坏的既有状态,如 .praxis/permissions.json
@@ -358,7 +362,7 @@ def _open_session_guarded(
             enable_memory=enable_memory,
             db_path=db_path,
             resume_turn_id=resume_turn_id,
-            enable_delivery=enable_delivery, defer_extensions=defer_extensions,
+            enable_delivery=enable_delivery, tool_mode=tool_mode,
             completion_policy=completion_policy,
         )
     except KeyError as exc:
@@ -383,7 +387,7 @@ def _open_from_options(
     db_path: Path | None = None,
     resume_turn_id: str | None = None,
     enable_delivery: bool = False,
-    defer_extensions: bool = False,
+    tool_mode: str = "auto",
     completion_policy: CompletionPolicy | None = None,
 ) -> Session:
     # Task 8:policy/mode 经 sdk 透传给 composition(来源序在 composition 执行;
@@ -402,7 +406,7 @@ def _open_from_options(
             enable_memory=enable_memory,
             db_path=db_path,
             resume_turn_id=resume_turn_id,
-            enable_delivery=enable_delivery, defer_extensions=defer_extensions,
+            enable_delivery=enable_delivery, tool_mode=tool_mode,
             completion_policy=completion_policy,
         )
     # R-T6-2:CLI 不再直接构造 provider adapter;模型解析与唯一分派都在
@@ -418,7 +422,7 @@ def _open_from_options(
         enable_memory=enable_memory,
         db_path=db_path,
         resume_turn_id=resume_turn_id,
-        enable_delivery=enable_delivery, defer_extensions=defer_extensions,
+        enable_delivery=enable_delivery, tool_mode=tool_mode,
         completion_policy=completion_policy,
     )
 
@@ -614,7 +618,7 @@ def _open_mcp_session(
     db_path: Path | None = None,
     resume_turn_id: str | None = None,
     enable_delivery: bool = False,
-    defer_extensions: bool = False,
+    tool_mode: str = "auto",
     completion_policy: CompletionPolicy | None = None,
 ) -> Session:
     return _open_session_guarded(
@@ -630,7 +634,7 @@ def _open_mcp_session(
         enable_memory=enable_memory,
         db_path=db_path,
         resume_turn_id=resume_turn_id,
-        enable_delivery=enable_delivery, defer_extensions=defer_extensions,
+        enable_delivery=enable_delivery, tool_mode=tool_mode,
         completion_policy=completion_policy,
     )
 
@@ -663,7 +667,7 @@ def run(
     background: bool = _BACKGROUND_OPT,
     db_path: Path | None = _DB_PATH_OPT,
     enable_delivery: bool = _DELIVERY_OPT,
-    defer_extensions: bool = typer.Option(False, "--defer-extensions", help="Discover MCP tools on demand."),
+    tool_mode: str = _TOOL_MODE_OPT,
     completion_policy: Path | None = _COMPLETION_OPT,
 ) -> None:
     """一次性 turn:提交 prompt,打印结果,按 turn 终态决定退出码。
@@ -676,7 +680,7 @@ def run(
     root = _resolve_workspace(workspace)
     if background:
         options = (model, scripted, policy, mode, max_tokens, max_cost_micros, max_steps, completion)
-        if any(value is not None for value in options) or enable_memory or enable_delivery or defer_extensions:
+        if any(value is not None for value in options) or enable_memory or enable_delivery or tool_mode != "auto":
             raise typer.BadParameter("Background run uses worker configuration and workspace policy.")
         db_path = HostPaths.resolve(root, db_path).db
         require_running_host(root, db_path)
@@ -692,7 +696,7 @@ def run(
         # 无 MCP:既有同步装配路径逐字保留(T19 零行为变化)。
         session = _open_from_options(
             workspace, model, scripted, thread, policy, mode, budget, enable_memory, db_path,
-            enable_delivery=enable_delivery, defer_extensions=defer_extensions,
+            enable_delivery=enable_delivery, tool_mode=tool_mode,
             completion_policy=completion,
         )
         try:
@@ -715,7 +719,7 @@ def run(
                 budget=budget,
                 enable_memory=enable_memory,
                 db_path=db_path,
-                enable_delivery=enable_delivery, defer_extensions=defer_extensions,
+                enable_delivery=enable_delivery, tool_mode=tool_mode,
                 completion_policy=completion,
             )
         )
@@ -735,7 +739,7 @@ async def _run_with_mcp(
     enable_memory: bool = False,
     db_path: Path | None = None,
     enable_delivery: bool = False,
-    defer_extensions: bool = False,
+    tool_mode: str = "auto",
     completion_policy: CompletionPolicy | None = None,
 ) -> int:
     """Q9:connect → open_session → submit → ``finally`` aclose 都在同一 loop。
@@ -761,7 +765,7 @@ async def _run_with_mcp(
             budget=budget,
             enable_memory=enable_memory,
             db_path=db_path,
-            enable_delivery=enable_delivery, defer_extensions=defer_extensions,
+            enable_delivery=enable_delivery, tool_mode=tool_mode,
             completion_policy=completion_policy,
         )
         try:
@@ -1211,6 +1215,7 @@ async def _chat_with_mcp(
     policy: Path | None,
     mode: str | None,
     enable_memory: bool = False,
+    tool_mode: str = "auto",
     completion_policy: CompletionPolicy | None = None,
     db_path: Path | None = None,
     ui: str = "classic",
@@ -1229,7 +1234,7 @@ async def _chat_with_mcp(
             policy=snapshot if policy is not None else None,
             mode=mode,
             thread=thread,
-            enable_memory=enable_memory,
+            enable_memory=enable_memory, tool_mode=tool_mode,
             completion_policy=completion_policy,
             db_path=db_path,
         )
@@ -1254,6 +1259,7 @@ def chat(
     policy: Path | None = _POLICY_OPT,
     mode: str | None = _MODE_OPT,
     enable_memory: bool = _ENABLE_MEMORY_OPT,
+    tool_mode: str = _TOOL_MODE_OPT,
     completion_policy: Path | None = _COMPLETION_OPT,
     background: bool = _BACKGROUND_OPT,
     db_path: Path | None = _DB_PATH_OPT,
@@ -1266,7 +1272,8 @@ def chat(
     root = _resolve_workspace(workspace)
     completion = _completion_policy(completion_policy)
     if background:
-        if any(value is not None for value in (model, scripted, policy, mode, completion)) or enable_memory:
+        if (any(value is not None for value in (model, scripted, policy, mode, completion))
+                or enable_memory or tool_mode != "auto"):
             raise typer.BadParameter("Background chat uses worker configuration and workspace policy.")
         db_path = HostPaths.resolve(root, db_path).db
         require_running_host(root, db_path)
@@ -1275,7 +1282,7 @@ def chat(
         return
     if not _mcp_configured(root):
         session = _open_from_options(
-            workspace, model, scripted, thread, policy, mode, enable_memory=enable_memory,
+            workspace, model, scripted, thread, policy, mode, enable_memory=enable_memory, tool_mode=tool_mode,
             completion_policy=completion, db_path=db_path,
         )
         asyncio.run(_close_after(session, _serve_chat(
@@ -1292,7 +1299,7 @@ def chat(
                 thread=thread,
                 policy=policy,
                 mode=mode,
-                enable_memory=enable_memory,
+                enable_memory=enable_memory, tool_mode=tool_mode,
                 completion_policy=completion, db_path=db_path, ui=ui,
             )
         )
@@ -1382,8 +1389,19 @@ def log(
     thread: str | None = _THREAD_OPT,
     after_seq: int = _AFTER_SEQ_OPT,
     db_path: Path | None = _DB_PATH_OPT,
+    markdown: str | None = typer.Option(None, "--markdown", metavar="TURN_ID",
+                                       help="Export this Turn's public journal as Markdown on stdout."),
 ) -> None:
     """打印本 thread 的 item 日志(seq > after_seq 升序);fail-open 渲染(B1)。"""
+    if markdown:
+        if thread or after_seq:
+            raise typer.BadParameter("--markdown takes one complete Turn, without a thread or cursor")
+        try:
+            with open_reader(_resolve_workspace(workspace), db_path=db_path) as reader:
+                typer.echo(reader.markdown(markdown), nl=False)
+        except (ValueError, OSError, DatabaseError) as exc:
+            raise typer.BadParameter(str(exc)) from None
+        return
     session = _open_controls(workspace, thread, db_path=db_path)
     try:
         items = session.items(after_seq=after_seq)

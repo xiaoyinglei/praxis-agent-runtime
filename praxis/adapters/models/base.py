@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Sequence
+from dataclasses import replace
 from typing import Any
 
 from praxis.adapters.models.tokenization import deepseek_thinking_mode
@@ -40,6 +41,36 @@ WIRE_OWNED_FIELDS: frozenset[str] = frozenset(
 _TOP_LEVEL_PROVIDER_OPTION_KEYS: frozenset[str] = frozenset(
     {"top_p", "seed", "parallel_tool_calls", "reasoning_effort"}
 )
+
+
+def paired_messages(messages: Sequence[ModelMessage]) -> list[ModelMessage]:
+    """Normalize only the wire view. Keep the ledger and original tool identities intact."""
+    result: list[ModelMessage] = []
+    pending: dict[str, list[str]] = {}
+    used: set[str] = set()
+    for message in messages:
+        if message.role == "tool":
+            ids = pending.get(message.tool_call_id or "")
+            if ids:
+                result.append(replace(message, tool_call_id=ids.pop(0)))
+            else:
+                result.append(ModelMessage(role="user", content="[Unpaired historical observation] " + message.content))
+            continue
+        pending.clear()
+        if message.tool_calls:
+            calls = []
+            for call in message.tool_calls:
+                key = call.call_id
+                if key in used:
+                    key = f"call_{len(used)}"
+                    while key in used:
+                        key += "_"
+                used.add(key)
+                pending.setdefault(call.call_id, []).append(key)
+                calls.append(replace(call, call_id=key))
+            message = replace(message, tool_calls=tuple(calls))
+        result.append(message)
+    return result
 
 
 def to_openai_messages(
@@ -144,7 +175,7 @@ def openai_payload(req: WireRequest, *, stream: bool) -> dict[str, Any]:
         req.reasoning_scope if req.reasoning_scope and req.tools and deepseek_thinking_mode(payload) == "thinking"
         else None
     )
-    payload["messages"] = to_openai_messages(req.messages, reasoning_scope=reasoning_scope)
+    payload["messages"] = to_openai_messages(paired_messages(req.messages), reasoning_scope=reasoning_scope)
     if stream:
         payload["stream"] = True
         payload["stream_options"] = {"include_usage": True}

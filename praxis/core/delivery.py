@@ -92,7 +92,7 @@ def review_coverage(items: Sequence[Item]) -> Literal["exact", "partial", "unkno
                and isinstance(i.payload.get("dispatch_item_id"), str)}
     has_evidence = False
     for dispatch, result, metadata in dispatch_results(items):
-        if dispatch.payload.get("tool_name") in ("bash", "run_python"):
+        if dispatch.payload.get("tool_name") == "bash":
             if _empty_command_bundle(dispatch, result, metadata, receipts.get("cmd_" + dispatch.item_id)):
                 covered.add(dispatch.item_id)
             continue

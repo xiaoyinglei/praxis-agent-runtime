@@ -1,13 +1,13 @@
-"""Task 20:默认工具表 15 builtin + web 装配 + 渲染探针 + 宿主隔离。
+"""Task 20:默认工具表 14 builtin + web 装配 + 渲染探针 + 宿主隔离。
 
-阶段4 T6 口径同步:默认表 15+0(enable_subagents 缺省关,旧 parity 零扰动);
-``enable_subagents=True`` 后 15+5=20(agent 五件套追加在表尾)。
-阶段4 T13/T16 开关矩阵:``enable_memory=True`` 后 15+1=16(read_memory);
-两开关正交叠加 15+5+1=21。文档面:docs/praxis-tool-table.md(T16 收口)。
+阶段4 T6 口径同步:默认表 14+0(enable_subagents 缺省关,旧 parity 零扰动);
+``enable_subagents=True`` 后 14+5=19(agent 五件套追加在表尾)。
+阶段4 T13/T16 开关矩阵:``enable_memory=True`` 后 14+1=15(read_memory);
+两开关正交叠加 14+5+1=20。文档面:docs/praxis-tool-table.md(T16 收口)。
 
 钉住四件事:
-1. 默认表恰好 15 个 builtin(集合),MCP 动态工具不进入(只经 extra_tools);
-2. scripted turn 的 wire tools 里同时有 web_fetch/web_search(不触网),
+1. 默认表恰好 14 个 builtin(集合),MCP 动态工具不进入(只经 extra_tools);
+2. full 模式直接发布 Web 工具，auto 模式提供发现入口(不触网),
    证明默认装配把 web 工具真的交给了模型;
 3. renderer 探针是 monkeypatch 接缝:False ⇒ 纯文本面(无 EXECUTE_PROCESS),
    True ⇒ render-capable(T14 形状);
@@ -49,7 +49,6 @@ _EXPECTED_BUILTINS = {
     "inspect_data_file",
     "apply_patch",
     "update_plan",
-    "run_python",
     "read_artifact",
     "web_fetch",
     "web_search",
@@ -67,12 +66,12 @@ def _resp(content: str) -> ModelResponse:
     )
 
 
-def test_default_table_has_exactly_fifteen_builtins(workspace: Path) -> None:
+def test_default_table_has_exactly_fourteen_builtins(workspace: Path) -> None:
     session = open_session(workspace, ScriptedAdapter([]))
     try:
         names = set(session._tools)  # noqa: SLF001 — 装配契约:集合可断言
         assert names == _EXPECTED_BUILTINS
-        assert len(names) == 15
+        assert len(names) == 14
         assert not any(name.startswith("mcp__") for name in names)
     finally:
         session.close()
@@ -99,13 +98,13 @@ _AGENT_FIVE = {
 
 
 def test_enable_subagents_adds_exactly_five_to_default_table(workspace: Path) -> None:
-    """T6 口径:默认 15+0;开关后 15+5=20,且五件真的交给模型(wire tools)。"""
+    """T6 口径:默认 14+0;开关后 14+5=19,且五件真的交给模型(wire tools)。"""
     adapter = ScriptedAdapter([_resp("done")])
     session = open_session(workspace, adapter, enable_subagents=True)
     try:
         names = set(session._tools)  # noqa: SLF001 — 装配契约:集合可断言
         assert names == _EXPECTED_BUILTINS | _AGENT_FIVE
-        assert len(names) == 20
+        assert len(names) == 19
         result = asyncio.run(session.submit("hello"))
         assert result.status is TurnStatus.COMPLETED
         assert adapter.last_request is not None
@@ -116,39 +115,45 @@ def test_enable_subagents_adds_exactly_five_to_default_table(workspace: Path) ->
 
 
 def test_enable_memory_adds_read_memory_to_default_table(workspace: Path) -> None:
-    """T13/T16 口径:enable_memory=True 后 15+1=16(read_memory 表尾追加)。"""
+    """T13/T16 口径:enable_memory=True 后 14+1=15(read_memory 表尾追加)。"""
     session = open_session(workspace, ScriptedAdapter([]), enable_memory=True)
     try:
         names = set(session._tools)  # noqa: SLF001 — 装配契约:集合可断言
         assert names == _EXPECTED_BUILTINS | {"read_memory"}
-        assert len(names) == 16
+        assert len(names) == 15
     finally:
         session.close()
 
 
-def test_both_switches_compose_to_twenty_one(workspace: Path) -> None:
-    """T16 开关矩阵收口:两开关正交可叠加,15+5+1=21,无重名冲突。"""
+def test_both_switches_compose_without_collisions(workspace: Path) -> None:
+    """T16 开关矩阵收口:两开关正交可叠加,14+5+1=20,无重名冲突。"""
     session = open_session(
         workspace, ScriptedAdapter([]), enable_subagents=True, enable_memory=True
     )
     try:
         names = set(session._tools)  # noqa: SLF001 — 装配契约:集合可断言
         assert names == _EXPECTED_BUILTINS | _AGENT_FIVE | {"read_memory"}
-        assert len(names) == 21
+        assert len(names) == 20
     finally:
         session.close()
 
 
-def test_scripted_turn_offers_web_tools_without_network(workspace: Path) -> None:
-    """MCP 缺席 + web 工具在场:wire tools 含两件 web 工具,剧本零网络。"""
+@pytest.mark.parametrize("mode", ["auto", "full"])
+def test_scripted_turn_offers_web_tools_without_network(workspace: Path, mode: str) -> None:
+    """模型无需连接网络即可直接使用或按需发现网页工具。"""
     adapter = ScriptedAdapter([_resp("done")])
-    session = open_session(workspace, adapter)
+    session = open_session(workspace, adapter, tool_mode=mode)
     try:
         result = asyncio.run(session.submit("hello"))
         assert result.status is TurnStatus.COMPLETED
         assert adapter.last_request is not None
         wire_names = {tool.name for tool in adapter.last_request.tools}
-        assert {"web_fetch", "web_search"} <= wire_names
+        if mode == "full":
+            assert {"web_fetch", "web_search", "inspect_data_file"} <= wire_names
+            assert "discover_tools" not in wire_names
+        else:
+            assert "discover_tools" in wire_names
+            assert wire_names.isdisjoint({"web_fetch", "web_search", "inspect_data_file"})
         assert {"invoke_skill", "materialize_skill_asset"} <= wire_names
         assert not any(name.startswith("mcp__") for name in wire_names)
     finally:
@@ -259,7 +264,26 @@ def test_base_session_does_not_import_browser_driver(
     monkeypatch.setattr(importlib, "import_module", reject_browser_import)
     session = open_session(workspace, ScriptedAdapter([]))
     try:
-        assert len(session.tools) == 15
+        assert len(session.tools) == 14
         assert ToolEffect.EXECUTE_PROCESS not in session.tools["web_fetch"].static_effects
+    finally:
+        session.close()
+
+
+@pytest.mark.parametrize(("tool", "argument", "constraint", "value"), [
+    ("read", "offset", "minimum", 0),
+    ("write", "path", "minLength", 1),
+    ("list_files", "max_entries", "minimum", 1),
+    ("search_text", "pattern", "maxLength", 2000),
+    ("apply_patch", "patch", "maxLength", 30000),
+    ("manage_command", "session_id", "maxLength", 100),
+])
+def test_published_limits_match_validation(workspace: Path, tool, argument, constraint, value):
+    adapter = ScriptedAdapter([_resp("done")])
+    session = open_session(workspace, adapter)
+    try:
+        asyncio.run(session.submit("inspect"))
+        offered = {item.name: item for item in adapter.last_request.tools}
+        assert offered[tool].input_schema["properties"][argument][constraint] == value
     finally:
         session.close()
