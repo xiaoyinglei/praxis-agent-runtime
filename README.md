@@ -35,6 +35,7 @@ agent chat --thread first-task
 ## 从任务到交付
 
 - **Thread 和 Turn**。Thread 串起多轮工作，每次提交创建一个 Turn。状态、模型回复、工具调用、审批和回执写入工作区的 SQLite 记录；用 Turn ID 定位与续跑。[状态与恢复](docs/guide.md#执行查看和恢复)
+- **工具与上下文**。默认模式按需发现扩展工具。长任务压缩时保留当前要求、后续纠正和最新计划，工具证据可按原序号查阅。用 `agent log --markdown TURN_ID` 导出一次执行的可读历史。[工具发现](docs/guide.md#工具按需发现) · [日志回读](docs/guide.md#长任务日志与按需回读)
 - **权限与执行**。单独审查文件、网络和工具权限。需要子进程隔离的工具使用 macOS Seatbelt。Ubuntu 可以运行 CLI 和可用的工具，依赖子进程沙箱的操作会拒绝派发。[Ubuntu 使用说明](DEPLOY_UBUNTU.md)
 - **验证与发布**。可按原 Turn 预览变更，用配置好的检查验证指定快照，再审阅提交或发布动作。[交付流程](docs/guide.md#核对变更与交付)
 - **扩展与协作**。在聊天中用 F10 浏览 MCP、Skills 和可选插件。后台可接收已配置来源的 GitHub 或飞书事件，并观察指定提交的 CI。[扩展指南](docs/guide.md#聊天里的能力面板) · [渠道配置](docs/channels.md)
