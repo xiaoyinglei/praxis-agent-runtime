@@ -17,7 +17,7 @@ from praxis.store.log import read_items_at_sequences_tx, read_thread_items_tx, t
 _CONTEXT_KINDS = (
     ItemKind.USER_MESSAGE, ItemKind.STEERING, ItemKind.MODEL_RESPONSE, ItemKind.OPERATOR_REQUEST,
     ItemKind.TOOL_CALL, ItemKind.TOOL_RESULT, ItemKind.SUMMARY, ItemKind.COMPACTION_BOUNDARY,
-    ItemKind.COMPLETION_FEEDBACK,
+    ItemKind.COMPLETION_FEEDBACK, ItemKind.CHILD_RESULT,
 )
 
 
@@ -139,7 +139,7 @@ class ContextWindow:
             # An older suspended Turn may resume after another Turn compacted its input.
             protected = read_thread_items_tx(
                 conn, self._thread_id, turn_id=turn_id, before_seq=through + 1,
-                kinds=(ItemKind.USER_MESSAGE, ItemKind.STEERING),
+                kinds=(ItemKind.USER_MESSAGE, ItemKind.STEERING, ItemKind.CHILD_RESULT),
             ) if self._active_turn != turn_id and through is not None else ()
             ordered = {item.seq: item for item in (*base, *tail, *protected)}
             base = build_context([ordered[seq] for seq in sorted(ordered)], active_turn_id=turn_id)

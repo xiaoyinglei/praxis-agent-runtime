@@ -1,12 +1,11 @@
 """Task 20:默认工具表 14 builtin + web 装配 + 渲染探针 + 宿主隔离。
 
-阶段4 T6 口径同步:默认表 14+0(enable_subagents 缺省关,旧 parity 零扰动);
-``enable_subagents=True`` 后 14+5=19(agent 五件套追加在表尾)。
+标准根会话默认 14+5=19,显式关闭子代理保留基础 14 件。
 阶段4 T13/T16 开关矩阵:``enable_memory=True`` 后 14+1=15(read_memory);
 两开关正交叠加 14+5+1=20。文档面:docs/praxis-tool-table.md(T16 收口)。
 
 钉住四件事:
-1. 默认表恰好 14 个 builtin(集合),MCP 动态工具不进入(只经 extra_tools);
+1. 基础表恰好 14 个 builtin(集合),MCP 动态工具不进入(只经 extra_tools);
 2. full 模式直接发布 Web 工具，auto 模式提供发现入口(不触网),
    证明默认装配把 web 工具真的交给了模型;
 3. renderer 探针是 monkeypatch 接缝:False ⇒ 纯文本面(无 EXECUTE_PROCESS),
@@ -66,8 +65,8 @@ def _resp(content: str) -> ModelResponse:
     )
 
 
-def test_default_table_has_exactly_fourteen_builtins(workspace: Path) -> None:
-    session = open_session(workspace, ScriptedAdapter([]))
+def test_base_table_has_exactly_fourteen_builtins(workspace: Path) -> None:
+    session = open_session(workspace, ScriptedAdapter([]), enable_subagents=False)
     try:
         names = set(session._tools)  # noqa: SLF001 — 装配契约:集合可断言
         assert names == _EXPECTED_BUILTINS
@@ -80,7 +79,7 @@ def test_default_table_has_exactly_fourteen_builtins(workspace: Path) -> None:
 def test_child_rebuild_builtin_name_set_matches_default_table(workspace: Path) -> None:
     """R-T8-1 drift 钉:子工具重构 builtin 名集必须与实际默认表逐字一致——
     未来新增 builtin 漏改该集合 ⇒ 子静默保留父根绑实例(R-T8-1 复现)。"""
-    session = open_session(workspace, ScriptedAdapter([]))
+    session = open_session(workspace, ScriptedAdapter([]), enable_subagents=False)
     try:
         names = set(session._tools)  # noqa: SLF001 — 装配契约:集合可断言
         assert composition._BUILTIN_TOOL_NAMES == names  # noqa: SLF001 — drift 钉
@@ -97,10 +96,9 @@ _AGENT_FIVE = {
 }
 
 
-def test_enable_subagents_adds_exactly_five_to_default_table(workspace: Path) -> None:
-    """T6 口径:默认 14+0;开关后 14+5=19,且五件真的交给模型(wire tools)。"""
+def test_default_session_publishes_agent_tools_and_instructions(workspace: Path) -> None:
     adapter = ScriptedAdapter([_resp("done")])
-    session = open_session(workspace, adapter, enable_subagents=True)
+    session = open_session(workspace, adapter)
     try:
         names = set(session._tools)  # noqa: SLF001 — 装配契约:集合可断言
         assert names == _EXPECTED_BUILTINS | _AGENT_FIVE
@@ -110,13 +108,14 @@ def test_enable_subagents_adds_exactly_five_to_default_table(workspace: Path) ->
         assert adapter.last_request is not None
         wire_names = {tool.name for tool in adapter.last_request.tools}
         assert _AGENT_FIVE <= wire_names
+        assert "spawn_subagent" in adapter.last_request.messages[0].content
     finally:
         session.close()
 
 
 def test_enable_memory_adds_read_memory_to_default_table(workspace: Path) -> None:
     """T13/T16 口径:enable_memory=True 后 14+1=15(read_memory 表尾追加)。"""
-    session = open_session(workspace, ScriptedAdapter([]), enable_memory=True)
+    session = open_session(workspace, ScriptedAdapter([]), enable_memory=True, enable_subagents=False)
     try:
         names = set(session._tools)  # noqa: SLF001 — 装配契约:集合可断言
         assert names == _EXPECTED_BUILTINS | {"read_memory"}
@@ -154,6 +153,7 @@ def test_scripted_turn_offers_web_tools_without_network(workspace: Path, mode: s
         else:
             assert "discover_tools" in wire_names
             assert wire_names.isdisjoint({"web_fetch", "web_search", "inspect_data_file"})
+        assert _AGENT_FIVE <= wire_names
         assert {"invoke_skill", "materialize_skill_asset"} <= wire_names
         assert not any(name.startswith("mcp__") for name in wire_names)
     finally:
@@ -264,7 +264,7 @@ def test_base_session_does_not_import_browser_driver(
     monkeypatch.setattr(importlib, "import_module", reject_browser_import)
     session = open_session(workspace, ScriptedAdapter([]))
     try:
-        assert len(session.tools) == 14
+        assert len(session.tools) == 19
         assert ToolEffect.EXECUTE_PROCESS not in session.tools["web_fetch"].static_effects
     finally:
         session.close()

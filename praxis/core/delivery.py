@@ -101,6 +101,12 @@ def review_coverage(items: Sequence[Item]) -> Literal["exact", "partial", "unkno
         raw = metadata.get("file_changes")
         edits = tuple(file_changes(metadata))
         has_evidence |= bool(edits)
+        if dispatch.payload.get("tool_name") in (APPLY_BUNDLE_TOOL, "integrate_child_workspace"):
+            # Links have no regular-file evidence. Never silently drop a
+            # member of a mixed selection from the proposed Git tree.
+            applied = metadata.get("applied", ())
+            if not isinstance(applied, tuple) or len(applied) != len(edits):
+                continue
         if (
             result.payload.get("status") == ResultStatus.OK and isinstance(raw, tuple)
             and metadata.get("coverage") in (None, "exact")

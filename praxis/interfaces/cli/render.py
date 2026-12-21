@@ -46,6 +46,12 @@ def _dispatch(item: Item) -> str:
         return f"user: {_preview(_str_field(payload, 'text'))}"
     if kind == ItemKind.STEERING:
         return f"steer: {_preview(_str_field(payload, 'text'))}"
+    if kind in (ItemKind.CHILD_ALLOCATION, ItemKind.CHILD_RESULT):
+        state = "allocated" if kind == ItemKind.CHILD_ALLOCATION else _str_field(payload, "status", "?")
+        return (
+            f"subagent {_str_field(payload, 'child_thread_id')} [{state}] "
+            f"mode={_str_field(payload, 'workspace_mode')} turn={_str_field(payload, 'child_root_turn_id')}"
+        )
     if kind == ItemKind.MODEL_RESPONSE:
         return _render_model_response(payload)
     if kind in (ItemKind.MODEL_BUDGET_CLAIM, ItemKind.MODEL_BUDGET_DISPATCH, ItemKind.MODEL_BUDGET_SETTLED):
@@ -56,6 +62,17 @@ def _dispatch(item: Item) -> str:
             f"digest={_short_digest(payload)}"
         )
     if kind == ItemKind.TOOL_RESULT:
+        meta = payload.get("metadata")
+        if (payload.get("tool_name") == "integrate_child_workspace" and isinstance(meta, Mapping)
+                and meta.get("action") == "inspect" and isinstance(meta.get("bundle_id"), str)
+                and isinstance(paths := meta.get("paths"), tuple)
+                and isinstance(conflicts := meta.get("parent_conflicts"), tuple)):
+            return (
+                f"tool_result integrate_child_workspace call={_str_field(payload, 'call_id')} "
+                f"[{_str_field(payload, 'status', '?')}] inspect {_str_field(meta, 'child_thread_id')} "
+                f"bundle={meta['bundle_id']} paths={len(paths)} "
+                f"parent_conflicts={len(conflicts)}"
+            )
         return (
             f"tool_result {_str_field(payload, 'tool_name')} call={_str_field(payload, 'call_id')} "
             f"[{_str_field(payload, 'status', '?')}] {_preview(_result_text(payload))}"

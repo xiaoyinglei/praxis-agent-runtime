@@ -21,7 +21,13 @@ from types import MappingProxyType
 from typing import Any, Literal, Protocol, cast
 from uuid import uuid4
 
-from praxis.core.agents import ChildSessionFactory, cancel_turn, cascade_for_tx, children_summary
+from praxis.core.agents import (
+    ChildSessionFactory,
+    cancel_turn,
+    cascade_for_tx,
+    children_summary,
+    wait_for_child_activity,
+)
 from praxis.core.approval_review import (
     ApprovalReviewer,
     ApprovalReviewRequest,
@@ -326,6 +332,7 @@ class Session:
         budget: Limits = UNLIMITED,
         unit_costs: CostMicros | None = None,
         child_session_factory: ChildSessionFactory | None = None,
+        worker_state: Callable[[Connection, str], tuple[int, int]] | None = None,
         persist_always: bool = True,
         memory: MemoryDriver | None = None,
         enable_memory: bool = False,
@@ -405,6 +412,7 @@ class Session:
         # 阶段4 T5:子 Session 工厂(composition 注入,内部仍调 build_session——
         # Session 构造唯一点不破)。None = 未装配(单测直构路径),spawn 明确拒绝。
         self._child_session_factory = child_session_factory
+        self._worker_state = worker_state
         self._child_workspace_mode = child_workspace_mode
         # 阶段4 T6(㉖):read_only 子共享父工作区——always 落盘会写父
         # permissions.json(泄漏)。composition 对 read_only 子置 False:
@@ -554,6 +562,29 @@ class Session:
         """
         try:
             await self._close_runtime()
+        finally:
+            self._store.close()
+
+    async def close_foreground(self, result: TurnResult, *, timeout: float = 60.0) -> TurnResult:
+        """Close a one-shot client without immediately abandoning workers at an approval.
+
+        No parent lock or approval is held while children finish. Refresh the
+        roster after teardown so the operator can see any interrupted workers.
+        """
+        try:
+            try:
+                if result.status == TurnStatus.PAUSED and result.reason == "approval_required":
+                    loop = asyncio.get_running_loop()
+                    deadline = loop.time() + min(60.0, timeout)
+                    while (remaining := deadline - loop.time()) > 0:
+                        children = await wait_for_child_activity(
+                            self._store, self._thread_id, result.turn_id, timeout=remaining,
+                        )
+                        if not any(child.state == "running" for child in children):
+                            break
+            finally:
+                await self._close_runtime()
+            return replace(result, children_summary=children_summary(self._store, self._thread_id, result.turn_id))
         finally:
             self._store.close()
 
@@ -1014,13 +1045,13 @@ class Session:
             return False
         requirements = completion_from_binding(turn.binding)
         requires_children = requirements is not None and requirements.integrate_write_children
-        configured_children = self._completion_policy is not None and self._completion_policy.integrate_write_children
+        recorded_children = turn.binding.get("enable_subagents")
         return (
             (turn.binding.get("enable_delivery") is True) != self._delivery_enabled
             or turn.binding.get("tool_mode", "full") != self._tool_mode
             or (turn.binding.get("enable_memory") is True) != self._memory_enabled
             or requires_children and "integrate_child_workspace" not in self._tools
-            or configured_children and not requires_children
+            or isinstance(recorded_children, bool) and recorded_children != ("spawn_subagent" in self._tools)
         )
 
     async def submit_owned(
@@ -1089,6 +1120,7 @@ class Session:
         if self._memory_enabled:
             binding["enable_memory"] = True
         binding["tool_mode"] = self._tool_mode
+        binding["enable_subagents"] = "spawn_subagent" in self._tools
         if self._delivery_enabled:
             binding["enable_delivery"] = True
         if self._completion_policy is not None:
@@ -2333,6 +2365,8 @@ class Session:
             workspace=self._workspace,
             system_prompt=system_prompt,
             use_agent_instructions=self._system_prompt is None,
+            worker_state=self._worker_state,
+            worker_mode=self._child_workspace_mode,
             model_settings=ModelSettings(reasoning_effort=(
                 effort if effort in REASONING_EFFORTS else None
             )),
@@ -2401,7 +2435,7 @@ class Session:
             result = replace(result, children_summary=summary)
         if result.status == TurnStatus.PAUSED and result.reason in RESOLUTION_PAUSES:
             result = replace(result, pending_resolutions=self.result(turn_id).pending_resolutions)
-        if completion_policy is not None or operator == VERIFY_CHANGES_TOOL:
+        if completion_policy is not None or operator == VERIFY_CHANGES_TOOL or summary:
             result = with_verification(result, turn, self._store.read_turn_items(turn_id))
         # A hosted root can enqueue; the resident host owns its consumer.
         if self._memory_enabled and operator is None and result.status in (

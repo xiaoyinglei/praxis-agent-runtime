@@ -10,7 +10,7 @@ from typing import Literal
 
 from praxis.core.approvals import pending_approval_summaries
 from praxis.core.compensation import unknown_tool_results
-from praxis.core.completion import verification_outcome
+from praxis.core.completion import verification_outcome, workspace_mutated
 from praxis.core.context import operator_tool_result, tool_result_text
 from praxis.core.delivery import dispatch_results
 from praxis.core.resolutions import RESOLUTION_PAUSES, PendingResolution, pending_resolutions
@@ -124,6 +124,30 @@ def _operator_verification(result: TurnResult, items: Sequence[Item]) -> TurnRes
     return replace(result, verification="unknown")
 
 
+def _voluntary_check(result: TurnResult, items: Sequence[Item]) -> TurnResult:
+    """Report the last live check of this Turn, without imposing a completion requirement."""
+    if result.status != TurnStatus.COMPLETED:
+        return result
+    for call, receipt, facts in reversed(tuple(dispatch_results(items))):
+        if workspace_mutated(call, facts):
+            break
+        if call.payload.get("tool_name") != VERIFY_CHANGES_TOOL:
+            continue
+        args = call.payload.get("arguments")
+        if not isinstance(args, Mapping) or args.get("current") is not True:
+            continue
+        check, tree = args.get("check"), facts.get("tree")
+        if (not isinstance(check, str) or not isinstance(tree, str) or not tree or facts.get("selector") != "current"
+                or facts.get("source_turn_id") != result.turn_id):
+            return replace(result, verification="unknown")
+        outcome = verification_outcome(receipt, facts, check)
+        if outcome == "unknown":
+            return replace(result, verification="unknown")
+        return replace(result, verification=outcome, verification_checks=(check,),
+                       verification_version=f"workspace:{tree}", verification_proof_ids=(receipt.item_id,))
+    return result
+
+
 def with_verification(result: TurnResult, turn: Turn, items: Sequence[Item]) -> TurnResult:
     """Read the recorded verdict for this response. Never run checks when reading status."""
     if turn.binding.get("operator_tool") == VERIFY_CHANGES_TOOL:
@@ -133,6 +157,8 @@ def with_verification(result: TurnResult, turn: Turn, items: Sequence[Item]) -> 
     except ValueError:
         # A reader can still show the original Turn for an unsupported policy version.
         return replace(result, verification="unknown")
+    if policy is None and result.children_summary:
+        return _voluntary_check(result, items)
     if policy is None or not (policy.local_checks or policy.ci):
         return result
     ci = policy.ci.checks if policy.ci else ()

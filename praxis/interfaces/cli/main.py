@@ -488,6 +488,20 @@ def _echo_resolutions(result: TurnResult) -> None:
             typer.echo(f"    --resolve {item.resolution_id}={action}")
 
 
+def _echo_children(result: TurnResult) -> None:
+    for child in result.children_summary:
+        line = f"  subagent {child.child_thread_id} turn={child.child_root_turn_id} state={child.state}"
+        if child.integration:
+            line += f" integration={child.integration}"
+        if child.state in ("paused", "interrupted"):
+            line += " (inspect this child with agent status before resuming it separately)"
+        elif child.state in ("failed", "cancelled"):
+            line += " (child did not complete)"
+        elif child.state == "done" and child.integration in ("partial", "unreviewed", "reviewed"):
+            line += " (full application unconfirmed; check remaining changes and manual merges)"
+        typer.echo(line)
+
+
 def _report_turn(result: TurnResult) -> int:
     """turn 终态 → 打印 + 统一退出码:0 完成 / 1 失败或取消 / 2 暂停待输入。
 
@@ -495,6 +509,7 @@ def _report_turn(result: TurnResult) -> int:
     的事实,不是 turn 结局的一部分,绝不改变退出码。
     """
     _echo_notices(result.notices)
+    _echo_children(result)
     echo_verification(result)
     status = result.status
     if status is TurnStatus.COMPLETED:
@@ -639,11 +654,22 @@ def _open_mcp_session(
     )
 
 
+async def _close_foreground[T](session: Session, result: T) -> T:
+    if isinstance(result, TurnResult) and any(c.state == "running" for c in result.children_summary):
+        if result.reason == "approval_required":
+            typer.echo(f"turn {result.turn_id} pending approval, waiting up to 60s for active subagents", err=True)
+        return cast(T, await session.close_foreground(result))
+    await session.aclose()
+    return result
+
+
 async def _close_after[T](session: Session, action: Awaitable[T]) -> T:
     try:
-        return await action
-    finally:
+        result = await action
+    except BaseException:
         await session.aclose()
+        raise
+    return await _close_foreground(session, result)
 
 
 # ---------------------------------------------------------------------------
@@ -775,7 +801,7 @@ async def _run_with_mcp(
             return EXIT_FAILED
     finally:
         if session is not None:
-            await session.aclose()
+            result = await _close_foreground(session, result)
         else:
             await bundle.aclose()
     if result is None or session is None:
@@ -1029,7 +1055,7 @@ async def _resume_with_mcp(
             return EXIT_FAILED
     finally:
         if session is not None:
-            await session.aclose()
+            result = await _close_foreground(session, result)
         else:
             await bundle.aclose()
     if result is None or session is None:
@@ -1356,6 +1382,7 @@ def status(
         typer.echo(f"turn {turn.turn_id}")
         typer.echo(f"  thread:  {turn.thread_id}")
         typer.echo(f"  status:  {turn.status}")
+        _echo_children(result)
         echo_verification(result)
         if result.verification == "passed":
             comparison = result.workspace_matches_verification

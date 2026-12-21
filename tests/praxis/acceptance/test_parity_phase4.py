@@ -243,6 +243,9 @@ def _usage_payload(input_tokens: int, output_tokens: int = 0) -> dict[str, Any]:
     return {"usage": {"input_tokens": input_tokens, "output_tokens": output_tokens}}
 
 
+_DEFAULT_CHILD_GRANT = Limits(tokens=500)
+
+
 def _seed_child(
     store: Store,
     *,
@@ -250,7 +253,7 @@ def _seed_child(
     parent_turn: str = "pt",
     child_thread: str = "c",
     child_turn: str = "ct",
-    grant: Limits = Limits(tokens=500),
+    grant: Limits = _DEFAULT_CHILD_GRANT,
     child_usage: int = 0,
     child_status: str | None = None,
 ) -> None:
@@ -814,8 +817,8 @@ def test_no_task_sync_shell(workspace: Path) -> None:
         asyncio.run(session.aclose())
     default = open_session(workspace, ScriptedAdapter([]), thread_id="t2")
     try:
-        assert not AGENT_TOOL_NAMES & set(default.tools)  # 开关默认关=零扰动
-        assert len(default.tools) == 14
+        assert AGENT_TOOL_NAMES <= set(default.tools)
+        assert len(default.tools) == 19
     finally:
         asyncio.run(default.aclose())
 

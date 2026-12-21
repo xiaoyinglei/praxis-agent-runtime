@@ -20,7 +20,9 @@ from sqlite3 import Connection
 from typing import TYPE_CHECKING
 
 from praxis.protocol.events import TurnStatusChanged
-from praxis.store.log import Store
+from praxis.protocol.items import ItemKind
+from praxis.protocol.json import JsonValue
+from praxis.store.log import ItemEntry, Store, append_items_tx, read_child_allocations_tx, read_thread_items_tx
 from praxis.store.turns import Turn, get_turn_tx, write_status_tx
 
 if TYPE_CHECKING:
@@ -89,6 +91,41 @@ class IllegalTransition(RuntimeError):  # noqa: N818 — design §5.2 name
 # ---------------------------------------------------------------------------
 
 
+def _notify_parent_tx(conn: Connection, child: Turn, reason: str) -> None:
+    """Record a blocked or final state atomically with its transition, including on resume."""
+    parent_id = child.binding.get("parent_turn_id")
+    if not isinstance(parent_id, str) or child.binding.get("memory_maintenance"):
+        return
+    parent = get_turn_tx(conn, parent_id)
+    if parent is None or not TRANSITIONS[TurnStatus(parent.status)]:
+        return
+    allocations = read_child_allocations_tx(conn, child.turn_id, child.thread_id)
+    if len(allocations) != 1:
+        return
+    allocation = allocations[0]
+    facts = allocation.payload
+    if (
+        allocation.thread_id != parent.thread_id or allocation.turn_id != parent_id
+        or facts.get("parent_turn_id") != parent_id or facts.get("source") == "memory"
+        or facts.get("child_thread_id") != child.thread_id or facts.get("child_root_turn_id") != child.turn_id
+    ):
+        return
+    payload: dict[str, JsonValue] = {
+        "allocation_id": facts.get("allocation_id"), "child_thread_id": child.thread_id,
+        "child_root_turn_id": child.turn_id, "workspace_mode": facts.get("workspace_mode"),
+        "workspace": facts.get("workspace"), "status": child.status, "reason": reason,
+    }
+    if child.status == TurnStatus.COMPLETED:
+        responses = read_thread_items_tx(
+            conn, child.thread_id, turn_id=child.turn_id, kinds=(ItemKind.MODEL_RESPONSE,), newest_first=True, limit=1,
+        )
+        answer = responses[0].payload.get("content") if responses else None
+        if isinstance(answer, str):
+            payload["conclusion"] = answer[:2048]
+            payload["truncated"] = len(answer) > 2048
+    append_items_tx(conn, parent.thread_id, parent_id, [ItemEntry(ItemKind.CHILD_RESULT, payload)])
+
+
 def transition(
     store: Store,
     bus: EventBus,
@@ -118,6 +155,8 @@ def transition(
         updated = write_status_tx(
             conn, old, to.value, reason=reason, approval_request_seq=request_seq, budget_dimension=budget_dimension,
         )
+        if to != TurnStatus.RUNNING:
+            _notify_parent_tx(conn, updated, reason)
         return old, updated
 
     old, updated = store.transact(_commit)

@@ -216,3 +216,33 @@ with WorkspaceWriteLock(child) as lock:
     assert not retired.exists()
     assert (child / "user-file").read_bytes() == b"new owner"
     assert os.fsencode(child) not in _git(repo, "worktree", "list", "--porcelain", "-z")
+
+
+def test_inspect_uses_allocation_base_after_child_commit_and_parent_advance(
+    parent: tuple[Path, Path, GitWorktreeProvisioner],
+) -> None:
+    repo, database, provisioner = parent
+    with provisioner.prepare_for_allocation(
+        repo, "child", parent_db=database, child_root_turn_id="turn", allocation_id="allocation",
+    ) as child:
+        base = _git(child, "rev-parse", "HEAD").decode().strip()
+    (child / "document").write_bytes(b"committed edit")
+    (child / "new").write_bytes(b"created")
+    _git(child, "add", "document", "new")
+    _git(child, "-c", "user.name=Test", "-c", "user.email=t@example.invalid", "commit", "-qm", "child")
+    (child / "draft").write_bytes(b"uncommitted edit")
+    (repo / "document").write_bytes(b"parent edit")
+    _git(repo, "-c", "user.name=Test", "-c", "user.email=t@example.invalid", "commit", "-qam", "parent")
+
+    reopened = GitWorktreeProvisioner(child_env)
+    inspection = reopened.inspect(child)
+    assert inspection.paths == ("document", "draft", "new")
+    assert inspection.base_commit == base
+    assert "uncommitted edit" in inspection.diff_preview
+    assert "committed edit" in inspection.diff_preview
+    assert inspection.bundle is not None
+    result = reopened.apply(repo, inspection.bundle, preimages=inspection.preimages)
+    assert result.conflicts == ["document"] and not result.applied
+    assert (repo / "document").read_bytes() == b"parent edit"
+    assert not (repo / "new").exists() and not (repo / "draft").exists()
+    assert (child / "document").read_bytes() == b"committed edit"

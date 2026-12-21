@@ -185,7 +185,9 @@ def test_spawn_holds_child_lock_when_running_is_inserted(tmp_path: Path, monkeyp
             child = await manager.spawn(
                 "maintenance", source="memory", parent_turn_id="anchor", maintenance_purpose="test"
             )
-            assert (await manager.wait(child.child_thread_id)).state == "done"
+            with pytest.raises(ValueError, match="unknown child thread"):
+                await manager.wait(child.child_thread_id)
+            assert (await manager.wait(child.child_thread_id, maintenance_anchor="anchor")).state == "done"
             assert observed == [(tmp_path.resolve(), child.child_thread_id)]
             with thread_execution_lock(child.workspace, child.child_thread_id):
                 pass
@@ -320,7 +322,7 @@ def test_spawn_releases_ownership_if_driver_never_starts(
                     await manager.spawn("maintenance", **options)
             else:
                 handle = await manager.spawn("maintenance", **options)
-                await manager.wait(handle.child_thread_id)
+                await manager.wait(handle.child_thread_id, maintenance_anchor="anchor")
                 await asyncio.sleep(0)  # callback must release the abandoned claim
             (child,) = children
             with pytest.raises(RuntimeError, match="store closed"):
@@ -480,6 +482,7 @@ def test_sdk_cannot_stamp_unverified_child_mode(tmp_path: Path) -> None:
 
 def test_submit_checks_admission_with_bounded_work(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     import json
+
     from praxis.interfaces.sdk import ModelResponse, Usage
 
     adapter = ScriptedAdapter([ModelResponse("done", (), Usage(1, 1), "stop")])

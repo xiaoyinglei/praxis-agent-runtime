@@ -93,6 +93,8 @@ class ChildStatus:
     steps_used: int
     cost_used: int
     workspace: str
+    reason: str = ""
+    child_root_turn_id: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -102,6 +104,7 @@ class ChildSummary:
     child_thread_id: str
     child_root_turn_id: str
     state: ChildStateLabel
+    integration: str | None = None
 
 
 class SubagentSurface(Protocol):
@@ -124,6 +127,8 @@ class SubagentSurface(Protocol):
     ) -> ChildHandle: ...
 
     async def wait(self, child_thread_id: str, *, timeout: float = 10.0) -> ChildStatus: ...
+
+    async def wait_any(self, *, timeout: float = 10.0) -> tuple[ChildSummary, ...]: ...
 
     async def send(self, child_thread_id: str, message: str) -> None: ...
 

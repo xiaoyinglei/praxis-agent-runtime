@@ -39,6 +39,7 @@ from praxis.adapters.sandbox.base import probe_backend
 from praxis.core.statemachine import TurnStatus
 from praxis.interfaces.sdk import ScriptedAdapter, open_session
 from praxis.process_identity import in_process_group
+from praxis.protocol.completion import CompletionPolicy
 from praxis.protocol.floor import command_jobs_dir
 from praxis.protocol.items import Item, ItemKind
 from praxis.protocol.json import JsonValue
@@ -143,6 +144,15 @@ class _Router:
             ):
                 args = json.loads(event.arguments_fragment)
                 args["child_thread_id"] = self._child_id(str(args["child_thread_id"]))
+                if args.get("bundle_id") == "INSPECTED":
+                    args["bundle_id"] = next(
+                        item.payload["metadata"]["bundle_id"]
+                        for item in reversed(self._holder[0].store.read_items(self._thread))
+                        if item.kind == ItemKind.TOOL_RESULT
+                        and item.payload.get("tool_name") == "integrate_child_workspace"
+                        and item.payload["metadata"].get("child_thread_id") == args["child_thread_id"]
+                        and item.payload["metadata"].get("action") == "inspect"
+                    )
                 event = replace(event, arguments_fragment=json.dumps(args))
             yield event
 
@@ -150,10 +160,60 @@ class _Router:
         return assemble_model_events(await collect_events(self.stream(req)))
 
 
+def test_child_finishing_during_parent_answer_is_delivered_without_wait(repo: Path) -> None:
+    async def scenario() -> None:
+        holder: list[Any] = []
+        release = asyncio.Event()
+        requests: list[WireRequest] = []
+
+        class RacingRouter(_Router):
+            async def stream(self, req: WireRequest) -> AsyncIterator[ModelEvent]:
+                if self._pick(req.messages) is self._default:
+                    requests.append(req)
+                    if len(requests) == 2:
+                        # The parent sent a final request before the child answered.
+                        release.set()
+                        child, = _allocations(holder[0])
+                        async with asyncio.timeout(5):
+                            while get_turn(holder[0].store, child["child_root_turn_id"]).status != "completed":
+                                await asyncio.sleep(0.01)
+                else:
+                    await release.wait()
+                async for event in super().stream(req):
+                    yield event
+
+        router = RacingRouter(
+            [_spawn("spawn", "[worker]"), _resp("stale answer"), _resp("saw child"), _resp("new task")],
+            holder, {"[worker]": [_resp("CHILD_REPORT" + "x" * 3000)]},
+        )
+        session = open_session(repo, router, thread_id="parent", enable_subagents=True)
+        holder.append(session)
+        try:
+            result = await session.submit("Delegate a check")
+            assert result.status is TurnStatus.COMPLETED and result.output == "saw child"
+            notices = [i for i in session.items() if i.kind == ItemKind.CHILD_RESULT]
+            notice, = notices
+            assert notice.turn_id == result.turn_id
+            assert notice.payload["truncated"] is True
+            assert notice.payload["workspace"] == _allocations(session)[0]["workspace"]
+            assert not any(i.kind == ItemKind.STEERING for i in session.items())
+            feedback, = [i for i in session.items() if i.kind == ItemKind.COMPLETION_FEEDBACK]
+            assert feedback.payload["reason"] == "child_result"
+            assert not any("CHILD_REPORT" in msg.content for msg in requests[1].messages)
+            delivered, = [msg for msg in requests[2].messages if "CHILD_REPORT" in msg.content]
+            assert "Subagent result" in delivered.content and "approval" in delivered.content
+            assert (await session.submit("Unrelated question")).output == "new task"
+            assert not any("CHILD_REPORT" in msg.content for msg in requests[3].messages)
+        finally:
+            await session.aclose()
+
+    asyncio.run(scenario())
+
+
 def _barrier_tool(barrier: asyncio.Barrier, arrivals: list[str]) -> Tool:
     """child_barrier 纯编排测试缝:只等 barrier 并记录到达,零写入。
 
-    与 asyncio.Barrier(2) 一起钉双子在生产编辑前同时在飞(并行承重);
+    与 asyncio.Barrier 一起钉双子在生产编辑前同时在飞(并行承重);
     编辑本身由子的真 write/bash 工具完成(R-T8-1)。
     """
 
@@ -200,7 +260,10 @@ def _wait(call_id: str, n: int) -> ModelResponse:
 def _integrate(call_id: str, n: int, action: str = "apply") -> ModelResponse:
     return _resp(
         "",
-        ((call_id, "integrate_child_workspace", {"child_thread_id": f"PLACEHOLDER-{n}", "action": action}),),
+        ((call_id, "integrate_child_workspace", {
+            "child_thread_id": f"PLACEHOLDER-{n}", "action": action,
+            **({"bundle_id": "INSPECTED"} if action == "apply" else {}),
+        }),),
     )
 
 
@@ -266,7 +329,7 @@ def _second_child_edit(editor: str, path: str) -> ModelResponse:
 
 def test_two_write_children_parallel_adjacent_files_both_integrate(repo: Path, second_child_editor: str) -> None:
     async def scenario() -> None:
-        barrier = asyncio.Barrier(2)
+        barrier = asyncio.Barrier(3)
         arrivals: list[str] = []
         marked = {
             "[child-a]": [
@@ -285,8 +348,12 @@ def test_two_write_children_parallel_adjacent_files_both_integrate(repo: Path, s
         frames = [
             _spawn("s1", "[child-a]"),
             _spawn("s2", "[child-b]"),
+            _resp("", (("parent-write", "write", {"path": "parent.txt", "content": "main work"}),)),
+            _resp("", (("parent-ready", "child_barrier", {}),)),
             _wait("w1", 1),
             _wait("w2", 2),
+            _integrate("preview-a", 1, "inspect"),
+            _integrate("preview-b", 2, "inspect"),
             _integrate("ia", 1),
             _integrate("ib", 2),
             _resp("parent done"),
@@ -297,8 +364,9 @@ def test_two_write_children_parallel_adjacent_files_both_integrate(repo: Path, s
             result = await _approve(session, result)
             result = await _approve(session, result)
             assert result.status is TurnStatus.COMPLETED
-            # 并行承重:两个子的 barrier 曾同时在飞(双侧到达),编辑是真工具。
-            assert len(arrivals) == 2
+            assert len(set(arrivals)) == 3 and str(repo.resolve()) in arrivals
+            assert (repo / "parent.txt").read_text() == "main work"
+            assert [c.integration for c in result.children_summary] == ["applied", "applied"]
             allocations = _allocations(session)
             assert len(allocations) == 2
             assert all(a["workspace_mode"] == "write" for a in allocations)
@@ -306,12 +374,130 @@ def test_two_write_children_parallel_adjacent_files_both_integrate(repo: Path, s
                 turn = get_turn(session.store, str(allocation["child_root_turn_id"]))
                 assert turn is not None and turn.status == "completed"
             assert [c.state for c in result.children_summary] == ["done", "done"]
-            payloads = _integrate_payloads(session, result.turn_id)
+            preview_a, preview_b, *payloads = _integrate_payloads(session, result.turn_id)
+            assert preview_a["status"] == preview_b["status"] == "ok"
             assert [p["status"] for p in payloads] == ["ok", "ok"]
             assert payloads[0]["metadata"]["applied"] == ("a.txt",)
             assert payloads[1]["metadata"]["applied"] == ("b.txt",)
             assert (repo / "a.txt").read_text(encoding="utf-8") == "child-a\n"
             assert (repo / "b.txt").read_text(encoding="utf-8") == "child-b\n"
+        finally:
+            await session.aclose()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.skipif(not probe_backend().available, reason="requires native verification sandbox")
+@pytest.mark.parametrize("edit_after_check", [False, True])
+def test_default_check_does_not_certify_unreviewed_work_or_later_edits(repo: Path, edit_after_check: bool) -> None:
+    async def scenario() -> None:
+        config = repo / ".praxis" / "delivery_checks.json"
+        config.parent.mkdir(exist_ok=True)
+        config.write_text(json.dumps({"checks": {"combined": {"command": "test -s a.txt"}}}))
+        frames = [
+            _spawn("spawn", "[worker]"), _wait("wait", 1),
+            _resp("", (("check", "verify_changes", {"check": "combined", "current": True}),)),
+        ]
+        if edit_after_check:
+            frames += [_resp("", (("edit", "write", {"path": "extra.txt", "content": "new"}),))]
+        frames.append(_resp("not integrated"))
+        holder: list[Any] = []
+        marked = {"[worker]": [
+            _resp("", (("write", "write", {"path": "candidate.txt", "content": "isolated"}),)),
+            _resp("candidate ready"),
+        ]}
+        session = open_session(repo, _Router(frames, holder, marked), thread_id="parent")
+        holder.append(session)
+        try:
+            pending = await session.submit("Check the current tree and keep the candidate separate")
+            assert [a.call_id for a in pending.pending_approvals] == ["check"]
+            result = await _approve(session, pending)
+            assert result.status is TurnStatus.COMPLETED
+            assert result.children_summary[0].integration == "unreviewed"
+            assert not (repo / "candidate.txt").exists()
+            assert (Path(str(_allocations(session)[0]["workspace"])) / "candidate.txt").read_text() == "isolated"
+            if edit_after_check:
+                assert (repo / "extra.txt").exists()
+                assert result.verification == "not_requested" and not result.verification_proof_ids
+            else:
+                assert result.verification == "passed" and len(result.verification_proof_ids) == 1
+                assert session.result(result.turn_id, compare_workspace=True).workspace_matches_verification
+                (repo / "a.txt").write_text("changed outside the session")
+                assert session.result(result.turn_id, compare_workspace=True).workspace_matches_verification is False
+        finally:
+            await session.aclose()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.skipif(not probe_backend().available, reason="requires native verification sandbox")
+def test_delivery_requires_verification_after_last_child_apply(repo: Path) -> None:
+    async def scenario() -> None:
+        def apply(n: int) -> ModelResponse:
+            return _resp("", ((f"apply{n}", "integrate_child_workspace", {
+                "child_thread_id": f"PLACEHOLDER-{n}", "action": "apply", "bundle_id": "INSPECTED",
+            }),))
+
+        def verify(n: int) -> ModelResponse:
+            return _resp("", ((f"check{n}", "verify_changes", {"check": "combined", "current": True}),))
+
+        marked = {
+            f"[worker-{n}]": [
+                _resp("", ((f"read{n}", "read", {"path": path}),)),
+                _resp("", ((f"edit{n}", "write", {"path": path, "content": f"worker {n}\n"}),)),
+                _resp("done"),
+            ] for n, path in enumerate(("a.txt", "b.txt"), start=1)
+        }
+        frames = [
+            _spawn("s1", "[worker-1]"), _spawn("s2", "[worker-2]"), _wait("w1", 1), _wait("w2", 2),
+            _integrate("inspect1", 1, "inspect"), apply(1), verify(1),
+            _integrate("inspect2", 2, "inspect"), apply(2), _resp("premature"),
+            _integrate("cleanup", 1, "discard"), verify(2), _resp("verified"),
+        ]
+        holder: list[Any] = []
+        session = open_session(
+            repo, _Router(frames, holder, marked), thread_id="parent",
+            completion_policy=CompletionPolicy(integrate_write_children=True, local_checks=("combined",)),
+        )
+        holder.append(session)
+        try:
+            config = repo / ".praxis" / "delivery_checks.json"
+            config.write_text(json.dumps({"checks": {"combined": {"command": (
+                'test "$(cat a.txt)" = "worker 1" && test -s b.txt && cat a.txt b.txt'
+            )}}}))
+            result = await session.submit("Integrate both independent edits")
+            for call in ("apply1", "check1", "apply2", "cleanup", "check2"):
+                assert [a.call_id for a in result.pending_approvals] == [call], result
+                result = await _approve(session, result)
+            items = session.store.read_turn_items(result.turn_id)
+            feedback, = [i for i in items if i.kind == ItemKind.COMPLETION_FEEDBACK]
+            assert "local_check_required (combined)" in feedback.payload["text"]
+            assert "child_disposition_required" not in feedback.payload["text"]
+            first, last = [i for i in items if i.kind == ItemKind.TOOL_RESULT
+                           and i.payload["tool_name"] == "verify_changes"]
+            assert first.payload["status"] == last.payload["status"] == "ok"
+            assert first.payload["metadata"]["version"] != last.payload["metadata"]["version"]
+            assert result.status is TurnStatus.COMPLETED and result.verification == "passed"
+            assert result.verification_proof_ids == (last.item_id,)
+            candidate = next(i for i in reversed(items) if i.kind == ItemKind.COMPLETION_CANDIDATE)
+            # Cleaning up worker 1 must not erase evidence that it was inspected and applied.
+            integration = [i.item_id for i in items if i.kind == ItemKind.TOOL_RESULT
+                           and i.payload["tool_name"] == "integrate_child_workspace"]
+            assert len(integration) == 5
+            assert set(candidate.payload["proof_ids"]) == {last.item_id, *integration}
+            assert (repo / "a.txt").read_text() == "worker 1\n"
+            assert (repo / "b.txt").read_text() == "worker 2\n"
+            assert not Path(str(_allocations(session)[0]["workspace"])).exists()
+            preview = await session.commit_preview(result.turn_id, "praxis/combined", "Both edits")
+            assert preview.changed_paths == ("a.txt", "b.txt") and preview.tree
+            check = await session.verify_changes("combined", preview_id=preview.preview_id)
+            assert (await _approve(session, check)).verification == "passed"
+            pending = await session.commit("Both edits", "praxis/combined", expected_preview_id=preview.preview_id)
+            assert pending.reason == "approval_required"
+            assert (await _approve(session, pending)).status is TurnStatus.COMPLETED
+            assert _git(repo, "rev-parse", "praxis/combined^{tree}").stdout.decode().strip() == preview.tree
+            assert _git(repo, "rev-parse", "HEAD").stdout.decode().strip() == preview.base_sha
+            assert _git(repo, "diff", "--cached", "--name-only").stdout == b""
         finally:
             await session.aclose()
 
@@ -346,6 +532,8 @@ def test_two_write_children_same_line_second_conflicts_bytes_preserved(repo: Pat
             _spawn("s2", "[child-b]"),
             _wait("w1", 1),
             _wait("w2", 2),
+            _integrate("preview-a", 1, "inspect"),
+            _integrate("preview-b", 2, "inspect"),
             _integrate("ia", 1),
             _integrate("ib", 2),
             _resp("parent done"),
@@ -357,7 +545,8 @@ def test_two_write_children_same_line_second_conflicts_bytes_preserved(repo: Pat
             result = await _approve(session, result)
             assert result.status is TurnStatus.COMPLETED
             assert len(arrivals) == 2
-            payloads = _integrate_payloads(session, result.turn_id)
+            preview_a, preview_b, *payloads = _integrate_payloads(session, result.turn_id)
+            assert preview_a["status"] == preview_b["status"] == "ok"
             assert payloads[0]["status"] == "ok"
             assert payloads[0]["metadata"]["applied"] == ("a.txt",)
             assert payloads[1]["status"] == "error"
@@ -479,13 +668,14 @@ def test_inspect_renderer_rejects_inconsistent_ancestor_without_writing_live_fil
 
 
 @pytest.mark.skipif(not probe_backend().available, reason="no sandbox backend")
-def test_discard_retains_a_terminal_child_workspace_with_a_writing_command(repo: Path) -> None:
+@pytest.mark.parametrize("action", ["apply", "discard"])
+def test_writing_command_blocks_consuming_a_terminal_child_workspace(repo: Path, action: str) -> None:
     async def scenario() -> None:
         frames = [
             _spawn("spawn", "[child-a]"),
             _wait("wait", 1),
             _integrate("inspect", 1, "inspect"),
-            _integrate("discard", 1, "discard"),
+            _integrate("consume", 1, action),
             _resp("parent done"),
         ]
         marked = {
@@ -500,9 +690,9 @@ def test_discard_retains_a_terminal_child_workspace_with_a_writing_command(repo:
         session = _open(repo, frames, marked, _barrier_tool(asyncio.Barrier(2), []))
         registration: tuple[int, int, str] | None = None
         try:
-            paused = await session.submit("Inspect and discard the child worktree")
+            paused = await session.submit("Inspect and consume the child worktree")
             assert paused.status is TurnStatus.PAUSED
-            assert [approval.call_id for approval in paused.pending_approvals] == ["discard"]
+            assert [approval.call_id for approval in paused.pending_approvals] == ["consume"]
             allocation, = _allocations(session)
             workspace = Path(str(allocation["workspace"]))
             child_items = session.store.read_turn_items(str(allocation["child_root_turn_id"]))
@@ -512,10 +702,11 @@ def test_discard_retains_a_terminal_child_workspace_with_a_writing_command(repo:
             registration = marker["anchor_pid"], marker["pgid"], marker["anchor_birth"]
             assert in_process_group(*registration)
             assert (workspace / "marker.txt").is_file()
-            result = await session.resume(paused.turn_id, approval={"discard": "allow"})
+            result = await session.resume(paused.turn_id, approval={"consume": "allow"})
             statuses = _integrate_payloads(session, result.turn_id)
             assert statuses[0]["status"] == "ok"
             assert statuses[1]["error_code"] == "child_still_active"
+            assert not (repo / "marker.txt").exists()
             assert (workspace / "marker.txt").is_file()
             assert in_process_group(*registration)
         finally:
@@ -557,6 +748,7 @@ def test_kill9_mid_integrate_apply_reconcile_chain(repo: Path, tmp_path: Path) -
         "parent": [
             _spec(_spawn("s1", "[kill-child]")),
             _spec(_wait("w1", 1)),
+            _spec(_integrate("review", 1, "inspect")),
             _spec(_integrate("ci1", 1)),
             _spec(_resp("parent done")),
         ],

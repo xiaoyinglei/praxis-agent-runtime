@@ -63,6 +63,10 @@ _UPDATE_INPUT_SCHEMA: dict[str, Any] = {
         },
         "explanation": {
             "type": "string",
+            "description": (
+                "Briefly explain ownership, independent work that can start now, "
+                "or a dependency that requires local execution."
+            ),
             "maxLength": MAX_PLAN_SUMMARY_CHARS,
         },
     },
@@ -163,7 +167,8 @@ def create_update_plan_tool() -> Tool:
             name="update_plan",
             description=(
                 "Update the current execution plan: record progress, "
-                "mark steps as completed, and set at most one step to in_progress. "
+                "mark steps as completed, and set at most one step to in_progress (the current focus). "
+                "Independent work can proceed in parallel. A plan does not launch workers. "
                 "Returns an advisory snapshot; ``revision`` is the step count of this "
                 "submission (recency judgement uses item seq, not revision)."
             ),

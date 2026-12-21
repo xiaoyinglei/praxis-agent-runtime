@@ -6,8 +6,8 @@
 responses.json = {"parent": [spec...], "child": [spec...]}。父剧本首帧
 spawn_subagent(task 含 ``[child]`` 标记);路由按标记把子 turn 的模型请求交给
 child 剧本。子首帧 child_hold(测试缝工具,轮询永不出现的 hold-marker,
-idempotent=False)→ 子持续 running(tool_call 已写)。父 spawn 后即收尾
-(COMPLETED),进程经长睡保持存活,子 driver 在同一事件循环里持续 running,
+idempotent=False)→ 子持续 running(tool_call 已写)。父回答已落库并等待子任务，
+父子 driver 在同一事件循环里持续 running,
 直到父测试 SIGKILL 整个进程(无任何用户态清理)。
 
 子身份(thread/turn)经 out_file JSON 报给父测试,供其定位子根 turn 续跑。
@@ -26,7 +26,6 @@ from typing import Any
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
 from praxis.adapters.models.scripted import ScriptedAdapter  # noqa: E402
-from praxis.core.statemachine import TurnStatus  # noqa: E402
 from praxis.interfaces.sdk import open_session  # noqa: E402
 from praxis.protocol.items import ItemKind  # noqa: E402
 from praxis.protocol.json import JsonValue  # noqa: E402
@@ -145,25 +144,23 @@ async def _amain(workspace: Path, scripts: Mapping[str, Any], thread_id: str, ou
         policy=PermissionPolicy(network=NetworkPolicy(decision="allow")),
     )
     try:
-        result = await session.submit("acceptance: kill -9 child resume identity rebuild")
-        if result.status is not TurnStatus.COMPLETED:
-            print(json.dumps({"stage": "submit", "status": result.status.value, "reason": result.reason}))
-            return 1
-        # 报子身份给父测试(从 allocation 事实折叠)。
-        child_thread_id = ""
-        child_root_turn_id = ""
-        for item in session.store.read_items(thread_id):
-            if item.kind == ItemKind.CHILD_ALLOCATION:
-                child_thread_id = str(item.payload.get("child_thread_id") or "")
-                child_root_turn_id = str(item.payload.get("child_root_turn_id") or "")
-        out_file.write_text(
-            json.dumps({"child_thread_id": child_thread_id, "child_root_turn_id": child_root_turn_id}),
-            encoding="utf-8",
-        )
-        # 保持进程存活:子 driver 在同一循环持续 running,直到被 SIGKILL。
-        await asyncio.sleep(60.0)
+        parent = asyncio.create_task(session.submit("acceptance: kill -9 child resume identity rebuild"))
+        while not parent.done():
+            items = session.store.read_items(thread_id)
+            allocation = next((i for i in items if i.kind == ItemKind.CHILD_ALLOCATION), None)
+            if allocation is not None and any(
+                i.kind == ItemKind.MODEL_RESPONSE and i.payload.get("content") == "parent done" for i in items
+            ):
+                identity = {k: allocation.payload[k] for k in ("child_thread_id", "child_root_turn_id")}
+                identity["parent_turn_id"] = allocation.turn_id
+                temporary = out_file.with_suffix(".tmp")
+                temporary.write_text(json.dumps(identity), encoding="utf-8")
+                temporary.replace(out_file)
+                break
+            await asyncio.sleep(0.01)
+        await parent
     finally:
-        session.close()
+        await session.aclose()
     return 1
 
 

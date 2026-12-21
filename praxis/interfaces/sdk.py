@@ -34,7 +34,8 @@ Task 20 扩展:web 宿主配置面 ``WebLimits``/``load_web_limits`` 与 provide
 阶段4 T6 扩展:子代理工具面 re-export——ChildHandle/ChildStatus/ChildSummary/
 ChildGrantError/ChildLimitError/SubagentSurface(protocol.agents 形状)、
 SubagentManager(core 编排面)与 create_agent_tools(五件套工厂,provider
-延迟绑定);宿主装配 ``open_session(enable_subagents=True)`` 即挂五工具。
+延迟绑定)。标准根会话默认挂载五工具，显式替换工具表时可用
+``enable_subagents=True`` 加入，子会话不递归挂载。
 阶段4 T4 扩展:唯一清算协议面 ``UnresolvedCall``/``unclosed_windows``/
 ``close_unresolved`` re-export——宿主读取未决调用判据只经 sdk;cancel 面
 本身是 ``Session.request_cancel``(Session 已导出),CLI ``praxis cancel``

@@ -16,6 +16,7 @@ from praxis.protocol.items import Item, ItemKind
 from praxis.protocol.json import JsonValue
 from praxis.protocol.permission import PermissionContext
 from praxis.protocol.tools import ResolvedUse, Tool
+from praxis.protocol.workspaces import WorkspaceMode
 
 _MAX_BYTES = 32_768
 _MAX_SCOPES = 32
@@ -154,11 +155,82 @@ def read_scope_instructions(permissions: PermissionContext, tools: set[str]) -> 
     )
 
 
-def execution_instructions(permissions: PermissionContext, tools: set[str]) -> str:
+WORK_ALLOCATION = """
+<work_allocation>
+No workers assigned yet. For a development project, split the work now. Keep the immediate blocker local.
+Decide which pieces another contributor could start from a clear interface without your next edit.
+Use spawn_subagent for independently testable changes that can run alongside yours. Start workers early
+enough to overlap your own implementation. If doing it solo is better, briefly state why.
+Skip this for simple tasks, questions and requests to work alone.
+</work_allocation>
+"""
+
+
+def collaboration_instructions(
+    permissions: PermissionContext, tools: set[str], *, slots: int | None, worker_mode: WorkspaceMode | None,
+) -> tuple[str, str]:
+    """Select a role from the assembled session and the tools actually offered on this request."""
+    if worker_mode is not None:
+        scope = "Review the shared workspace without making changes."
+        if worker_mode == "write":
+            scope = (
+                "Implement and test your assigned changes in this isolated checkout. Stay within your write scope. "
+                "The checkout starts at the parent commit and excludes uncommitted parent files."
+            )
+        return worker_mode, (
+            "You are a delegated worker. " + scope + " Follow the assigned contract and later corrections. "
+            "Report the result, changed paths, checks, and unresolved dependencies to the primary agent. "
+            "Do not assume your changes have been integrated."
+        )
+    if "spawn_subagent" not in tools:
+        return "off", ""
+    writable = (
+        "integrate_child_workspace" in tools and permissions.mode != "never"
+        and "read-only" not in {p.profile for p in (permissions.policy, *permissions.ceilings)}
+        and bool(tools.intersection({"write", "apply_patch"}))
+    )
+    delivery = (
+        "Inspect and integrate worker changes, resolve overlaps and test the final combined workspace. "
+        "Child success alone does not deliver changes to the user."
+    )
+    if slots == 0:
+        busy = "No new worker slots are available. Continue local work and account for outstanding results."
+        return "full", busy + (" " + delivery if writable else "")
+    lines = [
+        "Team lead mode. Proactive delegation is enabled. Respect requests to work alone and all scope limits. "
+        "Handle direct questions and small changes yourself.",
+        "For substantial development, make an explicit ownership decision before implementing. In your progress "
+        "or plan explanation, name the work you will do and what can run independently, or explain the concrete "
+        "dependency or overhead that makes local execution better. Own the critical path and integration.",
+    ]
+    if writable:
+        lines.append(
+            "Default to parallel implementation when deliverables have separate file ownership and can be "
+            "checked independently. Launch them with spawn_subagent (workspace_mode=write) as soon as the "
+            "interfaces are clear, without waiting for the user to ask. Give each worker its own files and "
+            "acceptance check. Even with a single implementation file, a stable public contract lets a worker "
+            "develop black-box tests concurrently. Write workers need Git HEAD and cannot see uncommitted edits. "
+            "Keep dependent edits local unless you can share the missing inputs."
+        )
+    lines.append(
+        "Use spawn_subagent (workspace_mode=read_only) for an independent investigation or review of a risk in the "
+        "current workspace. Share only relevant authorized requirements, corrections, interfaces and scope. "
+        "Workers run in the background and notify you. Continue your own work without duplicating theirs. "
+        "Wait only when blocked. Review actual results and report gaps."
+    )
+    if writable:
+        lines.append(delivery)
+    if slots is not None:
+        lines.append(f"Available worker slots: {slots}. This is a ceiling, not a target. Workers share your budget.")
+    return ("proactive" if writable else "review_only"), "\n".join(lines)
+
+
+def execution_instructions(permissions: PermissionContext, tools: set[str], *, collaboration: str = "") -> str:
     """Describe capabilities, never grant them. Tool and target policies still apply per dispatch."""
     sandbox = permissions.sandbox
     lines = [
         AGENT_INSTRUCTIONS,
+        *([collaboration] if collaboration else []),
         "Execution environment",
         f"Workspace: {json.dumps(permissions.workspace, ensure_ascii=False)}",
         f"Platform: {platform.system()} {platform.release()} ({platform.machine()})",

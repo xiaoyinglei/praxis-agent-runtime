@@ -61,6 +61,12 @@ async def repair(workspace: Path) -> None:
         print(result.verification_checks, result.verification_version, result.verification_proof_ids)
 ```
 
+标准 `praxis.open_session` 主会话默认支持[多代理协作与独立交付](guide.md#多代理协作与独立交付)。模型按需分工。用 `result.children_summary` 查看各子线程的 ID、根 Turn、运行状态和写工作树的 `integration`。子任务完成、父仓已应用、父仓已验证是三个独立事实。子任务需要审批或恢复时，用它自己的根 Turn ID 另开恢复会话。
+
+诊断模型有没有收到分工指引时，可在 `session.items()` 中读取 `model_response` 的 `payload["request_basis"].get("collaboration")`。标准主会话的 `role` 区分主动协作 `proactive`、只建议审查 `review_only` 和没有空位 `full`。子会话显示 `read_only` 或 `write`。`slots` 是当时可用的名额上限，`assigned` 是本轮已分配的模型子任务数，`planning` 表示本次发送了分工提示。历史事件可能没有这些字段。实际授权、预算和工作区可用性在执行时检查。
+
+要强制处理全部写子任务并验证最终版本，把上例的策略换成 `CompletionPolicy(integrate_write_children=True, local_checks=("test",))`。普通协作模式也可记录主动执行的当前版本检查。用父 Turn 的 `result.verification` 和 `result.verification_proof_ids` 查看回执，调用 `session.result(result.turn_id, compare_workspace=True)` 查看 `workspace_matches_verification`。只有明确为 `True` 时才确认工作区仍匹配。
+
 `SessionOptions(tool_mode="auto")` 是默认值，对应 CLI 的 `--tool-mode auto`。模型直接使用核心工具，按需发现网页、浏览器、数据检查和 MCP 工具。若可延迟目录比发现入口还小，或策略禁用了发现入口，直接展示获准的工具。`tool_mode="full"` 直接发布所有获准的定义，不注册发现入口。
 
 发现本身占用工具步骤。只有后续请求收到完整定义后才能调用。恢复同一 Turn 时使用原模式并重新校验工具版本和权限。新 Turn 不沿用上一个 Turn 的发现记录。详见[工具按需发现](guide.md#工具按需发现)。

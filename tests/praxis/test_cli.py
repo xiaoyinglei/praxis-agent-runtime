@@ -173,6 +173,11 @@ def test_default_tool_table_is_stable(workspace: Path) -> None:
             "web_search",
             "invoke_skill",
             "materialize_skill_asset",
+            "spawn_subagent",
+            "wait_subagent",
+            "send_to_subagent",
+            "cancel_subagent",
+            "integrate_child_workspace",
         ]
     finally:
         session.close()
@@ -241,6 +246,19 @@ def test_render_malformed_payloads_never_raise(kind: str, payload: dict[str, Any
     assert isinstance(render_item(_item(kind, payload)), str)
 
 
+def test_log_distinguishes_child_completion_and_integration_preview() -> None:
+    child = {"child_thread_id": "worker", "child_root_turn_id": "child-turn", "workspace_mode": "write"}
+    assert "subagent worker [allocated]" in render_item(_item(ItemKind.CHILD_ALLOCATION, child))
+    done = render_item(_item(ItemKind.CHILD_RESULT, {**child, "status": "completed", "conclusion": "private"}))
+    assert "subagent worker [completed] mode=write turn=child-turn" in done and "private" not in done
+    receipt = render_item(_item(ItemKind.TOOL_RESULT, {
+        "call_id": "inspect", "tool_name": "integrate_child_workspace", "status": "ok",
+        "metadata": {**child, "action": "inspect", "paths": ("a", "b"), "bundle_id": "a" * 64,
+                     "parent_conflicts": ("a",)},
+    }))
+    assert f"bundle={'a' * 64} paths=2 parent_conflicts=1" in receipt
+
+
 def test_render_known_kinds_friendly_shapes() -> None:
     assert "user: hi" in render_item(_item(ItemKind.USER_MESSAGE, {"text": "hi"}))
     assert "steer: note" in render_item(_item(ItemKind.STEERING, {"text": "note"}))
@@ -290,7 +308,8 @@ def test_render_known_kinds_friendly_shapes() -> None:
             ItemKind.MODEL_BUDGET_CLAIM,
             {"purpose": "compaction", "model": "local-model", "tokens": 80, "cost_micros": 12, "source": "bpe",
              "input_tokens": 20, "output_tokens": 60},
-            "compaction model=local-model reserved tokens=80 cost_micros=12 source=bpe input_tokens=20 output_tokens=60",
+            "compaction model=local-model reserved tokens=80 cost_micros=12 "
+            "source=bpe input_tokens=20 output_tokens=60",
         ),
         (ItemKind.MODEL_BUDGET_DISPATCH, {}, "dispatch committed, usage pending"),
         (ItemKind.MODEL_BUDGET_SETTLED, {"outcome": "unknown"}, "usage unknown, reservation retained"),
@@ -1048,7 +1067,9 @@ def test_cli_mode_bad_choice_exit_3(workspace: Path, tmp_path: Path) -> None:
     assert result.exit_code == 3, result.output
 
 
-def test_cli_policy_and_mode_forwarded_orthogonally(workspace: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_cli_policy_and_mode_forwarded_orthogonally(
+    workspace: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """C5 透传契约:--policy 解析为 PermissionPolicy、--mode 原样传 open_session,互不折叠。"""
     from praxis.interfaces.sdk import PermissionPolicy
 

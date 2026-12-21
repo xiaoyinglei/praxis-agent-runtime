@@ -204,7 +204,7 @@ async def maybe_compact(
         # Current user input and Turn-scoped steering are preserved verbatim.
         active_context = build_context(items, active_turn_id=turn_id)
         visible = [
-            item for item in active_context if item.kind != ItemKind.STEERING
+            item for item in active_context if item.kind not in (ItemKind.STEERING, ItemKind.CHILD_RESULT)
             and not (item.turn_id == turn_id and item.kind == ItemKind.USER_MESSAGE)
         ]
         if request is None or measured_tokens is None:

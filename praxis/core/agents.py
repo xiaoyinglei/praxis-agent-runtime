@@ -67,8 +67,11 @@ from praxis.core.budget import (
     FamilyBudgetSnapshot,
     close_model_claims,
     fold_turn_facts,
+    protected_tail,
 )
 from praxis.core.compensation import close_unresolved, unknown_tool_results
+from praxis.core.completion import child_disposition
+from praxis.core.delivery import dispatch_results
 from praxis.core.events import EventBus
 from praxis.core.execution import resolve_execution_location, resolve_execution_location_tx, workspace_identity
 from praxis.core.locks import ThreadBusy, ThreadExecutionLock, WorkspaceWriteLock, thread_execution_lock
@@ -110,7 +113,9 @@ from praxis.store.log import (
     append_items_tx,
     last_control_seq_tx,
     read_thread_allocations_tx,
+    read_thread_items_tx,
     read_turn_items_tx,
+    thread_tail_seq_tx,
     turn_has_item_tx,
 )
 from praxis.store.turns import Turn, create_turn_tx, get_turn, get_turn_tx
@@ -205,11 +210,11 @@ def _allocation_refs(items: Sequence[Item], turn_id: str) -> tuple[_AllocationRe
     return tuple(refs)
 
 
-def _family_allocations(
-    conn: sqlite3.Connection, snapshot: FamilyBudgetSnapshot,
-) -> dict[str, _AllocationRef]:
-    """Watch all allocations across this root thread's turns for the quota CAS."""
-    pending = [snapshot.root_thread_id]
+def _family_usage(
+    conn: sqlite3.Connection, root_thread_id: str, snapshot: FamilyBudgetSnapshot | None = None,
+) -> tuple[tuple[str, ...], int]:
+    """Return one parent Turn per model allocation, and the active count including maintenance."""
+    pending = [root_thread_id]
     scanned: set[str] = set()
     allocations: dict[str, _AllocationRef] = {}
     while pending:
@@ -217,13 +222,19 @@ def _family_allocations(
         if thread in scanned:
             continue
         scanned.add(thread)
-        snapshot.watch_thread(conn, thread)
+        if snapshot is not None:
+            snapshot.watch_thread(conn, thread)
         for item in read_thread_allocations_tx(conn, thread):
             ref = _parse_ref(item)
-            if ref is not None and ref.child_thread_id != snapshot.root_thread_id:
+            if ref is not None and ref.child_thread_id != root_thread_id:
                 allocations[ref.child_root_turn_id] = ref
                 pending.append(ref.child_thread_id)
-    return allocations
+    active = 0
+    for turn_id in allocations:
+        turn = snapshot.watch_turn(conn, turn_id) if snapshot else get_turn_tx(conn, turn_id)
+        if turn is None or TRANSITIONS[TurnStatus(turn.status)]:
+            active += 1
+    return tuple(ref.parent_turn_id for ref in allocations.values() if ref.source == "model"), active
 
 
 # ---------------------------------------------------------------------------
@@ -332,7 +343,16 @@ def cancel_turn(
 def children_summary(store: Store, thread_id: str, turn_id: str) -> tuple[ChildSummary, ...]:
     """父 turn 的 children 状态注记(Session._execute 完成后并入 TurnResult)。"""
     summaries: list[ChildSummary] = []
-    for ref in _allocation_refs(store.read_turn_items(turn_id), turn_id):
+    items = store.read_turn_items(turn_id)
+    results = None
+    for item in items:
+        if item.kind != ItemKind.CHILD_ALLOCATION or item.thread_id != thread_id or (ref := _parse_ref(item)) is None:
+            continue
+        integration = None
+        if ref.workspace_mode == "write":
+            if results is None:
+                results = tuple(dispatch_results(items))
+            integration, _ = child_disposition(results, item, ref.child_thread_id)
         turn = get_turn(store, ref.child_root_turn_id)
         state: ChildStateLabel = (
             _STATUS_TO_LABEL.get(turn.status, "running") if turn is not None else "running"
@@ -342,9 +362,54 @@ def children_summary(store: Store, thread_id: str, turn_id: str) -> tuple[ChildS
                 child_thread_id=ref.child_thread_id,
                 child_root_turn_id=ref.child_root_turn_id,
                 state=state,
+                integration=integration,
             )
         )
     return tuple(summaries)
+
+
+async def wait_for_child_activity(
+    store: Store, thread_id: str, turn_id: str, *, timeout: float, after: int | None = None,
+) -> tuple[ChildSummary, ...]:
+    """Observe this turn's workers and wake on a state change or parent input.
+
+    Read from the shared ledger so a resumed worker need not have a local driver.
+    No locks or transactions are held across sleeps.
+    """
+    refs = [
+        ref for ref in _allocation_refs(store.snapshot(lambda conn: read_thread_items_tx(
+            conn, thread_id, turn_id=turn_id, kinds=(ItemKind.CHILD_ALLOCATION,),
+        )), turn_id) if ref.source == "model"
+    ]
+    if not refs:
+        return ()
+
+    def observe(conn: sqlite3.Connection) -> tuple[tuple[ChildSummary, ...], int]:
+        statuses = []
+        for ref in refs:
+            child = get_turn_tx(conn, ref.child_root_turn_id)
+            if child is None or child.thread_id != ref.child_thread_id:
+                raise ValueError("child allocation has no matching turn")
+            statuses.append(ChildSummary(
+                child.thread_id, child.turn_id, _STATUS_TO_LABEL[child.status],
+            ))
+        # Include thread-wide steering as well as turn-scoped controls. The
+        # caller checks channel eligibility before consuming the new input.
+        return tuple(statuses), thread_tail_seq_tx(conn, thread_id)
+
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    initial, cursor = store.snapshot(observe)
+    states, latest = initial, cursor
+    while states == initial and latest <= (cursor if after is None else after):
+        if not any(child.state == "running" for child in states):
+            break
+        remaining = deadline - loop.time()
+        if remaining <= 0:
+            break
+        await asyncio.sleep(min(0.1, remaining))
+        states, latest = store.snapshot(observe)
+    return states
 
 
 # ---------------------------------------------------------------------------
@@ -365,7 +430,7 @@ class _Driver:
 
 
 @contextmanager
-def _child_workspace_removal(
+def _child_workspace_lease(
     workspace: Path | None,
     child_thread_id: str,
     reconcile: Callable[[Path, int], bool] | None,
@@ -389,7 +454,7 @@ def _child_workspace_removal(
                 raise ChildActiveError("child workspace still has an active writer")
             root = os.fstat(lock.fd)
             if (root.st_dev, root.st_ino) != (entry.st_dev, entry.st_ino):
-                raise ValueError("child workspace changed while acquiring removal locks")
+                raise ValueError("child workspace changed while acquiring child locks")
             if reconcile is not None and not reconcile(workspace, lock.fd):
                 raise ChildActiveError("child workspace has an unresolved command")
             yield lock.fd
@@ -412,7 +477,7 @@ def sweep_child_workspaces(
         try:
             if not candidate.discard_requested and has_allocation(candidate):
                 continue
-            with _child_workspace_removal(
+            with _child_workspace_lease(
                 candidate.lock_path, candidate.child_thread_id,
                 reconcile if candidate.lock_path == candidate.workspace else None, candidate.workspace_identity,
             ) as descriptor:
@@ -436,12 +501,14 @@ class SubagentManager:
         parent: Session,
         store: Store,
         limits_cfg: Mapping[str, int] = SUBAGENT_LIMITS_DEFAULT,
+        output_reserve: int | None = None,
         provisioner: ChildWorkspaceProvisioner | None = None,
         reconcile_workspace_writers: Callable[[Path, int], bool] | None = None,
         save_bundle: Callable[[bytes], str] | None = None,
     ) -> None:
         self.parent = parent
         self._store = store
+        self._output_reserve = output_reserve
         self._provisioner = provisioner
         self._reconcile_workspace_writers = reconcile_workspace_writers
         self._save_bundle = save_bundle
@@ -454,6 +521,12 @@ class SubagentManager:
             limits[name] = value
         self._limits = limits
         self._drivers: dict[str, _Driver] = {}
+
+    def worker_state(self, conn: sqlite3.Connection, turn_id: str) -> tuple[int, int]:
+        """Advisory only. Admission rechecks the family and the current budget."""
+        parents, active = _family_usage(conn, self.parent.thread_id)
+        slots = min(self._limits["max_total"] - len(parents), self._limits["max_concurrent"] - active)
+        return (max(0, slots) if self._limits["max_depth"] else 0), parents.count(turn_id)
 
     # -- spawn ----------------------------------------------------------------
 
@@ -484,6 +557,7 @@ class SubagentManager:
         """
         if source not in ALLOCATION_SOURCES:
             raise ValueError(f"unknown allocation source: {source!r} (expected model/memory)")
+        inherited: dict[str, JsonValue] = {}
         if source == "memory":
             if parent_turn_id is None:
                 raise ValueError("source='memory' requires parent_turn_id (the terminal anchor turn)")
@@ -510,6 +584,9 @@ class SubagentManager:
             parent_turn = get_turn(self._store, parent_turn_id)
             if parent_turn is None or not TRANSITIONS[TurnStatus(parent_turn.status)]:
                 raise ChildLimitError(f"parent turn {parent_turn_id!r} is terminal; cannot spawn children")
+            for key in ("model", "model_alias", "reasoning_effort", "tool_mode"):
+                if key in parent_turn.binding:
+                    inherited[key] = parent_turn.binding[key]
         if isinstance(depth, bool) or not isinstance(depth, int) or depth < 0:
             raise ValueError("depth must be a non-negative integer")
         if depth + 1 > self._limits["max_depth"]:
@@ -537,15 +614,11 @@ class SubagentManager:
                 raise ChildLimitError(f"memory anchor {parent_turn_id!r} changed")
             if observe_maintenance is not None:
                 observe_maintenance(conn, snapshot)
-            family = _family_allocations(conn, snapshot)
-            if source == "model" and sum(ref.source == "model" for ref in family.values()) >= self._limits["max_total"]:
+            parents, active = _family_usage(conn, snapshot.root_thread_id, snapshot)
+            if source == "model" and len(parents) >= self._limits["max_total"]:
                 raise ChildLimitError(
                     f"subagent total count limit exceeded (max_total={self._limits['max_total']})"
                 )
-            active = sum(
-                1 for turn_id in family
-                if (turn := snapshot.watch_turn(conn, turn_id)) is None or TRANSITIONS[TurnStatus(turn.status)]
-            )
             if active >= self._limits["max_concurrent"]:
                 raise ChildLimitError(
                     f"subagent concurrent limit exceeded (max_concurrent={self._limits['max_concurrent']})"
@@ -553,11 +626,24 @@ class SubagentManager:
 
         def preview_grant() -> tuple[Limits, FamilyBudgetSnapshot]:
             candidate, observed = tracker.child_grant(requested, observe_family)
+            prices = self.parent.unit_costs
+            if candidate.cost_micros is not None and (prices is None or prices.is_zero):
+                raise ChildGrantError("pricing_unavailable: child cost limit requires configured model prices")
             for dimension in fields(candidate):
                 value = getattr(candidate, dimension.name)
                 if value is not None and value <= 0:
                     raise ChildGrantError(
                         f"parent budget exhausted in dimension {dimension.name!r}; no child share available"
+                    )
+            # The first ordinary request must reserve the configured output
+            # plus a nonempty prompt. Actual wire admission remains authoritative.
+            if source == "model" and candidate.tokens is not None and self._output_reserve is not None:
+                usable = candidate.tokens - protected_tail(candidate.tokens)
+                if usable <= self._output_reserve:
+                    raise ChildGrantError(
+                        f"child grant leaves {usable} usable tokens before input, "
+                        f"but each request reserves {self._output_reserve} output tokens. "
+                        "Keep required limits. Omit only a discretionary max_tokens cap or work locally."
                     )
             return candidate, observed
 
@@ -596,6 +682,7 @@ class SubagentManager:
             else tuple(tool for name, tool in self.parent.tools.items() if name not in AGENT_TOOL_NAMES)
         )
         binding: dict[str, JsonValue] = {
+            **inherited,
             "parent_turn_id": parent_turn_id,
             "root_turn_id": child_root_turn_id,
             "depth": depth + 1,
@@ -787,17 +874,46 @@ class SubagentManager:
         clamped = max(0.0, min(60.0, float(timeout)))
         ref = self._ref_for(child_thread_id, maintenance_anchor=maintenance_anchor)
         driver = self._drivers.get(child_thread_id)
-        if driver is not None and not driver.task.done() and clamped:
-            # asyncio.wait never cancels the driver when a wait expires.
-            await asyncio.wait({driver.task}, timeout=clamped)
+        if clamped:
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + clamped
+            if driver is not None and not driver.task.done():
+                # asyncio.wait never cancels the driver when a wait expires.
+                await asyncio.wait({driver.task}, timeout=clamped)
+            # After a reopen or independent child resume the old driver is
+            # absent or finished. Observe the same durable turn until deadline.
+            while (remaining := deadline - loop.time()) > 0:
+                turn = get_turn(self._store, ref.child_root_turn_id)
+                if turn is None or turn.status != TurnStatus.RUNNING:
+                    break
+                await asyncio.sleep(min(0.1, remaining))
         return self._child_status(ref)
 
-    async def send(self, child_thread_id: str, message: str) -> None:
-        """向子 thread append steering item;子执行者步边界读(T4 缝,零新机制)。"""
-        self._ref_for(child_thread_id)
-        self._store.append_items(
-            child_thread_id, None, [ItemEntry(kind=ItemKind.STEERING, payload={"text": message})]
+    async def wait_any(self, *, timeout: float = 10.0) -> tuple[ChildSummary, ...]:
+        turn_id = self.parent.active_turn_id
+        if turn_id is None:
+            raise ValueError("wait_any requires an executing parent turn")
+        if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not math.isfinite(timeout):
+            raise ValueError("wait timeout must be a finite number")
+        return await wait_for_child_activity(
+            self._store, self.parent.thread_id, turn_id, timeout=max(0.0, min(60.0, timeout)),
         )
+
+    async def send(self, child_thread_id: str, message: str) -> None:
+        """Queue input for the allocated turn, atomically with its liveness check."""
+        ref = self._ref_for(child_thread_id)
+
+        def steer(conn: sqlite3.Connection) -> None:
+            child = get_turn_tx(conn, ref.child_root_turn_id)
+            if (child is None or child.thread_id != child_thread_id
+                    or child.status not in (TurnStatus.RUNNING, TurnStatus.PAUSED)
+                    or last_control_seq_tx(conn, child.turn_id, ItemKind.CANCEL_REQUEST)):
+                raise ValueError("child is no longer accepting input")
+            append_items_tx(conn, child_thread_id, child.turn_id, [
+                ItemEntry(kind=ItemKind.STEERING, payload={"text": message}),
+            ])
+
+        self._store.transact(steer)
 
     def request_cancel(self, child_thread_id: str) -> str:
         """Cancel an active driver or settle a paused child under its own thread claim."""
@@ -848,13 +964,25 @@ class SubagentManager:
             )
         return ref, provisioner
 
+    def _inspect_child(
+        self, ref: _AllocationRef, provisioner: ChildWorkspaceProvisioner, paths: Sequence[str] | None,
+        read_allowed: Callable[[Path], bool] | None, *, compare_parent: bool = False,
+    ) -> WorkspaceInspection:
+        workspace = Path(ref.workspace)
+        if isinstance(provisioner, ManagedChildWorkspaceProvisioner):
+            return provisioner.inspect(
+                workspace, paths=paths, read_allowed=read_allowed, allocation_id=ref.allocation_id,
+                compare_parent=self.parent.workspace if compare_parent else None,
+            )
+        return provisioner.inspect(workspace, paths=paths, read_allowed=read_allowed)
+
     def integrate_inspect(
         self, child_thread_id: str, *, paths: Sequence[str] | None = None,
         read_allowed: Callable[[Path], bool] | None = None,
     ) -> WorkspaceInspection:
         """子工作区变更的有界读面(路径集/双方 sha 表/≤200_000 预览)。"""
         ref, provisioner = self._integration_target(child_thread_id)
-        inspection = provisioner.inspect(Path(ref.workspace), paths=paths, read_allowed=read_allowed)
+        inspection = self._inspect_child(ref, provisioner, paths, read_allowed, compare_parent=True)
         if inspection.bundle is not None and self._save_bundle is not None:
             digest = self._save_bundle(inspection.bundle)
             return replace(inspection, bundle_artifact=f"artifact://{digest}")
@@ -867,32 +995,38 @@ class SubagentManager:
     ) -> ApplyResult:
         """Apply the inspected selection and retain its evidence through any conflict."""
         ref, provisioner = self._integration_target(child_thread_id)
+        if not bundle_id:
+            raise ValueError("inspect the selected child paths first and supply the reviewed bundle_id")
         workspace = Path(ref.workspace)
-        inspection = provisioner.inspect(workspace, paths=paths, read_allowed=read_allowed)
-        if bundle_id is not None:
-            if inspection.bundle_id != bundle_id:
-                raise ValueError("child workspace bundle changed; inspect the selected paths again")
-            previous = (
-                item.payload.get("metadata")
-                for item in self._store.read_items(self.parent.thread_id)
-                if item.kind == ItemKind.TOOL_RESULT
-                and item.payload.get("tool_name") == "integrate_child_workspace"
-                and item.payload.get("status") == "ok"
-            )
-            if not any(
-                isinstance(metadata, Mapping) and metadata.get("action") == "inspect"
-                and metadata.get("child_thread_id") == child_thread_id and metadata.get("bundle_id") == bundle_id
-                for metadata in previous
-            ):
-                raise ValueError("inspect the selected child bundle before applying it")
-        bundle = inspection.bundle if inspection.bundle is not None else provisioner.diff(workspace, paths=paths)
+        # A terminal turn may still own a background command. Freeze the raw
+        # bytes only after reconciling writers, just as for explicit discard.
+        with _child_workspace_lease(workspace, child_thread_id, self._reconcile_workspace_writers) as fd:
+            if fd is None:
+                raise ValueError("child workspace no longer exists")
+            inspection = self._inspect_child(ref, provisioner, paths, read_allowed)
+            bundle = inspection.bundle if inspection.bundle is not None else provisioner.diff(workspace, paths=paths)
+        if inspection.bundle_id != bundle_id:
+            raise ValueError("child workspace bundle changed; inspect the selected paths again")
+        previous = (
+            item.payload.get("metadata")
+            for item in self._store.read_items(self.parent.thread_id)
+            if item.kind == ItemKind.TOOL_RESULT
+            and item.payload.get("tool_name") == "integrate_child_workspace"
+            and item.payload.get("status") == "ok"
+        )
+        if not any(
+            isinstance(metadata, Mapping) and metadata.get("action") == "inspect"
+            and metadata.get("child_thread_id") == child_thread_id and metadata.get("bundle_id") == bundle_id
+            for metadata in previous
+        ):
+            raise ValueError("inspect the selected child bundle before applying it")
         artifact = None
         if inspection.bundle is not None and self._save_bundle is not None:
             artifact = f"artifact://{self._save_bundle(bundle)}"
         applied = provisioner.apply(
             self.parent.workspace, bundle, preimages=inspection.preimages,
             workspace_fd=workspace_fd, write_allowed=write_allowed,
-            exact_targets=bundle_id is not None,
+            exact_targets=True,
         )
         return replace(applied, bundle_artifact=artifact)
 
@@ -920,7 +1054,7 @@ class SubagentManager:
                 return
             lock_path, identity = candidate.lock_path, candidate.workspace_identity
         reconcile = self._reconcile_workspace_writers if lock_path == workspace else None
-        with _child_workspace_removal(lock_path, child_thread_id, reconcile, identity) as descriptor:
+        with _child_workspace_lease(lock_path, child_thread_id, reconcile, identity) as descriptor:
             if managed is not None:
                 managed.discard_managed(
                     parent, workspace, parent_db=parent_db, allocation_id=allocation_id, workspace_fd=descriptor,
@@ -943,20 +1077,22 @@ class SubagentManager:
             if item.payload.get("child_thread_id") != child_thread_id:
                 continue
             ref = _parse_ref(item)
-            if ref is not None and (maintenance_anchor is None or ref.source == "memory"):
+            if ref is not None and ref.source == ("model" if maintenance_anchor is None else "memory"):
                 return ref
         raise ValueError(f"unknown child thread {child_thread_id!r} (no allocation in parent thread)")
 
     def _child_status(self, ref: _AllocationRef) -> ChildStatus:
         """从 append-only 事实重建子的展示面(不依赖子 Session 实例存活)。"""
-        turn = get_turn(self._store, ref.child_root_turn_id)
-        state: ChildStateLabel = (
-            _STATUS_TO_LABEL.get(turn.status, "running") if turn is not None else "running"
-        )
-        items = self._store.read_turn_items(ref.child_root_turn_id)
+        turn, items = self._store.snapshot(lambda conn: (
+            get_turn_tx(conn, ref.child_root_turn_id), read_turn_items_tx(conn, ref.child_root_turn_id),
+        ))
+        if turn is None or turn.thread_id != ref.child_thread_id:
+            raise ValueError("child allocation has no matching turn")
+        state = _STATUS_TO_LABEL[turn.status]
+        reason = next((i.payload.get("reason") for i in reversed(items) if i.kind == ItemKind.TURN_STATUS), "")
         conclusion = ""
         for item in reversed(items):
-            if item.kind == ItemKind.MODEL_RESPONSE:
+            if state == "done" and item.kind == ItemKind.MODEL_RESPONSE:
                 content = item.payload.get("content")
                 if isinstance(content, str):
                     conclusion = content
@@ -974,4 +1110,6 @@ class SubagentManager:
             steps_used=facts.steps,
             cost_used=facts.cost_micros,
             workspace=ref.workspace,
+            reason=reason if isinstance(reason, str) else "",
+            child_root_turn_id=turn.turn_id,
         )

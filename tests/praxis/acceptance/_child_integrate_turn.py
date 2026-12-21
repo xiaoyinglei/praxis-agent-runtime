@@ -110,6 +110,13 @@ class _Router:
             ):
                 args = json.loads(event.arguments_fragment)
                 args["child_thread_id"] = self._latest_child_id()
+                if args.get("bundle_id") == "INSPECTED":
+                    args["bundle_id"] = next(
+                        item.payload["metadata"]["bundle_id"]
+                        for item in reversed(self._holder[0].store.read_items(self._thread))
+                        if item.kind == ItemKind.TOOL_RESULT
+                        and item.payload.get("metadata", {}).get("action") == "inspect"
+                    )
                 event = replace(event, arguments_fragment=json.dumps(args))
             yield event
 

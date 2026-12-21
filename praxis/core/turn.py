@@ -19,6 +19,7 @@ from sqlite3 import Connection
 from typing import Literal
 from uuid import uuid4
 
+from praxis.core.agents import wait_for_child_activity
 from praxis.core.approvals import pending_approval_summaries
 from praxis.core.budget import Admission, BudgetTracker, close_model_claims
 from praxis.core.compaction import (
@@ -83,7 +84,7 @@ from praxis.protocol.retry import (
 )
 from praxis.protocol.skills import SkillCatalog
 from praxis.protocol.tools import ResultStatus, Tool, ToolCall, ToolResult, args_digest
-from praxis.protocol.workspaces import WorkspaceCheckpoints
+from praxis.protocol.workspaces import WorkspaceCheckpoints, WorkspaceMode
 from praxis.store.approval_state import read_approval_pause_tx
 from praxis.store.artifacts import ArtifactStore
 from praxis.store.channels import check_source_revision_tx, eligible_channel_items_tx, turn_source_tx
@@ -95,12 +96,14 @@ from praxis.store.log import (
     latest_turn_plan_item_tx,
     read_thread_items_tx,
     read_turn_items_tx,
+    thread_tail_seq_tx,
     turn_has_item_tx,
 )
 from praxis.store.turns import Turn, get_turn
 
 _CONTENT_PREVIEW_CHARS = 200
 _UNKNOWN_TOOL_ERROR_CODE = "unknown_tool"
+_CHILD_WAIT_SECONDS = 60.0
 
 
 # ---------------------------------------------------------------------------
@@ -167,6 +170,8 @@ class TurnDeps:
     model_settings: ModelSettings = ModelSettings()
     tool_mode: str = "auto"
     use_agent_instructions: bool = False
+    worker_state: Callable[[Connection, str], tuple[int, int]] | None = None
+    worker_mode: WorkspaceMode | None = None
 
 
 @dataclass
@@ -248,27 +253,29 @@ class _TerminalCancelledError(RuntimeError):
     """A cancellation reached the terminal transaction before its status write."""
 
 
-class _TerminalSteeredError(RuntimeError):
-    """New steering must reach the model before this candidate can finish."""
+class _NewInputError(RuntimeError):
+    """New steering and child results must reach the model before this candidate can finish."""
 
 
 class _CompletionEvidenceChangedError(RuntimeError):
     """The ledger changed while completion proofs were being evaluated."""
 
 
-def _has_steering_tx(conn: Connection, deps: TurnDeps, state: TurnState, after_seq: int) -> bool:
-    incoming = read_thread_items_tx(conn, state.thread_id, after_seq=after_seq, kinds=(ItemKind.STEERING,))
-    return any(
-        item.turn_id in (None, state.turn_id)
-        for item in eligible_channel_items_tx(
-            conn, incoming, str(deps.workspace), state.thread_id, active_turn_id=state.turn_id,
-        )
+def _new_input_tx(conn: Connection, deps: TurnDeps, state: TurnState, after_seq: int) -> str | None:
+    incoming = read_thread_items_tx(
+        conn, state.thread_id, after_seq=after_seq, kinds=(ItemKind.STEERING, ItemKind.CHILD_RESULT),
     )
+    for item in eligible_channel_items_tx(
+        conn, incoming, str(deps.workspace), state.thread_id, active_turn_id=state.turn_id,
+    ):
+        if item.turn_id in (None, state.turn_id):
+            return item.kind
+    return None
 
 
 def _finish_turn(
     deps: TurnDeps, state: TurnState, status: TurnStatus, reason: str,
-    output: str, unknown_calls: Sequence[str], *, steering_after: int | None = None,
+    output: str, unknown_calls: Sequence[str], *, input_after: int | None = None,
     evidence_token: tuple[int, int] | None = None,
 ) -> TurnResult:
     """Close tool and model windows in the same transaction as the terminal status."""
@@ -278,8 +285,8 @@ def _finish_turn(
         items = read_turn_items_tx(conn, turn.turn_id)
         if status is not TurnStatus.CANCELLED and _cancel_requested(items, turn.turn_id):
             raise _TerminalCancelledError
-        if steering_after is not None and _has_steering_tx(conn, deps, state, steering_after):
-            raise _TerminalSteeredError
+        if input_after is not None and (incoming := _new_input_tx(conn, deps, state, input_after)):
+            raise _NewInputError(incoming)
         if evidence_token is not None and change_token_tx(conn) != evidence_token:
             raise _CompletionEvidenceChangedError
         text_for: Literal["cancelled", "failed", "interrupted"] = (
@@ -417,7 +424,7 @@ def _continue_candidate(
     deps: TurnDeps, state: TurnState, items: Sequence[Item], response_seq: int,
     answer: str, *, reason: str, digest: str, text: str | None = None,
 ) -> TurnResult | None:
-    if reason != "steering" and any(
+    if reason not in (ItemKind.STEERING, ItemKind.CHILD_RESULT) and any(
         item.kind == ItemKind.COMPLETION_FEEDBACK and item.payload.get("digest") == digest
         for item in items
     ):
@@ -458,17 +465,41 @@ async def _complete_candidate(
     unresolved = pending_stop_hooks(items)
     if unresolved:
         return _completion_pause(deps, state, "stop_hook_unresolved", answer, tuple(unresolved))
-    def steered() -> bool:
-        return deps.store.snapshot(lambda conn: _has_steering_tx(conn, deps, state, seen_input))
+    def new_input() -> str | None:
+        return deps.store.snapshot(lambda conn: _new_input_tx(conn, deps, state, seen_input))
 
-    if steered():
-        return _continue_candidate(deps, state, items, response_seq, answer, reason="steering", digest="")
+    if incoming := new_input():
+        return _continue_candidate(deps, state, items, response_seq, answer, reason=incoming, digest="")
     unknown = tuple(dict.fromkeys((
         *unknown_tool_results(items),
         *(entry.call.call_id for entry in unclosed_windows(items, deps.tools) if entry.started),
     )))
     if unknown:
         return _completion_pause(deps, state, "outcome_unknown", answer, unknown)
+
+    # A foreground CLI closes its session after this answer. Hold the answer
+    # while workers are producing results, then let the parent consume them.
+    if "spawn_subagent" in deps.tools and any(i.kind == ItemKind.CHILD_ALLOCATION for i in items):
+        deadline = asyncio.get_running_loop().time() + _CHILD_WAIT_SECONDS
+        cursor = response_seq
+        while True:
+            children = await wait_for_child_activity(
+                deps.store, state.thread_id, state.turn_id,
+                timeout=deadline - asyncio.get_running_loop().time(), after=cursor,
+            )
+            cursor, cancelled, incoming = deps.store.snapshot(lambda conn: (
+                thread_tail_seq_tx(conn, state.thread_id),
+                turn_has_item_tx(conn, state.turn_id, ItemKind.CANCEL_REQUEST),
+                _new_input_tx(conn, deps, state, seen_input),
+            ))
+            if cancelled:
+                return _converge_cancelled(deps, state, answer, ())
+            if incoming:
+                return _continue_candidate(deps, state, items, response_seq, answer, reason=incoming, digest="")
+            if not any(child.state == "running" for child in children):
+                break
+            if asyncio.get_running_loop().time() >= deadline:
+                return _completion_pause(deps, state, "completion_waiting", answer)
 
     def evaluate() -> CompletionEvidence:
         if deps.completion_evidence is not None:
@@ -535,8 +566,8 @@ async def _complete_candidate(
         def prepare_stop(conn: Connection) -> None:
             if _cancel_requested(read_turn_items_tx(conn, state.turn_id), state.turn_id):
                 raise _TerminalCancelledError
-            if _has_steering_tx(conn, deps, state, seen_input):
-                raise _TerminalSteeredError
+            if incoming := _new_input_tx(conn, deps, state, seen_input):
+                raise _NewInputError(incoming)
             if ctx.authorize_dispatch is not None:
                 ctx.authorize_dispatch(conn)
 
@@ -551,14 +582,14 @@ async def _complete_candidate(
             latest = deps.store.read_turn_items(state.turn_id)
             if _cancel_requested(latest, state.turn_id):
                 return _converge_cancelled(deps, state, answer, ())
-            if steered():
-                return _continue_candidate(deps, state, latest, response_seq, answer, reason="steering", digest="")
+            if incoming := new_input():
+                return _continue_candidate(deps, state, latest, response_seq, answer, reason=incoming, digest="")
             try:
                 outcome = await settle_hook(ctx, hooks, spec, request, invocation, latest, prepare_start=prepare_stop)
             except _TerminalCancelledError:
                 return _converge_cancelled(deps, state, answer, ())
-            except _TerminalSteeredError:
-                return _continue_candidate(deps, state, latest, response_seq, answer, reason="steering", digest="")
+            except _NewInputError as exc:
+                return _continue_candidate(deps, state, latest, response_seq, answer, reason=str(exc), digest="")
             if outcome.status == "blocked":
                 digest = args_digest({
                     "evidence": evidence.digest, "hook": spec.name, "revision": spec.revision,
@@ -585,10 +616,10 @@ async def _complete_candidate(
         try:
             return _finish_turn(
                 deps, state, TurnStatus.COMPLETED, "model_finished", answer, reported_unknown,
-                steering_after=seen_input, evidence_token=token,
+                input_after=seen_input, evidence_token=token,
             )
-        except _TerminalSteeredError:
-            return _continue_candidate(deps, state, items, response_seq, answer, reason="steering", digest="")
+        except _NewInputError as exc:
+            return _continue_candidate(deps, state, items, response_seq, answer, reason=str(exc), digest="")
         except _CompletionEvidenceChangedError:
             continue
     return _completion_pause(deps, state, "completion_waiting", answer)
@@ -663,6 +694,8 @@ async def run_turn(
             conn, raw, str(deps.workspace), state.thread_id, active_turn_id=state.turn_id, is_context_window=True,
         )
         work.observe_window(conn, eligible)
+        if deps.worker_state is not None:
+            work.worker_slots, work.assigned = deps.worker_state(conn, state.turn_id)
         return (raw, eligible, through, turn_has_item_tx(conn, state.turn_id, ItemKind.CANCEL_REQUEST),
                 latest_turn_plan_item_tx(conn, state.turn_id))
 
