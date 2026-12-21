@@ -64,8 +64,10 @@ def test_public_sdk_tool_mode_survives_resume(tmp_path: Path, monkeypatch, mode:
     async def check():
         async with praxis.open_session(tmp_path, options=options) as session:
             paused = await session.submit("test")
+            assert session.status(paused.turn_id).binding["enable_subagents"] is True
         async with praxis.open_session(tmp_path, resume_turn_id=paused.turn_id) as reopened:
             assert reopened.tool_mode == mode
+            assert "spawn_subagent" in reopened._tools
             assert not reopened.resume_requires_reassembly(paused.turn_id)
 
     asyncio.run(check())

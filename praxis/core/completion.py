@@ -83,18 +83,31 @@ def completion_instructions(policy: CompletionPolicy, turn_id: str) -> str:
         "Finish when the required evidence is recorded. An answer alone does not satisfy these requirements.",
         policy.model_dump_json(exclude_none=True),
     ]
+    if policy.integrate_write_children:
+        lines.append(
+            "Wait for each write child. Use integrate_child_workspace to inspect all changes without paths. "
+            "Apply the inspected bundle or inspect and apply subsets covering every changed path. "
+            "Explicitly discard only when the remaining work can be removed."
+        )
     if policy.commit_branch is not None:
         lines.append(
             f"Use preview_changes with source_turn_id={turn_id} and the required branch to prepare the Git candidate."
         )
     if policy.local_checks:
         selection = "its preview_id" if policy.commit_branch is not None else "current=true"
-        lines.append(f"Run verify_changes with each required check name and {selection}.")
+        lines.append(
+            "After the last parent edit or integration, run verify_changes with each required "
+            f"check name and {selection}. A bundle check alone does not cover the combined result."
+        )
     return "\n".join(lines)
 
 
-def _mutated(dispatch: Item, facts: Mapping[str, JsonValue]) -> bool:
+def workspace_mutated(dispatch: Item, facts: Mapping[str, JsonValue]) -> bool:
     name = dispatch.payload.get("tool_name")
+    # Applied links have no regular-file receipt. A late conflict may also
+    # report a nonempty applied prefix despite an error status.
+    if name in (APPLY_BUNDLE_TOOL, "integrate_child_workspace") and facts.get("applied"):
+        return True
     if name in _FILE_MUTATORS:
         return bool(facts.get("file_changes"))
     paths = facts.get("paths")
@@ -201,28 +214,76 @@ def _local_checks(
     return tuple(verified), tuple(failed)
 
 
-def _child_dispositions(results: Sequence[ToolProof], parent: str) -> dict[str, Item]:
-    dispositions: dict[str, Item] = {}
+def child_disposition(
+    results: Sequence[ToolProof], allocation: Item, child: str,
+) -> tuple[str, tuple[str, ...]]:
+    """Match successful selections against a full inspection of this child.
+
+    Paths alone cannot distinguish two revisions or a mode-only change.
+    An empty selection cannot implicitly dispose of a worktree.
+    """
+    inspected: dict[str, Mapping[str, JsonValue]] = {}
+    expected: dict[str, JsonValue] = {}
+    applied: dict[str, JsonValue] = {}
+    full_review = False
+    # Cleanup settles the remainder. Keep the preceding reviews and successful
+    # applications independently auditable even after the worktree is gone.
+    receipts: list[str] = []
+    discarded = False
+    changed = False
     for dispatch, result, facts in results:
-        if dispatch.turn_id != parent or dispatch.payload.get("tool_name") != "integrate_child_workspace":
+        if (
+            dispatch.turn_id != allocation.turn_id or dispatch.seq <= allocation.seq
+            or dispatch.payload.get("tool_name") != "integrate_child_workspace"
+            or facts.get("child_thread_id") != child
+        ):
             continue
         args = dispatch.payload.get("arguments")
-        child, action = facts.get("child_thread_id"), facts.get("action")
-        if (
-            result.payload.get("status") != ResultStatus.OK or not isinstance(args, Mapping)
-            or not isinstance(child, str) or child != args.get("child_thread_id") or action != args.get("action")
-        ):
+        action = facts.get("action")
+        if not isinstance(args, Mapping) or args.get("child_thread_id") != child or args.get("action") != action:
             continue
-        if action == "discard" or (
-            action == "apply" and facts.get("conflicts") == () and isinstance(facts.get("bundle_id"), str)
-            and args.get("bundle_id") == facts["bundle_id"]
-        ):
-            dispositions[child] = result
-    return dispositions
+        if action == "apply" and facts.get("applied"):
+            changed = True
+        if result.payload.get("status") != ResultStatus.OK:
+            continue
+        if action == "discard":
+            receipts.append(result.item_id)
+            discarded = True
+            break
+        bundle = facts.get("bundle_id")
+        if not isinstance(bundle, str) or not bundle:
+            continue
+        if action == "inspect":
+            entries = facts.get("entry_ids")
+            if (
+                not isinstance(entries, Mapping) or tuple(entries) != facts.get("paths")
+                or not all(isinstance(value, str) and value for value in entries.values())
+            ):
+                continue
+            inspected[bundle] = entries
+            receipts.append(result.item_id)
+            if "paths" not in args:
+                expected = dict(entries)
+                full_review = True
+            elif full_review:
+                expected.update(entries)
+        elif action == "apply" and args.get("bundle_id") == bundle and facts.get("conflicts") == ():
+            selected = inspected.get(bundle)
+            if selected and facts.get("applied") == tuple(selected):
+                applied.update(selected)
+                receipts.append(result.item_id)
+
+    if full_review and expected and all(applied.get(path) == version for path, version in expected.items()):
+        return "applied", tuple(receipts)
+    if discarded:
+        return ("partial_discarded" if changed else "discarded"), tuple(receipts)
+    if changed:
+        return "partial", ()
+    return ("reviewed" if inspected else "unreviewed"), ()
 
 
 def _write_children(
-    store: Store, items: Sequence[Item], parent: str, dispositions: Mapping[str, Item],
+    store: Store, items: Sequence[Item], parent: str, results: Sequence[ToolProof],
     blockers: list[CompletionBlocker], proofs: list[str],
 ) -> None:
     for item in items:
@@ -239,10 +300,10 @@ def _write_children(
             blockers.append(CompletionBlocker("child_unresolved", child, "reconcile"))
         elif turn.status not in _TERMINAL:
             blockers.append(CompletionBlocker("child_active", child, "wait"))
-        elif (disposition := dispositions.get(child)) is None or disposition.seq <= item.seq:
+        elif not (disposition := child_disposition(results, item, child)[1]):
             blockers.append(CompletionBlocker("child_disposition_required", child))
         else:
-            proofs.append(disposition.item_id)
+            proofs.extend(disposition)
 
 
 def _publication(
@@ -351,7 +412,7 @@ def evaluate_completion(
         }
         scoped = tuple(item for item in items if item.turn_id in scoped_turns)
         results = tuple(dispatch_results(scoped))
-        mutation = max((result.seq for call, result, meta in results if _mutated(call, meta)), default=0)
+        mutation = max((result.seq for call, result, meta in results if workspace_mutated(call, meta)), default=0)
         facts.append(mutation)
 
         commit = None
@@ -380,7 +441,7 @@ def evaluate_completion(
             version = next(iter(versions))
 
         if policy.integrate_write_children:
-            _write_children(store, scoped, turn_id, _child_dispositions(results, turn_id), blockers, proofs)
+            _write_children(store, scoped, turn_id, results, blockers, proofs)
         if commit is not None and policy.publication is not None:
             publication = _publication(store, scoped, str(workspace), thread_id, policy.publication, commit)
             subject = policy.publication.kind

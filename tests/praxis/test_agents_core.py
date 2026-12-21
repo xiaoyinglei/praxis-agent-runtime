@@ -52,7 +52,7 @@ from praxis.protocol.items import ItemKind
 from praxis.protocol.json import JsonValue
 from praxis.protocol.models import ModelResponse, ModelToolCall, Usage
 from praxis.protocol.permission import PermissionUpdate
-from praxis.protocol.policy import PermissionPolicy, ToolRule, path_access, resolve_policy
+from praxis.protocol.policy import ToolRule, path_access, resolve_policy
 from praxis.protocol.sandbox import ToolExecContext
 from praxis.protocol.tools import (
     CancellationMode,
@@ -416,26 +416,33 @@ def test_spawn_small_request_granted_as_requested(workspace: Path) -> None:
     asyncio.run(scenario())
 
 
-def test_spawn_grant_exhausted_dimension_rejected_zero_write(workspace: Path) -> None:
+@pytest.mark.parametrize(("budget", "requested", "reason"), [
+    (Limits(tokens=1), None, "tokens"),
+    (Limits(), Limits(cost_micros=100), "pricing_unavailable"),
+    (Limits(), Limits(tokens=1000), "reserves 900 output tokens"),
+    (Limits(tokens=1800), None, "reserves 900 output tokens"),
+])
+def test_spawn_grant_exhausted_dimension_rejected_zero_write(
+    workspace: Path, budget: Limits, requested: Limits | None, reason: str,
+) -> None:
     holder: list[SubagentManager] = []
     results: list[Any] = []
 
     async def scenario() -> None:
-        tools = [_spawn_probe(holder, results)]
+        tools = [_spawn_probe(holder, results, requested=requested)]
         adapter = ScriptedAdapter(
             [_resp("", (("s1", "spawn_probe", {}),)), _resp("parent done")]
         )
-        # 父 tokens=1 → floor(1×0.5)=0 → grant.tokens=0 → ChildGrantError。
         parent = open_session(
-            workspace, adapter, tools=tools, thread_id="parent", budget=Limits(tokens=1)
+            workspace, adapter, tools=tools, thread_id="parent", budget=budget
         )
-        manager = SubagentManager(parent=parent, store=parent.store)
+        manager = SubagentManager(parent=parent, store=parent.store, output_reserve=900)
         holder.append(manager)
         try:
             result = await parent.submit("go")
             assert result.status is TurnStatus.COMPLETED
             assert isinstance(results[0], ChildGrantError)
-            assert "tokens" in str(results[0])
+            assert reason in str(results[0])
             # 拒绝 = 零写入:无 allocation、无子 turn。
             assert not any(
                 item.kind == ItemKind.CHILD_ALLOCATION for item in parent.store.read_items("parent")
@@ -1011,8 +1018,19 @@ def test_wait_timeout_does_not_cancel_driver_and_clamps(workspace: Path) -> None
             assert child_turn is not None and child_turn.status == "running"
             # 钳位:负值 → 0(立即返回,不拒绝)。
             assert (await manager.wait(handle.child_thread_id, timeout=-5)).state == "running"
+            # A second connection has no in-memory driver. Its wait must
+            # still observe the active child and the subsequent completion.
+            observer_store = Store(parent.store.db_path)
+            try:
+                observer = SubagentManager(parent=parent, store=observer_store)
+                waiting = asyncio.create_task(observer.wait(handle.child_thread_id, timeout=5))
+                await asyncio.sleep(0)
+                assert not waiting.done()
+                child_release.set()
+                assert (await waiting).conclusion == "child done"
+            finally:
+                observer_store.close()
             # 钳位:超大 → 60(不拒绝);子已终结时立即返回 done。
-            child_release.set()
             assert (await manager.wait(handle.child_thread_id, timeout=999)).state == "done"
         finally:
             child_release.set()
@@ -1052,9 +1070,13 @@ def test_send_appends_steering_to_child_thread(workspace: Path) -> None:
             ]
             assert len(steering) == 1
             assert steering[0].payload["text"] == "focus on tests"
-            assert steering[0].turn_id is None  # thread 级,与 Session.steer 同形
+            assert steering[0].turn_id == handle.child_root_turn_id
             child_release.set()
             assert (await manager.wait(handle.child_thread_id, timeout=5.0)).state == "done"
+            with pytest.raises(ValueError, match="no longer accepting"):
+                await manager.send(handle.child_thread_id, "too late")
+            assert [item for item in parent.store.read_items(handle.child_thread_id)
+                    if item.kind == ItemKind.STEERING] == steering
             with pytest.raises(ValueError):
                 await manager.send("no-such-child", "hello")
         finally:

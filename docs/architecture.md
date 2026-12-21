@@ -135,7 +135,7 @@ sequenceDiagram
 | 工作区 | 源码、项目权限、默认 `.praxis/praxis.sqlite` 与工作区工件。部分部署用 `--db-path` 指定独立数据库。 |
 | 宿主 | 模型与连接注册、凭据、插件安装。默认全局注册库为 `~/.config/praxis/config.sqlite`，配置目录可由 `PRAXIS_CONFIG_DIR` 指定。 |
 | 子进程 | 需要进程隔离的工具经过沙箱编译。当前运行时支持 macOS Seatbelt；其他平台的相关调用按权限管道拒绝执行。 |
-| 子代理 | 子任务分配与结果随父任务记录。受托写入的子任务可在隔离工作树工作，父任务检查候选改动与冲突后才集成。[子代理执行](../praxis/core/agents.py) · [工作树实现](../praxis/adapters/workspaces/git.py) |
+| 子代理 | 标准主会话默认装配协作工具。[请求组装](../praxis/core/request.py) 根据当步实际发布的工具、权限及子工作区模式提供角色指引。名额和本轮已派工数量从同一快照的分配记录与子 Turn 状态计算，压缩后仍然可查。分工决定由模型作出，只有工具调用能发起分配，执行时重新检查名额及预算。子任务在同库独立 Thread/Turn 执行，复用工具管道、权限和预算，借用父模型连接。状态转换与父通知在同一事务记录，等待和恢复从日志读取。写工作树独立，主代理审阅并按版本集成。完成策略可强制核对处置与最终验证。[子代理执行](../praxis/core/agents.py) · [状态通知](../praxis/core/statemachine.py) · [工作树实现](../praxis/adapters/workspaces/git.py) · [交付核对](../praxis/core/completion.py) |
 | 验证与发布 | Turn 终态、对快照执行的验证结果、Git 操作和远端 CI 各有自己的记录。Git 发布面向特定预览与目标。[本地交付](guide.md#核对变更与交付) · [远端观测](channels.md#观察-ci-与准备发布) |
 
 独立的 `rag` 命令由 `rag.cli` 提供。发行包同时包含 Praxis、RAG 及仍用于建模与配置的共享模块，入口声明见 [pyproject.toml](../pyproject.toml)。

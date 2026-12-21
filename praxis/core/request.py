@@ -14,6 +14,8 @@ from praxis.core.context import (
     to_messages,
 )
 from praxis.core.instructions import (
+    WORK_ALLOCATION,
+    collaboration_instructions,
     execution_instructions,
     project_instructions,
     read_scope_instructions,
@@ -43,11 +45,22 @@ def assemble_request(
     revisions = {t.definition.name: tool_revision(t) for t in selected}
     builtins = {t.definition.name for t in selected if t.source == "builtin"}
     system = deps.system_prompt
+    role = "off"
     if deps.use_agent_instructions:
-        system = execution_instructions(permissions, builtins) + system
+        role, collaboration = collaboration_instructions(
+            permissions, builtins, slots=work.worker_slots, worker_mode=deps.worker_mode,
+        )
+        system = execution_instructions(permissions, builtins, collaboration=collaboration) + system
     if deps.use_agent_instructions or permissions.external_read_dirs:
         system += read_scope_instructions(permissions, builtins)
     system += instructions
+    # Refresh the ownership decision only during planning. Keep host guidance in
+    # system context, never synthesize a user request or split tool call pairs.
+    planning = role == "proactive" and not work.assigned and "change" not in work.receipts
+    if planning and plan_item and (plan := latest_plan([plan_item])) and plan.explanation:
+        planning = False
+    if planning:
+        system += WORK_ALLOCATION
     visible = elide_old_tool_outputs(build_context(items, active_turn_id=turn_id))
     repeated = work.reads.project(visible)
     messages = [
@@ -116,4 +129,8 @@ def assemble_request(
         "tool_mode": deps.tool_mode, "deferred_count": len(step.deferred),
         **({"omitted_count": len(omitted)} if omitted else {}),
     }
+    if role != "off":
+        basis["collaboration"] = {
+            "role": role, "slots": work.worker_slots, "assigned": work.assigned, "planning": planning,
+        }
     return request, basis, count

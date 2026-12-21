@@ -33,6 +33,7 @@ class ItemKind(StrEnum):
     CANCEL_REQUEST = "cancel_request"
     BUDGET_EXTENSION = "budget_extension"
     CHILD_ALLOCATION = "child_allocation"
+    CHILD_RESULT = "child_result"
     APPROVAL_CONSUMED = "approval_consumed"
     PERMISSION_NOTICE = "permission_notice"
     MODEL_BUDGET_CLAIM = "model_budget_claim"

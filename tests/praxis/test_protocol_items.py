@@ -65,6 +65,7 @@ def test_item_kind_matches_registered_writer_vocabulary() -> None:
         "cancel_request",
         "budget_extension",
         "child_allocation",
+        "child_result",
         "approval_consumed",
         "permission_notice",
         "model_budget_claim",

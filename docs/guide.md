@@ -202,6 +202,46 @@ agent chat
 
 请求和浏览器流量上限可在宿主配置目录的 `web.json` 中设置。默认目录是 `~/.config/praxis`，也可以通过 `PRAXIS_CONFIG_DIR` 指定。已有配置时合并示例中的 `limits` 和 `browser` 两块。设置了 `PRAXIS_WEB_LIMITS` 时，运行时优先读取该变量指定的扁平请求上限文件。[请求和流量上限示例](../configs/web-limits.example.json)
 
+## 多代理协作与独立交付
+
+普通 `agent run` 和 `agent chat` 的主会话默认提供协作工具。只需描述开发目标。主代理会收到本轮可用名额和分工指引，模型决定是否委派。小任务、直接问答或无法独立推进的改动适合自己完成。用户也可以明确要求独自完成。
+
+复杂开发任务中，主代理应在进度说明或计划中交代分工依据。主代理负责当前阻塞项和最后集成。接口已经明确时，其他模块或黑盒测试可以由独立工作树中的子代理同步开发。只读审查适合检查当前工作区中的具体风险。计划只是安排，查看 `agent agent list` 和 `agent log` 确认分配和实际执行情况。
+
+需要强制检查交付时，在已有提交的 Git 仓库中把下面的策略保存为 `completion.json`，按[交付检查配置](#核对变更与交付)登记 `test`。
+
+```json
+{"version": 1, "integrate_write_children": true, "local_checks": ["test"]}
+```
+
+```bash
+agent run "分别让两个写子代理修复 CSV 解析和补充回归测试，检查并集成两边的改动" \
+  --thread parser --completion-policy completion.json
+agent agent list --thread parser
+agent agent show CHILD_THREAD_ID --thread parser
+agent log --thread parser
+agent status TURN_ID --thread parser
+```
+
+把 `CHILD_THREAD_ID` 换成列表里的子线程 ID，`TURN_ID` 换成父任务的 ID。策略不指定人数。`integrate_write_children` 要求处理本轮分配的每个写子代理，`local_checks` 要求在最终版本运行列出的检查。
+
+只读子代理共享父目录，写子代理从分配时的 Git HEAD 创建独立工作树，缺少父仓未提交的改动。主代理通过 `task` 和 `context_summary` 传递必要的需求原文、最新纠正、接口、负责范围及验收方法。依赖未提交内容时，把相关工作留在父仓或显式提供获准的输入。后续纠正由主代理用 `send_to_subagent` 转达，父对话不会整段复制。
+
+主代理可以继续自己的工作。`wait_subagent(scope="any", timeout=0)` 列出本轮子任务，把超时设为正数可等待状态变化。指定 `child_thread_id` 可查看结论或待批事项。暂停、中断和结束都会通知仍可继续的父 Turn。
+
+父代理尝试结束时若还有子任务运行，最多等待 60 秒，超时后暂停并报告 `completion_waiting`。前台 `run` 和 `resume` 遇到父任务待批时，也会给其他运行中的子任务最多 60 秒收尾，审批仍由操作人处理。关闭前台会话会中断仍在本进程运行的子任务。用 `agent status` 核对子 Turn 和线程，先分别处理审批、中断或结果未知的调用，再恢复暂停的父任务。恢复父任务不会代批或重启子任务。
+
+普通模式允许父代理在报告阻塞或保留候选方案后结束。查看 `agent status` 的 `integration` 字段。未审阅为 `unreviewed`，仅审阅为 `reviewed`，部分应用为 `partial`，按已审版本完整应用为 `applied`。手工合并的文件需要单独核对。批准清理后的 `discarded` 或 `partial_discarded` 表示已放弃剩余候选。配置本地检查后可单独调用 `verify_changes`。没有完成策略的协作任务只展示最后一次写入之后的当前版本检查回执，检查通过也可能仍有候选未处理。
+
+子代理从父任务剩余预算中分配额度。`spawn_subagent` 支持按步数或 token 数进一步收窄额度。`max_tokens` 是整个子任务的累计限额，通常留空。对于已注册模型，如果分配额扣除收尾预留后连单次模型输出预留都无法覆盖，创建工作树前即返回 `grant_exhausted`。实际调用还须计入输入和其他预算限制。只有模型配置了非零单价时才提供 `max_cost_micros`。缺少单价时，直接请求金额限额会在创建子工作区前被拒绝。
+
+1. 主代理先用 `integrate_child_workspace` 的 `inspect` 查看全部可读变更，核对基线提交、差异和 `parent_conflicts`。已提交到子工作树的改动也会参与比较。分批合入时，对每批 `paths` 重新检查，使用对应的 `bundle_id` 请求 `apply`。
+2. 预检发现冲突时整批不写入。安装期间遇到并发写入时，检查回执中的 `applied`、`conflicts` 和 `retained`，保留两边文件。可先集成无冲突的子集，再审阅剩余差异并在父仓手工合并。每次写入都要重新检查目标。
+3. 只合入一部分无法满足完成策略。确认不再需要剩余内容时，可以审批 `discard`。它删除整个子工作区，不能限定路径。空变更也需要明确处理。完成记录的 `proof_ids` 会保留清理前的审阅和成功应用回执，便于区分哪些改动已经合入、哪些需要从父仓编辑记录中核对。
+4. 最后一次集成后，在父工作区运行配置的检查。单个变更包的预检不能代替合并后的检查。需要人工补验时，可执行 `agent delivery verify --thread parser --check test --current --source-turn TURN_ID`，按提示批准检查并恢复原 Turn。若策略还要求提交，使用对应 Git 预览的 `--preview-id` 验证。
+
+[子代理执行与集成](../praxis/core/agents.py) · [完成条件](../praxis/core/completion.py) · [双子代理验收](../tests/praxis/acceptance/test_multi_child_integration.py)
+
 ## 核对变更与交付
 
 交付模式中的 `bash` 在没有 `.git` 的隔离副本中运行。查询实际 Git 候选请用 `agent delivery preview`。仅当命令已结束且派发、检查点、隔离副本的空差异记录和工具回执完全匹配时，该命令才不会阻止原生文件改动进入交付。非空候选或证据不全时仍需审查。命令退出码与文件差异分别判断，空差异不能证明测试通过。

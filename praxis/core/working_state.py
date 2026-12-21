@@ -26,6 +26,8 @@ class WorkingState:
 
     def __init__(self, turn_id: str, prior: Sequence[Item]) -> None:
         self.turn_id = turn_id
+        self.worker_slots: int | None = None
+        self.assigned = 0
         self.reads = ReadObservations(turn_id, ())
         self.discoveries = Discoveries(turn_id, ())
         self.scopes: tuple[str, ...] = ("AGENTS.md",)

@@ -24,6 +24,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import importlib.util
+import json
 import logging
 import os
 import secrets
@@ -93,7 +94,7 @@ from praxis.core.memory import MemoryDriver, memory_scope_matches, read_memory_s
 from praxis.core.permission import network_verdict, web_execution_verdict
 from praxis.core.recovery import sweep, sweep_orphan_command_jobs
 from praxis.core.session import AsyncCloser, Session
-from praxis.core.verification import verification_check
+from praxis.core.verification import verification_check, verification_checks
 from praxis.process_identity import may_own_process, probe_process_group
 from praxis.protocol.agents import (
     AGENT_ORCHESTRATION_NAMES,
@@ -1080,6 +1081,7 @@ class _ChildSpawn:
     """Assembly input for a child whose allocation has yet to be committed."""
 
     workspace_mode: WorkspaceMode
+    model_spec: ModelSpec | None = None
 
 
 def build_session(
@@ -1103,7 +1105,7 @@ def build_session(
     unit_costs: CostMicros | None = None,
     ceilings: Sequence[PermissionPolicy] = (),
     run_sweep: bool = True,
-    enable_subagents: bool = False,
+    enable_subagents: bool | None = None,
     subagent_limits: Mapping[str, int] | None = None,
     persist_always: bool = True,
     parent_tools: Mapping[str, Tool] | None = None,
@@ -1180,9 +1182,9 @@ def build_session(
     - ``run_sweep=False``:跳过打开即清扫(子 Session 构造用——同库已由父
       打开时 sweep 覆盖;见 build_child_session 的锁文件族说明)。
 
-    阶段4 T6(模型工具面,尾部默认零扰动):
-    - ``enable_subagents``(缺省 False,旧 parity):True 时表尾追加 agent
-      五件套(14+5=19;``tools=`` 整体替换路径同样追加,重名边界拒绝),
+    子代理工具面:
+    - 标准根会话默认启用子代理。``tools=`` 整体替换时须显式启用。
+      子会话不挂编排工具。启用时在表尾追加 agent 五件套(重名边界拒绝),
       并自动附加四件编排的 **session 域 ToolRule allow**(预算份额+子限额
       才是闸门;allow 只活在内存,绝不进 always 落盘);integrate 是
       DESTRUCTIVE,显式审批不可豁免(S5)。SubagentManager 在 Session 之后
@@ -1219,6 +1221,8 @@ def build_session(
         budget = replace(budget, steps=max_steps)
     options = SessionOptions(budget, enable_memory, enable_delivery, selected_completion, tool_mode)
     enable_delivery = options.enable_delivery
+    if enable_subagents is None:
+        enable_subagents = tools is None and parent_tools is None
     enable_subagents = enable_subagents or (
         selected_completion is not None and selected_completion.integrate_write_children
     )
@@ -1276,6 +1280,8 @@ def build_session(
                             resume_maintenance = resume_turn.binding.get("memory_maintenance") is True
                             enable_delivery = enable_delivery or resume_turn.binding.get("enable_delivery") is True
                             stored_completion = completion_from_binding(resume_turn.binding)
+                            if "enable_subagents" in resume_turn.binding:
+                                enable_subagents = resume_turn.binding["enable_subagents"] is True
                             enable_subagents = enable_subagents or (
                                 stored_completion is not None and stored_completion.integrate_write_children
                             )
@@ -1287,14 +1293,16 @@ def build_session(
                                 enable_memory = True
             finally:
                 probe.close()
+    owns_adapter = adapter is None
+    resolved_spec: ModelSpec | None
     if adapter is None:
         adapter, resolved_spec = _adapter_and_spec_from_registry(
             model, config_store, api_key_override=model_api_key,
         )
     else:
-        # 显式注入(测试/--scripted)没有可解析的 ModelSpec → 关闭自动压缩,
-        # 既有测试的 item 序列保持完全不变。
-        resolved_spec = None
+        # A child borrows the parent's client and inherits its context limits.
+        # Only the session that constructed the adapter may close it.
+        resolved_spec = _child_spawn.model_spec if _child_spawn is not None else None
     compact_limit_tokens = (
         default_compact_limit(resolved_spec) if resolved_spec is not None else None
     )
@@ -1323,6 +1331,9 @@ def build_session(
     if child_assembly is not None:
         child_workspace_mode = child_assembly.workspace_mode
         enable_memory = False
+    if child_workspace_mode is not None:
+        enable_subagents = False
+        enable_delivery = False
     # T5:默认从 Host 配置装配 command hooks(显式 hooks 参数=测试路径,完全
     # 绕过加载)。workspace 传已 resolve 的绝对路径(T3 相对路径角落收口)。
     hook_setup = hooks if hooks is not None else _host_hook_setup(root)
@@ -1438,7 +1449,7 @@ def build_session(
             )
             return browser_runtime.tools(), browser_runtime
 
-        has_browser_group = tools is None and parent_tools is None and any(
+        has_browser_group = child_workspace_mode is None and tools is None and parent_tools is None and any(
             tool.definition.name == "web_fetch" for tool in tool_seq
         )
         browser_seq, browser_integration = build_browser_tools() if has_browser_group else ((), None)
@@ -1500,7 +1511,11 @@ def build_session(
                     context.turn_id, checkpoint.checkpoint_id, inspection, source_bundle=inspection.bundle_id,
                 )
 
-            for agent_tool in create_agent_tools(lambda: manager_holder[0], record_bundle=record_child_bundle):
+            for agent_tool in create_agent_tools(
+                lambda: manager_holder[0],
+                cost_limit_available=effective_unit_costs is not None and not effective_unit_costs.is_zero,
+                record_bundle=record_child_bundle,
+            ):
                 tool_map[agent_tool.definition.name] = agent_tool
             # 四件编排的 session 域 allow:预算份额+子限额才是闸门(有意差异,
             # 对照表钉死)。session_rules 只活在内存——always 落盘(base ⊕
@@ -1615,7 +1630,7 @@ def build_session(
             + tuple(integrations)
             + ((browser_integration,) if browser_integration is not None else ())
             + ((web_client,) if web_client is not None else ())
-            + ((adapter,) if resolved_spec is not None and isinstance(adapter, (OpenAICompatAdapter, OllamaAdapter))
+            + ((adapter,) if owns_adapter and isinstance(adapter, (OpenAICompatAdapter, OllamaAdapter))
                else ())
         )
         # T11(Q6):memory driver 先于 Session 构造(不依赖 Session 引用;
@@ -1641,6 +1656,7 @@ def build_session(
                 limits=limits,
                 tool_subset=tool_subset,
                 workspace_mode=workspace_mode,
+                model_spec=resolved_spec,
             )
 
         delivery = DeliveryJournal(store, resolved_thread, root, GitDelivery(root))
@@ -1682,6 +1698,21 @@ def build_session(
         operator_tools = _operator_tools(
             root, store, resolved_thread, checkpoints, delivery, artifact_store, provisioner,
         )
+        if enable_subagents and not enable_delivery and tools is None:
+            # A configured parent check can verify an integration without
+            # enabling publication, commit tools or isolated command bundles.
+            try:
+                names = verification_checks(root)
+            except DeliveryError:
+                names = ()
+            if names:
+                if VERIFY_CHANGES_TOOL in tool_map:
+                    raise ValueError(f"tool name {VERIFY_CHANGES_TOOL!r} collides with the local verification tool")
+                verify = operator_tools[VERIFY_CHANGES_TOOL]
+                description = verify.definition.description + " Configured checks: " + json.dumps(names[:32])
+                tool_map[VERIFY_CHANGES_TOOL] = replace(verify, definition=replace(
+                    verify.definition, description=description,
+                ))
         if enable_delivery:
             bundles = BundleJournal(store, resolved_thread, root, artifact_store)
             if tools is None and parent_tools is None:
@@ -1733,6 +1764,9 @@ def build_session(
             budget=effective_budget,
             unit_costs=effective_unit_costs,
             child_session_factory=_child_session_factory,
+            worker_state=(
+                (lambda conn, turn: manager_holder[0].worker_state(conn, turn)) if enable_subagents else None
+            ),
             persist_always=effective_persist_always,
             child_workspace_mode=child_workspace_mode,
             memory=memory_driver,
@@ -1757,15 +1791,8 @@ def build_session(
             manager_holder.append(
                 SubagentManager(
                     parent=session, store=store, provisioner=provisioner,
-                    reconcile_workspace_writers=child_writers_inactive,
-                    save_bundle=effective_artifacts.put if effective_artifacts is not None else None,
-                )
-                if subagent_limits is None
-                else SubagentManager(
-                    parent=session,
-                    store=store,
-                    provisioner=provisioner,
-                    limits_cfg=subagent_limits,
+                    limits_cfg=subagent_limits if subagent_limits is not None else {},
+                    output_reserve=resolved_spec.max_output_tokens if resolved_spec is not None else None,
                     reconcile_workspace_writers=child_writers_inactive,
                     save_bundle=effective_artifacts.put if effective_artifacts is not None else None,
                 )
@@ -1837,6 +1864,7 @@ def build_child_session(
     limits: Limits,
     tool_subset: Sequence[Tool],
     workspace_mode: WorkspaceMode = "read_only",
+    model_spec: ModelSpec | None = None,
 ) -> Session:
     """子 Session 工厂(阶段4 T5;内部仍调 build_session——构造唯一点不破)。
 
@@ -1895,5 +1923,5 @@ def build_child_session(
         ceilings=parent.permissions.ceilings,
         db_path=parent.store.db_path,
         run_sweep=False,
-        _child_spawn=_ChildSpawn(workspace_mode),
+        _child_spawn=_ChildSpawn(workspace_mode, model_spec),
     )

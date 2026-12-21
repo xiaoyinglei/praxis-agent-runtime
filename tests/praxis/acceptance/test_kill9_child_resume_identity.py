@@ -125,7 +125,10 @@ def test_kill9_child_resume_rebuilds_read_only_veto(tmp_path: Path) -> None:
         identity = _wait_for_identity(out_file, proc)
         child_thread = identity["child_thread_id"]
         child_turn = identity["child_root_turn_id"]
+        parent_turn = identity["parent_turn_id"]
         _wait_for_child_call(store, child_thread, proc)
+        parent = get_turn(store, parent_turn)
+        assert parent is not None and parent.status == "running"
         # 子身份已钉进 binding(spawn 写端)。
         turn = get_turn(store, child_turn)
         assert turn is not None and turn.status == "running"
@@ -144,6 +147,7 @@ def test_kill9_child_resume_rebuilds_read_only_veto(tmp_path: Path) -> None:
         session = open_session(workspace, ScriptedAdapter([]), thread_id="parent")
         try:
             assert session.status(child_turn).status == "interrupted"
+            assert session.status(parent_turn).status == "interrupted"
         finally:
             session.close()
 
@@ -175,9 +179,27 @@ def test_kill9_child_resume_rebuilds_read_only_veto(tmp_path: Path) -> None:
 
     asyncio.run(_resume())
 
+    async def _resume_parent() -> None:
+        adapter = ScriptedAdapter([_response(_resp("recovered parent"))])
+        session = open_session(workspace, adapter, thread_id="parent", resume_turn_id=parent_turn)
+        try:
+            result = await session.resume(parent_turn, confirm=True)
+            assert result.output == "recovered parent" and result.status is TurnStatus.COMPLETED
+            assert adapter.last_request is not None
+            assert sum("child done" in m.content for m in adapter.last_request.messages) == 1
+            notices = [i.payload["status"] for i in session.items() if i.kind == ItemKind.CHILD_RESULT]
+            assert notices == ["interrupted", "paused", "completed"]
+            assert not any("outcome_unknown" in m.content for m in adapter.last_request.messages)
+            assert sum(i.kind == ItemKind.CHILD_ALLOCATION for i in session.items()) == 1
+        finally:
+            await session.aclose()
+
+    asyncio.run(_resume_parent())
+
     store2 = Store(db_path)
     try:
         items: list[Item] = store2.read_turn_items(child_turn)
+        assert sum(i.kind == ItemKind.TOOL_CALL and i.payload.get("call_id") == "h1" for i in items) == 1
         write_results = [
             item
             for item in items

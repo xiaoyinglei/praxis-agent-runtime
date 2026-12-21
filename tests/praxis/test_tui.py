@@ -166,12 +166,13 @@ def test_chat_reopens_a_turn_using_its_persisted_delivery_tools(workspace: Path)
     asyncio.run(run())
 
 
-def test_chat_does_not_add_current_policy_child_tools_to_an_older_turn(workspace: Path) -> None:
+@pytest.mark.parametrize("require_integration", [False, True])
+def test_chat_preserves_explicit_subagent_opt_out_on_resume(workspace: Path, require_integration: bool) -> None:
     async def run() -> None:
         thread_id = "older-delivery"
         original = open_session(
             workspace, ScriptedAdapter([]), thread_id=thread_id, budget=Limits(steps=0),
-            completion_policy=CompletionPolicy(),
+            completion_policy=CompletionPolicy(), enable_subagents=False,
         )
         try:
             paused = await original.submit("Prepare the delivery.")
@@ -180,7 +181,8 @@ def test_chat_does_not_add_current_policy_child_tools_to_an_older_turn(workspace
             await original.aclose()
         adapter = ScriptedAdapter([ModelResponse("done", (), Usage(1, 1), "stop")])
         current = open_session(
-            workspace, adapter, thread_id=thread_id, completion_policy=CompletionPolicy(integrate_write_children=True),
+            workspace, adapter, thread_id=thread_id,
+            completion_policy=CompletionPolicy(integrate_write_children=require_integration),
         )
         try:
             assert "integrate_child_workspace" in current.tools

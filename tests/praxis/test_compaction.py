@@ -460,6 +460,31 @@ def test_compaction_of_intervening_turn_keeps_late_receipt_paired(store: Store) 
     ]
 
 
+def test_child_result_survives_compaction_and_reopen_only_for_its_parent_turn(store: Store) -> None:
+    store.ensure_thread(THREAD)
+    store.append_items(THREAD, TURN, [
+        ItemEntry(ItemKind.USER_MESSAGE, {"text": "coordinate"}),
+        ItemEntry(ItemKind.MODEL_RESPONSE, {"content": "starting"}),
+        ItemEntry(ItemKind.CHILD_RESULT, {
+            "child_thread_id": "worker", "status": "completed", "conclusion": "unique child report",
+        }),
+        ItemEntry(ItemKind.MODEL_RESPONSE, {"content": "reviewing"}),
+    ])
+    adapter = _summary_adapter()
+    result = asyncio.run(maybe_compact(
+        store=store, adapter=adapter, thread_id=THREAD, turn_id=TURN,
+        items=store.read_items(THREAD), limit_tokens=1, keep_tail_items=0, measure_tokens=_measure,
+    ))
+    assert result is not None and result.compacted
+    assert adapter.last_request is not None
+    assert all("unique child report" not in m.content for m in adapter.last_request.messages)
+    reopened = ContextWindow(THREAD)
+    for turn, count in ((TURN, 1), ("other", 0), (TURN, 1)):
+        visible, _ = store.snapshot(lambda conn, current=turn: reopened.advance(conn, current))
+        messages = to_messages(visible, active_turn_id=turn)
+        assert sum("unique child report" in m.content for m in messages) == count
+
+
 def test_window_reads_retained_rows_and_concurrent_suffix_after_reopen(
     store: Store, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -89,19 +89,22 @@ _SPAWN_SCHEMA: dict[str, Any] = {
             "type": "string",
             "minLength": 1,
             "maxLength": MAX_TASK_CHARS,
-            "description": "Bounded task delegated to an isolated child agent.",
+            "description": "Self-contained assignment. State the goal, owned files, interface and acceptance check.",
         },
         "context_summary": {
             "type": "string",
             "maxLength": MAX_CONTEXT_SUMMARY_CHARS,
-            "description": "Only the parent context needed to complete this task.",
+            "description": (
+                "Only the relevant authorized requirements, latest corrections, interfaces, and known facts. "
+                "Quote exact constraints when needed. Omit unrelated history, credentials and private data."
+            ),
         },
         "max_tokens": {
             "type": "integer",
             "minimum": 1,
             "description": (
-                "Requested child model-token ceiling; granted only from this turn's "
-                "remaining budget (at most half per dimension), never minted."
+                "Optional cumulative token ceiling. Normally omit: the parent budget already bounds "
+                "the child. Each call needs room for its full input and the model's output reserve."
             ),
         },
         "max_cost_micros": {
@@ -118,8 +121,9 @@ _SPAWN_SCHEMA: dict[str, Any] = {
             "type": "string",
             "enum": ["read_only", "write"],
             "description": (
-                "read_only (default) shares the parent workspace with writes vetoed; "
-                "write isolates the child in a detached worktree snapshot (requires a git workspace)."
+                "read_only (default) can inspect current files, including local edits, without writing. "
+                "write starts from the committed Git snapshot only. Supply any necessary approved "
+                "uncommitted interface details in context_summary or keep dependent work local."
             ),
         },
     },
@@ -130,6 +134,10 @@ _SPAWN_SCHEMA: dict[str, Any] = {
 _WAIT_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {
+        "scope": {
+            "type": "string", "enum": ["any"],
+            "description": "Wait for a state change among this turn's running children. Use timeout=0 to list.",
+        },
         "child_thread_id": {
             "type": "string",
             "minLength": 1,
@@ -143,7 +151,7 @@ _WAIT_SCHEMA: dict[str, Any] = {
             "description": "Seconds to wait (0..60, default 10); expiry does not cancel the child.",
         },
     },
-    "required": ["child_thread_id"],
+    "oneOf": [{"required": ["child_thread_id"]}, {"required": ["scope"]}],
     "additionalProperties": False,
 }
 
@@ -198,8 +206,9 @@ _INTEGRATE_SCHEMA: dict[str, Any] = {
         "paths": {
             "type": "array",
             "items": {"type": "string", "minLength": 1, "maxLength": 4096},
+            "minItems": 1,
             "maxItems": 1000,
-            "description": "Optional relative-path subset to integrate (default: all changes).",
+            "description": "Relative paths for inspect or apply. Omit for all changes. Discard always removes all.",
         },
         "bundle_id": {
             "type": "string",
@@ -211,7 +220,6 @@ _INTEGRATE_SCHEMA: dict[str, Any] = {
     "additionalProperties": False,
 }
 
-_validate_spawn = json_schema_input(_SPAWN_SCHEMA, normalize_integers=True)
 _validate_wait = json_schema_input(_WAIT_SCHEMA)
 _validate_send = json_schema_input(_SEND_SCHEMA)
 _validate_cancel = json_schema_input(_CANCEL_SCHEMA)
@@ -274,6 +282,7 @@ def _sha_display(digest: str | None) -> str:
 def create_agent_tools(
     surface_provider: SurfaceProvider,
     *,
+    cost_limit_available: bool = True,
     record_bundle: Callable[[WorkspaceInspection, ToolExecContext], None] | None = None,
 ) -> tuple[Tool, ...]:
     """装配五件套(provider 延迟绑定 SubagentManager;composition 唯一调用点)。
@@ -306,7 +315,7 @@ def create_agent_tools(
             f"spawned subagent {handle.child_thread_id} "
             f"(workspace_mode={handle.workspace_mode}, workspace={handle.workspace})\n"
             f"grant: {json.dumps(grant, sort_keys=True)}\n"
-            "Use wait_subagent to collect its conclusion; the child keeps running until then.",
+            "Terminal results are reported to this turn. Use wait_subagent for status or the full conclusion.",
             {
                 "child_thread_id": handle.child_thread_id,
                 "child_root_turn_id": handle.child_root_turn_id,
@@ -322,6 +331,13 @@ def create_agent_tools(
         child_id = _child_id(arguments)
         raw_timeout = arguments.get("timeout", 10.0)
         timeout = float(raw_timeout) if isinstance(raw_timeout, (int, float)) else 10.0
+        if arguments.get("scope") == "any":
+            children = await surface.wait_any(timeout=timeout)
+            rows: tuple[JsonValue, ...] = tuple({
+                "child_thread_id": child.child_thread_id, "child_root_turn_id": child.child_root_turn_id,
+                "state": child.state,
+            } for child in children)
+            return _text_result(_WAIT_NAME, json.dumps(rows), {"children": rows})
         try:
             status = await surface.wait(child_id, timeout=timeout)
         except ValueError as exc:
@@ -335,7 +351,11 @@ def create_agent_tools(
             }
             for summary in status.pending_approvals
         )
-        text = f"subagent {child_id} state={status.state}\n{status.conclusion}"
+        text = f"subagent {child_id} state={status.state} turn={status.child_root_turn_id} reason={status.reason}"
+        if status.conclusion:
+            text += f"\n{status.conclusion}"
+        if status.unknown_calls:
+            text += f"\nUnresolved calls (do not replay): {', '.join(status.unknown_calls)}"
         if approvals:
             text += (
                 f"\npending approvals: {len(approvals)} "
@@ -347,6 +367,8 @@ def create_agent_tools(
             {
                 "child_thread_id": child_id,
                 "state": status.state,
+                "child_root_turn_id": status.child_root_turn_id,
+                "reason": status.reason,
                 "conclusion": status.conclusion,
                 "pending_approvals": approvals,
                 "unknown_calls": tuple(status.unknown_calls),
@@ -364,10 +386,10 @@ def create_agent_tools(
         try:
             await surface.send(child_id, message)
         except ValueError as exc:
-            return _error(_SEND_NAME, "child_not_found", str(exc))
+            return _error(_SEND_NAME, "child_not_found" if _unknown_child(exc) else "child_inactive", str(exc))
         return _text_result(
             _SEND_NAME,
-            f"steering delivered to subagent {child_id} (read at its next step boundary)",
+            f"steering queued for subagent {child_id} (read at its next step boundary)",
             {"child_thread_id": child_id},
         )
 
@@ -434,13 +456,18 @@ def create_agent_tools(
                 lines = [
                     f"workspace inspection for subagent {child_id}: "
                     f"{len(inspection.paths)} changed path(s), "
-                    f"tracked diff {inspection.diff_bytes} byte(s)",
+                    f"diff {inspection.diff_bytes} byte(s)",
                     "paths (preimage -> postimage sha256):",
                 ]
                 if inspection.bundle_id is not None:
                     lines.insert(1, f"bundle ID: {inspection.bundle_id}")
                 if inspection.bundle_artifact is not None:
                     lines.insert(2, f"bundle artifact: {inspection.bundle_artifact}")
+                if inspection.base_commit is not None:
+                    lines.insert(1, f"base commit: {inspection.base_commit}")
+                if inspection.parent_conflicts:
+                    lines.insert(-1, "Parent preimage conflicts (apply rechecks): "
+                                 + json.dumps(inspection.parent_conflicts, ensure_ascii=False))
                 for path in inspection.paths:
                     pre = inspection.preimages.get(path)
                     post = inspection.postimages.get(path)
@@ -470,6 +497,9 @@ def create_agent_tools(
                         "diff_truncated": inspection.diff_truncated,
                         "diff_bytes": inspection.diff_bytes,
                         "symlink_targets": dict(inspection.symlink_targets),
+                        "base_commit": inspection.base_commit,
+                        "parent_conflicts": inspection.parent_conflicts,
+                        "entry_ids": dict(inspection.entry_ids),
                         "bundle_id": inspection.bundle_id,
                         "bundle_artifact": inspection.bundle_artifact,
                     },
@@ -507,7 +537,13 @@ def create_agent_tools(
                     return ToolResult(
                         tool_call_id=PENDING_TOOL_CALL_ID,
                         tool_name=_INTEGRATE_NAME,
-                        content=(ToolContentBlock(type="text", data={"text": f"integrate_conflict: {bounded}"}),),
+                        content=(ToolContentBlock(type="text", data={"text": (
+                            f"integrate_conflict: {bounded}\n"
+                            f"Applied paths: {json.dumps(result.applied)}\n"
+                            f"Retained versions: {json.dumps(dict(result.retained))}\n"
+                            "Review the parent and preserved child diff. Inspect remaining paths separately "
+                            "before retrying. Keep the child until conflicts are resolved."
+                        )}),),
                         status=ResultStatus.ERROR,
                         is_error=True,
                         error_code="integrate_conflict",
@@ -520,12 +556,17 @@ def create_agent_tools(
                     "into the parent workspace:\n" + "\n".join(f"  {path}" for path in result.applied),
                     metadata,
                 )
+            if paths is not None or "bundle_id" in arguments:
+                return _error(_INTEGRATE_NAME, "invalid_discard_scope",
+                              "discard removes the entire child workspace and accepts no paths or bundle_id")
             surface.integrate_discard(child_id)
             return _text_result(
                 _INTEGRATE_NAME,
                 f"discarded workspace snapshot of subagent {child_id} "
                 "(idempotent: repeating discard is a no-op)",
-                {"child_thread_id": child_id, "action": "discard"},
+                # Only the isolated checkout was removed. No source files
+                # in the parent need attribution for a subsequent Git preview.
+                {"child_thread_id": child_id, "action": "discard", "coverage": "exact", "file_changes": ()},
             )
         except ChildActiveError as exc:
             return _error(_INTEGRATE_NAME, "child_still_active", str(exc))
@@ -535,7 +576,8 @@ def create_agent_tools(
             raise  # read_only 子/坏路径等:如实上抛,管道唯一归一 tool_error
 
     def orchestration_use(arguments: Mapping[str, JsonValue]) -> ResolvedUse:
-        return ResolvedUse(frozenset(), (ToolTarget(kind="subagent", value=_child_id(arguments)),))
+        target = "scope:any" if arguments.get("scope") == "any" else _child_id(arguments)
+        return ResolvedUse(frozenset(), (ToolTarget(kind="subagent", value=target),))
 
     def integrate_use(arguments: Mapping[str, JsonValue]) -> ResolvedUse:
         effects = (
@@ -547,20 +589,31 @@ def create_agent_tools(
             (ToolTarget(kind="subagent", value=_child_id(arguments)),),
         )
 
+    # Build the advertised contract and validator from the same session-local fields.
+    spawn_properties = dict(_SPAWN_SCHEMA["properties"])
+    if not cost_limit_available:
+        del spawn_properties["max_cost_micros"]
+    spawn_schema = {**_SPAWN_SCHEMA, "properties": spawn_properties}
     spawn = Tool(
         definition=ToolDefinition(
             name=_SPAWN_NAME,
             description=(
-                "Spawn an isolated subagent for a bounded task and return its child_thread_id "
-                "immediately (does not wait). The child runs in its own thread with a budget "
+                "Proactively delegate independent work in parallel. Returns child_thread_id immediately. "
+                "Implementation worker (write): assign a component behind an agreed interface while you build "
+                "the caller, or assign contract tests while you implement. Investigator (read_only): answer a "
+                "specific question in the current tree while you work elsewhere. Keep simple work local. "
+                "Children start with only your task and context_summary. Specify ownership, constraints, "
+                "interfaces, tests and the requested result. Relay later changes with send_to_subagent. "
+                "The child runs in its own thread with a budget "
                 "share carved from this turn's remaining budget (at most half per dimension); "
                 "it cannot spend beyond that share. Use wait_subagent to collect its conclusion. "
                 "workspace_mode read_only (default) shares this workspace with writes vetoed; "
-                "write requires a git workspace provisioner."
+                "write starts in a separate Git worktree at the parent commit, excluding dirty parent edits. "
+                "Review write results with integrate_child_workspace, resolve overlaps and test the combined changes."
             ),
-            input_schema=_SPAWN_SCHEMA,
+            input_schema=spawn_schema,
         ),
-        validate_input=_validate_spawn,
+        validate_input=json_schema_input(spawn_schema, normalize_integers=True),
         run=spawn_run,
         static_effects=frozenset(),
         resolve_use=lambda arguments: ResolvedUse(frozenset(), ()),
@@ -575,7 +628,9 @@ def create_agent_tools(
         definition=ToolDefinition(
             name=_WAIT_NAME,
             description=(
-                "Wait up to timeout seconds (0..60, default 10) for a subagent to finish and "
+                "Use scope=any to wait for the next worker change and list this turn's workers, "
+                "or scope=any with timeout=0 to list immediately. Alternatively give child_thread_id "
+                "to wait up to timeout seconds (0..60, default 10) for one subagent to finish and "
                 "return its state, conclusion, and pending approvals. Expiry does NOT cancel "
                 "the child; it keeps running. paused/interrupted children need a human to "
                 "resume their own session; this tool never approves on their behalf."
@@ -640,10 +695,12 @@ def create_agent_tools(
             description=(
                 "Inspect, apply, or discard a write-mode subagent's workspace changes. "
                 "The child must be terminal (completed/failed/cancelled). inspect returns "
-                "the changed paths, per-path preimage/postimage sha256, and a bounded diff "
-                "preview; apply re-checks every preimage and writes nothing on conflict "
-                "(both sides' bytes are preserved, error integrate_conflict); discard is "
-                "idempotent. Approval follows policy for inspect; apply and discard are destructive."
+                "the allocation base, paths, hashes, parent_conflicts, bounded diff and bundle_id. Inspect all paths "
+                "first. For a subset, inspect again with paths. Apply with the same paths and bundle_id. "
+                "Preflight conflicts write nothing. On integrate_conflict check applied, conflicts and retained "
+                "before retrying. Verify the combined parent changes after the last apply. "
+                "Discard removes the entire child worktree, including unapplied edits. It is idempotent. "
+                "Approval follows policy for inspect. Apply and discard are destructive."
             ),
             input_schema=_INTEGRATE_SCHEMA,
         ),

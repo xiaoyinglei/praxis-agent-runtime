@@ -52,10 +52,10 @@ class WorkspaceAppliedFile:
 class WorkspaceInspection:
     """T8 inspect 的读形:变更路径集 + 双方 sha256 表 + 有界 diff 预览。
 
-    - ``preimages``:HEAD(快照基线)侧逐路径 sha256;基线不存在 = None。
+    - ``preimages``:分配时的快照基线侧逐路径 sha256;基线不存在 = None。
       apply 的 preimage 复检以此为期望值(父仓快照后漂移 → conflict)。
     - ``postimages``:子工作区当前侧逐路径 sha256(删除 = None;非普通文件 = "")。
-    - ``diff_preview``:tracked diff 的 ≤200_000 字节预览(UTF-8 边界安全);
+    - ``diff_preview``:差异的 ≤200_000 字节预览(UTF-8 边界安全);
       ``diff_truncated``/``diff_bytes`` 如实披露截断与全文尺寸。
     - ``symlink_targets``(M1):变更路径中 symlink 的 readlink 目标文本
       (path → 目标)。untracked symlink 不进 diff 预览,审批人经此披露看见
@@ -72,6 +72,11 @@ class WorkspaceInspection:
     bundle_id: str | None = None
     bundle: bytes | None = field(default=None, repr=False)
     bundle_artifact: str | None = None
+    base_commit: str | None = None
+    # Stable across selections, including mode-only edits and symlink replacements.
+    entry_ids: Mapping[str, str] = field(default_factory=dict)
+    # Advisory only. Live parent observations never change the immutable bundle.
+    parent_conflicts: tuple[str, ...] = ()
 
 
 class ChildWorkspaceProvisioner(Protocol):
@@ -79,7 +84,7 @@ class ChildWorkspaceProvisioner(Protocol):
 
     - ``prepare``:在库外宿主目录建 detach 快照,返回子工作区路径;
       非 git 工作区抛 ``ChildWorkspaceRequiresGit``。
-    - ``diff``:子工作区相对 HEAD 的变更 bundle(含 untracked;格式常量唯一
+    - ``diff``:子工作区相对分配基线 的变更 bundle(含 untracked;格式常量唯一
       在 T7 实现侧);``paths`` 给定 = 只含该子集(精确文件或目录前缀)。
     - ``inspect``:T8 交付管道的读面(路径集/双方 sha 表/有界预览);
       bundle 格式对 core/tools 保持不透明。
@@ -124,6 +129,12 @@ class ManagedChildWorkspace:
 @runtime_checkable
 class ManagedChildWorkspaceProvisioner(ChildWorkspaceProvisioner, Protocol):
     """Durable ownership around the parent database's allocation transaction."""
+
+    def inspect(
+        self, ws: Path, *, paths: Sequence[str] | None = None,
+        read_allowed: Callable[[Path], bool] | None = None, allocation_id: str | None = None,
+        compare_parent: Path | None = None,
+    ) -> WorkspaceInspection: ...
 
     def prepare_for_allocation(
         self, parent_root: Path, child_thread_id: str, *, parent_db: Path,

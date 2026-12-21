@@ -25,6 +25,51 @@ class Capture(sdk.ScriptedAdapter):
             yield event
 
 
+@pytest.mark.parametrize(("options", "role"), [
+    ({}, "proactive"),
+    ({"mode": "never"}, "review_only"),
+    ({"subagent_limits": {"max_total": 0}}, "full"),
+    ({"enable_subagents": False}, None),
+    ({"policy": sdk.PermissionPolicy(tools=(sdk.ToolRule(pattern="spawn_subagent", decision="deny"),))}, None),
+])
+def test_collaboration_follows_published_capabilities(tmp_path: Path, options: dict, role: str | None) -> None:
+    adapter = Capture(RESP_DONE)
+    session = sdk.open_session(tmp_path, adapter, **options)
+    try:
+        assert asyncio.run(session.submit("A development request")).status == "completed"
+        response, = [i for i in session.items() if i.kind == "model_response"]
+        basis = response.payload["request_basis"]
+        assert basis.get("collaboration", {}).get("role") == role
+        system = adapter.sent[0].messages[0].content
+        assert ("Proactive delegation" in system) == (role in ("proactive", "review_only"))
+        assert ("workspace_mode=write" in system) == (role == "proactive")
+        assert ("<work_allocation>" in system) == (role == "proactive")
+        assert [m.content for m in adapter.sent[0].messages if m.role == "user"] == ["A development request"]
+        assert not any(i.kind == "child_allocation" for i in session.items())
+    finally:
+        session.close()
+
+
+@pytest.mark.parametrize("explain", [False, True])
+def test_planning_context_retires_on_explanation_or_actual_change(tmp_path: Path, explain: bool) -> None:
+    adapter = Capture(
+        _tool_resp("plan", "update_plan", {
+            "plan": [{"step": "Implement", "status": "in_progress"}],
+            **({"explanation": "The change is local and small."} if explain else {}),
+        }),
+        _tool_resp("edit", "write", {"path": "new", "content": "change"}),
+        RESP_DONE,
+    )
+    session = sdk.open_session(tmp_path, adapter)
+    try:
+        assert asyncio.run(session.submit("Implement")).status == "completed"
+        assert ["<work_allocation>" in r.messages[0].content for r in adapter.sent] == [True, not explain, False]
+        assert (tmp_path / "new").read_text() == "change"
+        assert not any(i.kind == "child_allocation" for i in session.items())
+    finally:
+        session.close()
+
+
 @pytest.mark.parametrize("change", ["steering", "instructions"])
 def test_basis_is_checked_again_after_waiting_for_the_writer(tmp_path: Path, monkeypatch, change: str) -> None:
     adapter = Capture(_tool_resp("old", "write", {"path": "file", "content": "stale"}), RESP_DONE)

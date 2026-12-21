@@ -15,6 +15,7 @@ from typer.testing import CliRunner
 from praxis.adapters.sandbox.base import probe_backend
 from praxis.adapters.workspaces.delivery import GitDelivery
 from praxis.core import turn as turn_runtime
+from praxis.core.agents import children_summary
 from praxis.core.completion import CompletionEvidence, evaluate_completion
 from praxis.core.delivery import DeliveryJournal
 from praxis.core.events import EventBus
@@ -580,5 +581,71 @@ def test_unknown_effects_block_plain_completion_and_keep_a_stable_digest(tmp_pat
         unknown = evaluate("first", "second")
         assert all(blocker.disposition == "reconcile" for blocker in unknown.blockers)
         assert evaluate("second", "first", "second").digest == unknown.digest
+    finally:
+        store.close()
+
+
+def test_split_child_delivery_requires_all_inspected_versions_and_fresh_parent_check(tmp_path: Path) -> None:
+    store = Store(tmp_path / "turns.sqlite")
+    try:
+        _create(store, tmp_path)
+        store.ensure_thread("child")
+        create_turn(store, turn_id="child-turn", thread_id="child", binding={"parent_turn_id": _TURN})
+        store.append_items(_ROOT, _TURN, [ItemEntry(ItemKind.CHILD_ALLOCATION, {
+            "child_thread_id": "child", "child_root_turn_id": "child-turn", "parent_turn_id": _TURN,
+            "workspace_mode": "write", "workspace": str(tmp_path / "child"), "allocation_id": "allocation",
+        })])
+        transition(store, EventBus(), "child-turn", TurnStatus.COMPLETED, reason="test")
+
+        def blockers() -> set[str]:
+            evidence = evaluate_completion(
+                store, turn_id=_TURN, thread_id=_ROOT, workspace=tmp_path,
+                policy=CompletionPolicy(integrate_write_children=True, local_checks=("unit",)),
+                current_check=lambda _receipt, _commit: "live-tree",
+            )
+            return {b.code for b in evidence.blockers}
+
+        def inspect(entries: dict[str, str], bundle: str, *, subset: bool) -> None:
+            args: dict[str, JsonValue] = {"child_thread_id": "child", "action": "inspect"}
+            if subset:
+                args["paths"] = tuple(entries)
+            _record(store, _TURN, "integrate_child_workspace", args, {
+                **args, "paths": tuple(entries), "entry_ids": entries, "bundle_id": bundle,
+            })
+
+        def apply(paths: tuple[str, ...], bundle: str, *, conflict: bool = False) -> None:
+            args: dict[str, JsonValue] = {
+                "child_thread_id": "child", "action": "apply", "bundle_id": bundle, "paths": paths,
+            }
+            _record(store, _TURN, "integrate_child_workspace", args, {
+                **args, "conflicts": paths if conflict else (), "applied": () if conflict else paths,
+                "file_changes": (),
+            }, status="error" if conflict else "ok")
+
+        def disposition() -> str | None:
+            child, = children_summary(store, _ROOT, _TURN)
+            assert child.state == "done"
+            return child.integration
+
+        assert disposition() == "unreviewed"
+        inspect({"a": "1", "b": "2"}, "f" * 64, subset=False)
+        _verification(store, _TURN, source_turn=None)
+        apply(("a", "b"), "f" * 64, conflict=True)
+        assert disposition() == "reviewed"
+        assert blockers() == {"child_disposition_required"}
+        inspect({"a": "1"}, "a" * 64, subset=True)
+        apply(("a",), "a" * 64)
+        assert disposition() == "partial"
+        assert blockers() == {"child_disposition_required", "local_check_required"}
+        _verification(store, _TURN, source_turn=None)
+        inspect({"b": "2"}, "b" * 64, subset=True)
+        apply(("b",), "b" * 64)
+        assert disposition() == "applied"
+        assert blockers() == {"local_check_required"}
+        _verification(store, _TURN, source_turn=None)
+        assert not blockers()
+        inspect({"a": "3", "b": "2"}, "c" * 64, subset=False)
+        assert disposition() == "partial"
+        assert blockers() == {"child_disposition_required"}
     finally:
         store.close()

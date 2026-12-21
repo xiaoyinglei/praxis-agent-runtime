@@ -2,7 +2,7 @@
 
 覆盖面:
 - schema 校验边界逐值(task/context_summary 20_000/20_001;wait timeout ≤60);
-- 开关默认关=零扰动;enable_subagents=True → 14+5=19(口径同步见
+- 标准主会话默认 14+5=19,可显式关闭(口径同步见
   test_default_table3b);子工具表不含五件(结构深度门);
 - spawn→wait 端到端(scripted 父子,真实管道);错误码面
   (grant_exhausted/child_limit_reached/child_not_found/child_still_active;
@@ -29,6 +29,7 @@ import json
 import subprocess
 import threading
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+from contextlib import aclosing
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -36,10 +37,13 @@ from uuid import uuid4
 
 import pytest
 
-from praxis.composition import build_child_session
+from praxis import composition
+from praxis.composition import build_child_session, build_session
+from praxis.core import turn as turn_runtime
 from praxis.core.agents import SubagentManager
 from praxis.core.permission import decide, network_verdict
 from praxis.core.statemachine import TurnStatus
+from praxis.interfaces.cli import main as cli_main
 from praxis.interfaces.sdk import ScriptedAdapter, open_session
 from praxis.protocol.agents import (
     AGENT_TOOL_NAMES,
@@ -48,16 +52,19 @@ from praxis.protocol.agents import (
     ChildHandle,
     ChildLimitError,
     ChildStatus,
+    ChildSummary,
     SubagentSurface,
 )
 from praxis.protocol.budget import UNLIMITED, Limits
 from praxis.protocol.items import ItemKind
 from praxis.protocol.json import JsonValue
 from praxis.protocol.models import (
+    CostMicros,
     ModelEvent,
     ModelMessage,
     ModelResponse,
     ModelSettings,
+    ModelSpec,
     ModelToolCall,
     ModelToolCallDelta,
     Usage,
@@ -190,6 +197,9 @@ class _StubSurface:
         if self.exc is not None:
             raise self.exc
         return self.status
+
+    async def wait_any(self, *, timeout: float = 10.0) -> tuple[ChildSummary, ...]:
+        return (ChildSummary("child-stub", "root-stub", "done"),)
 
     async def send(self, child_thread_id: str, message: str) -> None:
         self.calls.append(("send", {"child_thread_id": child_thread_id, "message": message}))
@@ -325,6 +335,9 @@ def test_spawn_schema_budget_and_workspace_mode_fields() -> None:
 
 def test_wait_schema_timeout_bounds() -> None:
     wait = _tools_by_name()["wait_subagent"]
+    assert wait.validate_input({"scope": "any", "timeout": 0})["scope"] == "any"
+    with pytest.raises(ToolValidationError):
+        wait.validate_input({"scope": "any", "child_thread_id": "c"})
     assert wait.validate_input({"child_thread_id": "c", "timeout": 60})["timeout"] == 60
     assert wait.validate_input({"child_thread_id": "c", "timeout": 0})["timeout"] == 0
     for bad in (60.5, -1, "10"):
@@ -377,12 +390,37 @@ def test_five_names_and_effects_declarations() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_default_off_no_agent_tools_and_no_session_rules(workspace: Path) -> None:
+def test_explicit_opt_out_no_agent_tools_and_no_session_rules(workspace: Path) -> None:
     async def scenario() -> None:
-        session = open_session(workspace, ScriptedAdapter([]), thread_id="off")
+        session = open_session(workspace, ScriptedAdapter([]), thread_id="off", enable_subagents=False)
         try:
             assert not (set(session.tools) & AGENT_TOOL_NAMES)
             assert session.permissions.session_rules == ()
+        finally:
+            await session.aclose()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("cost", [None, CostMicros(), CostMicros(output_per_1m=1)])
+def test_spawn_offers_only_enforceable_cost_limit(workspace: Path, cost: CostMicros | None) -> None:
+    async def scenario() -> None:
+        session = build_session(
+            workspace, ScriptedAdapter([]), tools=[], unit_costs=cost, enable_subagents=True,
+        )
+        try:
+            spawn = session.tools["spawn_subagent"]
+            props = spawn.definition.input_schema["properties"]
+            assert isinstance(props, Mapping)
+            args = {"task": "review", "max_cost_micros": 10}
+            if cost is None or cost.is_zero:
+                assert "max_cost_micros" not in props
+                with pytest.raises(ToolValidationError):
+                    spawn.validate_input(args)
+            else:
+                assert "max_cost_micros" in props
+                assert spawn.validate_input(args)["max_cost_micros"] == 10
+            assert spawn.validate_input({"task": "review", "max_steps": 3})["max_steps"] == 3
         finally:
             await session.aclose()
 
@@ -473,6 +511,9 @@ def test_spawn_wait_end_to_end_via_pipeline(workspace: Path) -> None:
             assert wait_results[0]["status"] == "ok"
             assert wait_results[0]["metadata"]["state"] == "done"
             assert wait_results[0]["metadata"]["conclusion"] == "child done"
+            assert inner.last_request is not None
+            assert sum("child done" in m.content for m in inner.last_request.messages) == 1
+            assert len([i for i in parent.items() if i.kind == ItemKind.CHILD_RESULT]) == 1
             # 子 items 写自己的 thread;context_summary 前置进子任务文本。
             child_items = parent.store.read_items(str(child_id))
             messages = [i for i in child_items if i.kind == ItemKind.USER_MESSAGE]
@@ -482,6 +523,143 @@ def test_spawn_wait_end_to_end_via_pipeline(workspace: Path) -> None:
             assert parent.result(result.turn_id).children_summary == result.children_summary
         finally:
             await parent.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_default_roster_wait_and_child_input_boundary(workspace: Path) -> None:
+    async def scenario() -> None:
+        release = asyncio.Event()
+        script = ScriptedAdapter([
+            _resp("", (("spawn", "spawn_subagent", {"task": "worker", "context_summary": "shared API"}),)),
+            _resp("", (("hold", "child_hang", {}),)),
+            _resp("", (("list", "wait_subagent", {"scope": "any", "timeout": 0}),)),
+            _resp("", (("wait", "wait_subagent", {"scope": "any", "timeout": 5}),)),
+            _resp("worker result"), _resp("parent result"),
+        ])
+        async with aclosing(open_session(
+            workspace, script, thread_id="parent", extra_tools=(_hang_tool("child_hang", release),),
+            reasoning_effort="high", subagent_limits={"max_concurrent": 1},
+        )) as parent:
+            async with asyncio.timeout(10), asyncio.TaskGroup() as group:
+                task = group.create_task(parent.submit("private parent text"))
+                while not task.done() and not any(
+                    i.kind in (ItemKind.TOOL_CALL, ItemKind.TOOL_RESULT) and i.payload["call_id"] == "wait"
+                    for i in parent.items()
+                ):
+                    await asyncio.sleep(0.01)
+                release.set()
+                result = await task
+            assert result.output == "parent result"
+            child, = result.children_summary
+            waits = _result_items(parent.store, result.turn_id, "wait_subagent")
+            assert [row["metadata"]["children"][0]["state"] for row in waits] == ["running", "done"]
+            assert waits[1]["metadata"]["children"][0]["child_thread_id"] == child.child_thread_id
+            messages = [i.payload["text"] for i in parent.store.read_turn_items(child.child_root_turn_id)
+                        if i.kind == ItemKind.USER_MESSAGE]
+            assert messages == ["shared API\n\nworker"]
+
+            def roles(turn_id: str):
+                return [
+                    i.payload["request_basis"]["collaboration"]
+                    for i in parent.store.read_turn_items(turn_id) if i.kind == ItemKind.MODEL_RESPONSE
+                ]
+
+            primary = {"role": "proactive", "slots": 1, "assigned": 1, "planning": False}
+            full = dict(primary, role="full", slots=0)
+            assert roles(result.turn_id) == [dict(primary, planning=True, assigned=0), full, full, primary]
+            worker = {"role": "read_only", "slots": None, "assigned": 0, "planning": False}
+            assert roles(child.child_root_turn_id) == [worker] * 2
+            binding = get_turn(parent.store, child.child_root_turn_id).binding
+            assert binding["reasoning_effort"] == "high" and binding["tool_mode"] == "auto"
+            assert script.last_request is not None
+            assert "<work_allocation>" not in script.last_request.messages[0].content
+            assert sum("worker result" in m.content for m in script.last_request.messages) == 1
+
+    asyncio.run(scenario())
+
+
+def test_parent_wait_is_bounded_and_does_not_cancel_worker(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(turn_runtime, "_CHILD_WAIT_SECONDS", 0.02)
+
+    async def scenario() -> None:
+        release = asyncio.Event()
+        script = ScriptedAdapter([
+            _resp("", (("spawn", "spawn_subagent", {"task": "worker"}),)),
+            _resp("", (("hold", "child_hang", {}),)),
+            _resp("premature"),
+            _resp("worker result"), _resp("reviewed"),
+        ])
+        session = open_session(workspace, script, extra_tools=(_hang_tool("child_hang", release),))
+        async with aclosing(session) as parent:
+            paused = await asyncio.wait_for(parent.submit("go"), timeout=5)
+            assert paused.status is TurnStatus.PAUSED and paused.reason == "completion_waiting"
+            child, = paused.children_summary
+            assert child.state == "running"
+            release.set()
+            async with asyncio.timeout(5):
+                while not any(i.kind == ItemKind.CHILD_RESULT for i in parent.items()):
+                    await asyncio.sleep(0.01)
+                result = await parent.resume(paused.turn_id)
+            assert result.output == "reviewed" and result.children_summary[0].state == "done"
+
+    asyncio.run(scenario())
+
+
+def test_registered_output_reserve_rejects_unstartable_worker_before_checkout(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    spec = ModelSpec(model_id="cloud", base_url="https://example.invalid/v1",
+                     context_window_tokens=100_000, max_output_tokens=12_000)
+    script = ScriptedAdapter([
+        _resp("", (("spawn", "spawn_subagent", {
+            "task": "parallel work", "workspace_mode": "write", "max_tokens": 13_000,
+        }),)),
+        _resp("local fallback"),
+    ])
+    monkeypatch.setattr(composition, "_adapter_and_spec_from_registry", lambda *a, **kw: (script, spec))
+
+    async def scenario() -> None:
+        async with aclosing(open_session(workspace, model="cloud")) as parent:
+            result = await parent.submit("go")
+            assert result.output == "local fallback" and not result.children_summary
+            receipt, = _result_items(parent.store, result.turn_id, "spawn_subagent")
+            assert receipt["error_code"] == "grant_exhausted"
+            assert "11700 usable tokens" in receipt["error_message"]
+            assert "12000 output tokens" in receipt["error_message"]
+
+    asyncio.run(scenario())
+
+
+def test_child_borrows_provider_connection_and_context_limits(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    spec = ModelSpec(model_id="cloud", base_url="https://example.invalid/v1", context_window_tokens=100_000)
+    adapter = composition.model_adapter_for(spec, "unused")
+    monkeypatch.setattr(composition, "_adapter_and_spec_from_registry", lambda *a, **kw: (adapter, spec))
+    closed = []
+    original = composition.OpenAICompatAdapter.aclose
+
+    async def close(client: Any) -> None:
+        closed.append(client)
+        await original(client)
+
+    monkeypatch.setattr(composition.OpenAICompatAdapter, "aclose", close)
+
+    async def scenario() -> None:
+        async with aclosing(open_session(workspace, model="cloud")) as parent:
+            assert parent.child_session_factory is not None
+            async with aclosing(parent.child_session_factory(
+                workspace=workspace, thread_id="child", limits=UNLIMITED, tool_subset=(), workspace_mode="read_only",
+            )) as child:
+                assert child.adapter is parent.adapter is adapter
+                assert child.model_alias == parent.model_alias == "cloud"
+                assert child._compact_limit_tokens == parent._compact_limit_tokens
+                assert child._compact_limit_tokens is not None
+            assert not closed
+        assert closed == [adapter]
 
     asyncio.run(scenario())
 
@@ -695,6 +873,9 @@ def test_paused_child_cancel_releases_slot_with_one_request(workspace: Path) -> 
             assert len([i for i in child_items if i.kind == ItemKind.CANCEL_REQUEST]) == 1
             assert get_turn(parent.store, allocations[0].payload["child_root_turn_id"]).status == "cancelled"
             assert len(allocations) == 2 and result.status == "completed"
+            assert [i.payload["status"] for i in parent.items() if i.kind == ItemKind.CHILD_RESULT] == [
+                "paused", "cancelled", "completed",
+            ]
         finally:
             await parent.aclose()
 
@@ -751,6 +932,9 @@ def test_cross_turn_spawn_still_bounded_by_family_max_total(workspace: Path) -> 
             # 第二个 turn:第一个子已终态,但全家族 max_total 累计口径仍拒。
             second = await parent.submit("again")
             assert second.status is TurnStatus.COMPLETED
+            basis = next(i.payload["request_basis"] for i in parent.store.read_turn_items(second.turn_id)
+                         if i.kind == ItemKind.MODEL_RESPONSE)
+            assert basis["collaboration"] == {"role": "full", "slots": 0, "assigned": 0, "planning": False}
             payload = _result_items(parent.store, second.turn_id, "spawn_subagent")[0]
             assert payload["error_code"] == "child_limit_reached"
             assert "total" in str(payload["error_message"])
@@ -768,7 +952,9 @@ def test_cross_turn_spawn_still_bounded_by_family_max_concurrent(workspace: Path
             [
                 _resp("", (("s1", "spawn_subagent", {"task": "c1"}),)),
                 _resp("", (("h1", "child_hang", {}),)),
-                _resp("turn one done"),
+                _resp("", (("approval", "integrate_child_workspace", {
+                    "action": "apply", "child_thread_id": "pending",
+                }),)),
                 _resp("", (("s2", "spawn_subagent", {"task": "c2"}),)),
                 _resp("turn two done"),
                 _resp("child done"),
@@ -785,7 +971,7 @@ def test_cross_turn_spawn_still_bounded_by_family_max_concurrent(workspace: Path
         store_holder.append(parent.store)
         try:
             first = await parent.submit("go")
-            assert first.status is TurnStatus.COMPLETED
+            assert first.status is TurnStatus.PAUSED and first.reason == "approval_required"
             assert first.children_summary[0].state == "running"
             # turn 1 的子仍 active(跨 turn 占用并发份额)→ turn 2 spawn 拒。
             second = await parent.submit("again")
@@ -1026,6 +1212,42 @@ def test_cancel_during_child_teardown_does_not_leak_store_writer(workspace: Path
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("finish", [True, False])
+def test_foreground_approval_preserves_child_and_reports_actual_state(workspace: Path, finish: bool) -> None:
+    async def scenario() -> None:
+        release = asyncio.Event()
+        script = ScriptedAdapter([
+            _resp("", (("spawn", "spawn_subagent", {"task": "worker"}),)),
+            _resp("", (("hold", "child_hang", {}),)),
+            _resp("", (("approval", "integrate_child_workspace", {
+                "action": "apply", "child_thread_id": "pending",
+            }),)),
+            _resp("worker finished"),
+        ])
+        parent = open_session(workspace, script, thread_id="parent", extra_tools=(_hang_tool("child_hang", release),))
+        paused = await parent.submit("do independent work")
+        assert paused.children_summary[0].state == "running"
+        if finish:
+            asyncio.get_running_loop().call_later(0.03, release.set)
+            result = await asyncio.wait_for(cli_main._close_foreground(parent, paused), timeout=5)
+        else:
+            result = await parent.close_foreground(paused, timeout=0.02)
+        assert result.status is TurnStatus.PAUSED and result.reason == "approval_required"
+        assert result.pending_approvals == paused.pending_approvals
+        child, = result.children_summary
+        assert child.state == ("done" if finish else "interrupted")
+        store = Store(workspace / ".praxis" / "praxis.sqlite")
+        try:
+            items = store.read_items("parent")
+            notice, = [i for i in items if i.kind == ItemKind.CHILD_RESULT]
+            assert notice.payload["status"] == ("completed" if finish else "interrupted")
+            assert not any(i.kind == ItemKind.APPROVAL_DECISION for i in items)
+        finally:
+            store.close()
+
+    asyncio.run(scenario())
+
+
 def test_session_close_converges_child_drivers_and_store_writers(workspace: Path) -> None:
     """③:Session.aclose 收尾链含 manager.aclose——关闭后无子 driver、
     无 Store 写者线程泄漏;子 turn 收敛 CANCELLED。"""
@@ -1036,7 +1258,9 @@ def test_session_close_converges_child_drivers_and_store_writers(workspace: Path
             [
                 _resp("", (("s1", "spawn_subagent", {"task": "child task"}),)),
                 _resp("", (("h1", "child_hang", {}),)),
-                _resp("parent done"),
+                _resp("", (("approval", "integrate_child_workspace", {
+                    "action": "apply", "child_thread_id": "pending",
+                }),)),
                 _resp("不可达"),
             ]
         )
@@ -1046,7 +1270,7 @@ def test_session_close_converges_child_drivers_and_store_writers(workspace: Path
         )
         try:
             result = await parent.submit("go")
-            assert result.status is TurnStatus.COMPLETED
+            assert result.status is TurnStatus.PAUSED and result.reason == "approval_required"
             assert result.children_summary[0].state == "running"
             allocations = [
                 item for item in parent.store.read_items("parent") if item.kind == ItemKind.CHILD_ALLOCATION

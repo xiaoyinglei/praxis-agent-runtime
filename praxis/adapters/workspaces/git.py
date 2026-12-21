@@ -9,15 +9,15 @@
   不可达(host_private_paths 逐字不变,S-3);
 - ``git -C parent worktree add --detach <path> HEAD``——detach 快照,父工作区
   未提交字节不入快照;integrate 走 diff/patch,不引入 branch merge;
-- diff bundle = ``git diff HEAD`` + ``git status --porcelain -z`` 的 untracked
+- diff bundle 对比分配时的提交和工作区原始字节,包含 untracked
   清单,自有格式(格式常量唯一在本模块);``.praxis``/``.git`` 在 diff 与
   apply 路径集都排除(子 always 策略文件绝不渗回父);
 - apply 逐文件 preimage sha256 复检:任一不一致 → conflicts 且整组不写;
-  ``git apply --check`` 后 ``git apply``,失败整组拒(``patch_failed`` parity);
+  安装期间出现并发修改时如实记录已应用与保留的文件;
 - R-T7-3(T8 收口):untracked 写入前对目标路径**祖先链**做 symlink
   confinement——悬空 symlink 祖先计 conflict;解析后越出 parent_root 的
   symlink 祖先计 conflict(否则 ENOENT→None 假匹配会半写/写出父仓);
-- T8 inspect:路径集 + HEAD/子两侧 sha256 表 + ≤200_000 字节 diff 预览
+- T8 inspect:路径集 + 基线/子两侧 sha256 表 + ≤200_000 字节 diff 预览
   (截断旗标 parity 旧 diff_limit);diff/inspect 支持 paths 子集;
 - 非 git 工作区 prepare 抛 ``ChildWorkspaceRequiresGit``(Q5)。
 
@@ -113,6 +113,7 @@ class _WorktreeOwner:
     git_admin: Path | None = None
     git_admin_inode: _Inode | None = None
     shadow_inode: _Inode | None = None
+    base_commit: str | None = None
 
     @property
     def base(self) -> Path:
@@ -212,9 +213,11 @@ def _read_owner(marker: Path) -> _WorktreeOwner:
             Path(data["git_admin"]) if data["git_admin"] is not None else None,
             pair("git_admin_inode") if data["git_admin_inode"] is not None else None,
             pair("shadow_inode") if data.get("shadow_inode") is not None else None,
+            data.get("base_commit"),
         )
         if (
             _validated_child_id(owner.child_thread_id) != marker.stem or owner.marker != marker
+            or owner.base_commit is not None and not re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", owner.base_commit)
             or not all(
                 path.is_absolute() and ".." not in path.parts for path in (owner.db, owner.parent, owner.git_common)
             )
@@ -961,7 +964,8 @@ def _decode_raw_bundle(bundle: bytes) -> tuple[_BundleEntry, ...]:
 
 def _inspect_bundle(entries: Sequence[_BundleEntry], tracked_diff: bytes) -> WorkspaceInspection:
     preimages = {entry.path: None if entry.before is None else entry.before[1] for entry in entries}
-    postimages = {entry.path: None if entry.after is None else _sha256(entry.after[1]) for entry in entries}
+    versions = {entry.path: _image(entry.after) for entry in entries}
+    postimages = {path: None if version is None else version[1] for path, version in versions.items()}
     links = {
         entry.path: os.fsdecode(entry.after[1])
         for entry in entries if entry.after is not None and entry.after[0] == "120000"
@@ -971,6 +975,10 @@ def _inspect_bundle(entries: Sequence[_BundleEntry], tracked_diff: bytes) -> Wor
     return WorkspaceInspection(
         tuple(preimages), preimages, postimages, preview, truncated, len(tracked_diff), links,
         bundle_id=_sha256(bundle), bundle=bundle,
+        entry_ids={
+            entry.path: _sha256(json.dumps([entry.before, versions[entry.path]], separators=(",", ":")).encode())
+            for entry in entries
+        },
     )
 
 
@@ -1093,8 +1101,8 @@ class GitWorktreeProvisioner:
 
     def _checkout_worktree(
         self, workspace: Path, common: Path, admin: Path, *, lease: int | None = None,
-    ) -> None:
-        """Populate the real worktree and index through fresh checkout configuration."""
+    ) -> str:
+        """Return the exact revision used to populate this checkout and index."""
         if (
             admin.parent != common / "worktrees"
             or _inode(admin.parent, directory=True) is None or _inode(admin, directory=True) is None
@@ -1125,6 +1133,8 @@ class GitWorktreeProvisioner:
             )
             if checkout.returncode != 0:
                 raise RuntimeError(f"git worktree checkout failed: {_bounded(checkout.stderr)}")
+
+        return head.decode("ascii")
 
     def _check_repository_root(self, parent: Path) -> None:
         probe = self._git(parent, parent, ("rev-parse", "--show-toplevel"))
@@ -1242,8 +1252,8 @@ class GitWorktreeProvisioner:
                 raise OSError("Git did not register the child worktree")
             owner = replace(owner, git_admin=registration[0], git_admin_inode=registration[1])
             _write_owner(owner)
-            self._checkout_worktree(workspace, common, registration[0], lease=lease)
-            _write_owner(replace(owner, phase="ready"))
+            base_commit = self._checkout_worktree(workspace, common, registration[0], lease=lease)
+            _write_owner(replace(owner, phase="ready", base_commit=base_commit))
             yield workspace
 
     @staticmethod
@@ -1439,13 +1449,28 @@ class GitWorktreeProvisioner:
 
     def inspect(
         self, ws: Path, *, paths: Sequence[str] | None = None,
-        read_allowed: Callable[[Path], bool] | None = None,
+        read_allowed: Callable[[Path], bool] | None = None, allocation_id: str | None = None,
+        compare_parent: Path | None = None,
     ) -> WorkspaceInspection:
         """Read raw entries without giving Git access to live bytes or index refresh."""
         workspace = Path(ws)
         subset = _validated_subset(paths) if paths is not None else None
+        marker = workspace.parent / _OWNER_DIR / (workspace.name + ".json")
+        base_commit = None
+        if allocation_id is not None or compare_parent is not None or os.path.lexists(marker):
+            owner = _read_owner(marker)
+            if (
+                owner.phase != "ready" or owner.workspace != workspace
+                or allocation_id is not None and owner.allocation_id != allocation_id
+                or compare_parent is not None and compare_parent != owner.parent
+                or _inode(workspace / ".git", directory=False) is None
+                or _inode(workspace, directory=True) != owner.workspace_inode
+                or self._registration(owner, workspace) is None
+            ):
+                raise OSError("child workspace ownership changed before inspection")
+            base_commit = owner.base_commit
         head: dict[str, tuple[str, str]] = {}
-        for record in self._inspect_git(workspace, "ls-tree", "-r", "-z", "HEAD").split(b"\0"):
+        for record in self._inspect_git(workspace, "ls-tree", "-r", "-z", base_commit or "HEAD").split(b"\0"):
             if record:
                 meta, raw_path = record.split(b"\t", 1)
                 mode, kind, oid = meta.decode("ascii").split()
@@ -1493,11 +1518,31 @@ class GitWorktreeProvisioner:
             (raw, (head[raw][0], old_blobs[raw]) if raw in head else None, current)
             for raw, current in selected.items()
         ]
-        return self._bundle_inspection(
-            [(raw, prior, current) for raw, prior, current in pairs
-             if _inspection_link_allowed(workspace, Path(raw), prior, read_allowed)],
-            set(raw for raw, tracked in index.items() if tracked),
-        )
+        visible = [
+            (raw, prior, current) for raw, prior, current in pairs
+            if _inspection_link_allowed(workspace, Path(raw), prior, read_allowed)
+        ]
+        # New regular files are reviewable before apply. Untracked links
+        # remain disclosed separately by target without rendering their bytes.
+        preview_paths = {
+            raw for raw, _, current in visible if index.get(raw) or current is not None and current[0] != "120000"
+        }
+        inspection = self._bundle_inspection(visible, preview_paths)
+        conflicts = []
+        if compare_parent is not None:
+            parent_fd = os.open(compare_parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                for raw, prior, _ in visible:
+                    try:
+                        actual = _parent_image(parent_fd, compare_parent, compare_parent / raw)
+                    except OSError:
+                        conflicts.append(raw)
+                    else:
+                        if actual.blob != prior:
+                            conflicts.append(raw)
+            finally:
+                os.close(parent_fd)
+        return replace(inspection, base_commit=base_commit, parent_conflicts=tuple(conflicts))
 
     def capture_bundle(
         self, before: Path, after: Path, *, read_allowed: Callable[[Path], bool],
