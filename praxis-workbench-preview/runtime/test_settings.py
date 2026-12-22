@@ -6,7 +6,7 @@ from contextlib import closing
 import pytest
 from bridge import Bridge
 
-from praxis.interfaces.sdk import ModelConfigStore
+from praxis.interfaces.sdk import ConnectionEntry, ModelConfigStore
 from praxis.protocol.items import ItemKind
 from praxis.store.log import ItemEntry, Store
 from praxis.store.turns import create_turn
@@ -344,3 +344,25 @@ def test_selected_skill_and_attachment_are_durable_before_submit(monkeypatch, tm
         )
 
     asyncio.run(run())
+
+
+def test_desktop_cannot_retarget_an_existing_connection(tmp_path, monkeypatch):
+    monkeypatch.setenv("PRAXIS_CONFIG_DIR", str(tmp_path / "config"))
+    connection = ConnectionEntry("desktop-coder", "ollama", "http://127.0.0.1:11434")
+    with closing(ModelConfigStore()) as store:
+        store.upsert_connection(connection)
+        before = store.revision
+    bridge = Bridge(None)
+    try:
+        with pytest.raises(ValueError, match="其他端点"):
+            asyncio.run(bridge.handle({
+                "op": "model-save", "provider": "ollama", "model": "coder",
+                "base_url": "http://127.0.0.1:11555", "default": True,
+            }))
+        with closing(ModelConfigStore()) as store:
+            assert store.revision == before
+            assert store.get_connection(connection.name) == connection
+            assert store.get("coder") is None
+            assert store.default_model() is None
+    finally:
+        bridge.temporary_config.cleanup()

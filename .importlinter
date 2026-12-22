@@ -1,16 +1,14 @@
 [importlinter]
 root_packages =
-    agent_runtime
     praxis
     rag
 
-[importlinter:contract:shared_modeling_rag_boundary]
-name = Shared modeling code does not depend on RAG
-type = forbidden
-source_modules =
-    agent_runtime
-forbidden_modules =
+[importlinter:contract:independent_products]
+name = RAG and Praxis do not depend on each other
+type = independence
+modules =
     rag
+    praxis
 
 [importlinter:contract:praxis_layers]
 name = Praxis layers point downward only
@@ -41,14 +39,6 @@ forbidden_modules =
     praxis.tools
     praxis.adapters
     praxis.interfaces
-
-[importlinter:contract:praxis_no_legacy]
-name = Praxis never imports the legacy runtime
-type = forbidden
-source_modules =
-    praxis
-forbidden_modules =
-    agent_runtime
 
 [importlinter:contract:praxis_verify_offline]
 name = Praxis write path never calls verify

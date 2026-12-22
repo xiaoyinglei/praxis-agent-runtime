@@ -501,9 +501,10 @@ def test_revoke_during_discovery_closes_owner_before_second_server(tmp_path: Pat
         channels.revoke("github")
         return object(), stack, None
 
-    config_path = tmp_path / "fake-config.json"
+    config_path = tmp_path.parent / f"{tmp_path.name}-mcp.json"
     config_path.write_text("{}")
-    monkeypatch.setattr(mcp_manager, "resolve_mcp_config_path", lambda _: config_path)
+    config_path.chmod(0o600)
+    monkeypatch.setenv("PRAXIS_MCP_CONFIG", str(config_path))
     monkeypatch.setattr(mcp_manager, "load_mcp_configs", lambda *_: (fixture_config("first"), fixture_config("second")))
     monkeypatch.setattr(mcp_manager, "_open_one", open_first)
     monkeypatch.setattr(mcp_manager, "mcp_tools_for_connection", lambda *_, **__: ())

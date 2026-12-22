@@ -1,10 +1,4 @@
-"""协议层 Tool ACI:瘦身后的工具契约(设计 §5.1)。
-
-移植自旧 agent_runtime/tools/tool.py 的公开契约与校验逻辑,并刻意删除:
-normalize_output/NormalizedToolOutput(run 直接返回 ToolResult)、output_schema、
-execution_revision、approval_profile、stream/continuation/after_commit、
-committed_file_changes,以及约 600 行的 pydantic_input 审计机器。
-builtins 一律使用 json_schema_input。
+"""工具通过 json_schema_input 校验输入，执行后直接返回 ToolResult。
 """
 
 from __future__ import annotations

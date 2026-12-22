@@ -63,8 +63,8 @@ from praxis.protocol.tools import (
 )
 from praxis.protocol.workspaces import DIFF_PREVIEW_LIMIT_BYTES, WorkspaceInspection, WorkspaceMode
 from praxis.tools.builtins.delivery import file_change_payload
-from praxis.tools.builtins.filesystem import PENDING_TOOL_CALL_ID
 from praxis.tools.builtins.read_access import permission_sources
+from praxis.tools.builtins.results import PENDING_TOOL_CALL_ID
 
 # 旧 subagent.py:52-59 parity:task/context_summary 的有界字符上限。
 MAX_TASK_CHARS = 20_000

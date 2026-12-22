@@ -34,12 +34,26 @@ const $ = id => document.getElementById(id);
 const num = value => new Intl.NumberFormat("en-US").format(value);
 const clock = () => new Intl.DateTimeFormat("zh-CN", {hour: "2-digit", minute: "2-digit", hourCycle: "h23"}).format();
 const bridge = window.webkit?.messageHandlers?.workbench;
-const LIVE = window.praxisLiveMode === true;
+const STATUS = {
+  idle: "待发起", running: "进行中", waiting: "等待审批",
+  failed: "失败", completed: "已完成", stopped: "已停止", interrupted: "可恢复"
+};
+
+function makeThread(id, workspace, title, updated) {
+  return {
+    id, workspace, title, updated, stage: "idle", seq: 0, turnCount: 0, events: [],
+    run: null, mode: "manual", scenario: "standard", draft: "", caret: [0, 0, "none"],
+    editorScroll: 0, focus: "none", inspector: true, view: "overview", detail: null, detailFrom: "overview",
+    anchor: null, follow: true, unread: false
+  };
+}
+
+
 const scroll = $("scroll");
 const timeline = $("timeline");
 const draft = $("draft");
 const timers = new Map();
-const copies = new Map([["result-code", EXAMPLE]]);
+const copies = new Map(LIVE ? [] : [["result-code", EXAMPLE]]);
 const reviewTabs = [["overview", "概览"], ["changes", "变更"], ["usage", "用量"]];
 let shownThread = null;
 let scrollSave = null;
@@ -651,6 +665,7 @@ document.addEventListener("click", event => {
   if ("back" in data) selectTab(threadNow().detailFrom);
   if (data.locate) locate(data.locate);
   if (data.copy) void copyText(data.copy);
+  if (LIVE) return;
   if (data.decision) decide(data.turn, Number(data.request), data.decision);
   if (data.recover) recover(data.recover);
   if ("stop" in data) stop();
@@ -720,195 +735,7 @@ window.addEventListener("pagehide", () => {
   save();
 });
 
-const INTRO = [
-  "我先检查会话输出的追加路径和历史视口。",
-  "正在核对滚轮和拖选是否能独立于流式渲染工作。",
-  "发现自动跟随条件覆盖了用户浏览旧内容的状态。"
-];
-const VERIFY = [
-  "已保留当前阅读锚点。只有接近尾部且没有文字选区时，视口才继续跟随输出。",
-  "现在检查长回复末尾、代码复制和回归测试。"
-];
-const MAIN_TEXT = "修复已进入审查。你可以打开两个文件的 Diff，并核对测试命令、退出码和输出。";
-
-function start() {
-  const thread = threadNow();
-  const input = draft.value.trim();
-  if (!input || ["running", "waiting", "interrupted"].includes(thread.stage)) return;
-  if (!thread.turnCount && thread.title === "新会话") {
-    const first = [...input.split("\n")[0]];
-    thread.title = first.slice(0, 23).join("") + (first.length > 23 ? "…" : "");
-  }
-  thread.updated = clock();
-  newRun(thread, "inspect");
-  event(thread, "message", {role: "user", text: input});
-  thread.draft = "";
-  thread.caret = [0, 0, "none"];
-  thread.editorScroll = 0;
-  thread.focus = "editor";
-  restoreEditor(thread);
-  thread.follow = true;
-  thread.unread = false;
-  thread.view = "overview";
-  thread.detail = null;
-  thread.stage = "running";
-  announce("任务已发起");
-  stream(thread, INTRO, finishInspection);
-}
-function stream(thread, chunks, finish, delay = 610) {
-  const item = event(thread, "stream", {role: "assistant", text: ""});
-  thread.run.streamOffset = 0;
-  thread.run.streamItem = item.id;
-  thread.run.streamStarted = true;
-  updateThread(thread, true);
-  driveStream(thread, item, chunks, finish, delay);
-}
-function driveStream(thread, item, chunks, finish, delay) {
-  const turn = thread.run.id;
-  const step = () => {
-    if (thread.stage !== "running" || thread.run.id !== turn) return;
-    const offset = thread.run.streamOffset;
-    if (offset === chunks.length) {
-      timers.delete(thread.id);
-      item.type = "message";
-      thread.run.streamStarted = false;
-      delete thread.run.streamItem;
-      finish(thread, item);
-      return;
-    }
-    item.text += (offset === 0 ? "" : "\n\n") + chunks[offset];
-    thread.run.streamOffset += 1;
-    followStream(thread, item);
-    save();
-    timers.set(thread.id, setTimeout(step, delay));
-  };
-  timers.set(thread.id, setTimeout(step, delay));
-}
-function updateThread(thread, newOutput = false) {
-  if (state.active === thread.id) {
-    paint({countUnread: newOutput});
-  } else {
-    if (newOutput) thread.unread = true;
-    renderSidebar();
-  }
-  save();
-}
-function finishInspection(thread) {
-  event(thread, "evidence", {refs: ["read", "web"]});
-  thread.run.requests.push(usage(1, 2184, 382, 1536));
-  if (thread.run.scenario === "long") {
-    thread.run.phase = "long";
-    const paragraphs = longParagraphs().split("\n\n");
-    stream(thread, ["长回复样例 · 开始", ...paragraphs, "长回复样例 · 结束"], finishLong, 260);
-  } else if (thread.run.mode === "auto" && !workspaceFor(thread).requiresApproval) {
-    beginVerification(thread);
-  } else {
-    thread.run.phase = "approval";
-    requestApproval(thread);
-    thread.stage = "waiting";
-    if (state.active === thread.id) announce("等待工具执行审批");
-    updateThread(thread, true);
-  }
-}
-function finishLong(thread, item) {
-  item.code = EXAMPLE;
-  thread.run.requests.push(usage(2, 3825, 4510, 0, "estimated"));
-  thread.run.phase = "done";
-  thread.stage = "completed";
-  event(thread, "result", {title: "长回复已完整保留", text: "你可以从最早消息滚动回来，再拖选或复制正文和代码。"});
-  updateThread(thread, true);
-}
-function decide(turn, requestSeq, verdict) {
-  const thread = threadNow();
-  const request = thread.events.find(item => item.type === "approval" && item.seq === requestSeq && item.turn === turn);
-  const tail = thread.events.at(-1);
-  if (!request || thread.stage !== "waiting" || thread.run?.id !== turn || getDecision(thread, request) ||
-      tail?.type !== "statusItem" || tail.turn !== turn || tail.request !== requestSeq) {
-    toast("此审批已失效，请核对当前请求。");
-    return;
-  }
-  event(thread, "decision", {request: request.seq, pause: tail.seq, verdict});
-  if (verdict === "deny") {
-    thread.run.phase = "denied";
-    thread.stage = "stopped";
-    event(thread, "result", {title: "已按你的决定停止", text: "本次请求未执行。工具证据和审批结果保留在原轮次。"});
-    announce("已拒绝工具执行");
-    updateThread(thread, true);
-    return;
-  }
-  announce("已允许本次请求，继续执行");
-  beginVerification(thread);
-}
-function beginVerification(thread) {
-  thread.stage = "running";
-  thread.run.phase = "verify";
-  stream(thread, VERIFY, finishVerification, 780);
-}
-function finishVerification(thread) {
-  const run = thread.run;
-  run.requests.push(usage(run.requests.length + 1, 2632, 618, 2048));
-  if (run.scenario === "failure" && !run.recovered) {
-    event(thread, "evidence", {refs: ["failedTest"]});
-    run.phase = "test-failed";
-    thread.stage = "failed";
-    event(thread, "failure", {reason: "回归测试退出码为 1，阅读锚点断言失败。"});
-    if (state.active === thread.id) announce("回归测试失败，可从失败点恢复");
-  } else {
-    event(thread, "evidence", {refs: ["tests"]});
-    run.phase = "done";
-    thread.stage = "completed";
-    event(thread, "message", {role: "assistant", text: MAIN_TEXT, code: EXAMPLE});
-    event(thread, "result", {title: "验证已完成", text: "2 个文件可审查，10 项回归测试通过。", review: true});
-    if (state.active === thread.id) announce("验证已完成，可以审查变更");
-  }
-  updateThread(thread, true);
-}
-function recover(turn) {
-  const thread = threadNow();
-  if (thread.run?.id !== turn || !["failed", "interrupted"].includes(thread.stage)) return;
-  const wasFailed = thread.stage === "failed";
-  event(thread, "recovery", {text: wasFailed ? "保留失败日志，使用同一轮次再次验证阅读锚点。" : "读取已保存的进度，继续当前阶段。"});
-  thread.stage = "running";
-  announce("正在恢复同一轮次");
-  if (wasFailed) {
-    thread.run.recovered = true;
-    beginVerification(thread);
-    return;
-  }
-  const item = thread.events.find(entry => entry.id === thread.run.streamItem);
-  if (!item || item.type !== "stream") {
-    thread.stage = "stopped";
-    updateThread(thread, true);
-    return;
-  }
-  const phase = thread.run.phase;
-  const chunks = phase === "long" ? ["长回复样例 · 开始", ...longParagraphs().split("\n\n"), "长回复样例 · 结束"] :
-    phase === "inspect" ? INTRO : VERIFY;
-  const finish = phase === "long" ? finishLong : phase === "inspect" ? finishInspection : finishVerification;
-  updateThread(thread, true);
-  driveStream(thread, item, chunks, finish, phase === "long" ? 260 : 610);
-}
-function stop() {
-  const thread = threadNow();
-  if (thread.stage !== "running") return;
-  clearTimeout(timers.get(thread.id));
-  timers.delete(thread.id);
-  thread.stage = "interrupted";
-  event(thread, "interrupted");
-  announce("执行已暂停，可以恢复");
-  updateThread(thread, true);
-}
-
-if (LIVE) {
-  bootstrapLive();
-} else {
-  $("window-state").hidden = false;
-  for (const thread of state.threads) {
-    if (thread.stage === "running") {
-      thread.stage = "interrupted";
-      event(thread, "interrupted");
-    }
-  }
-}
+if (LIVE) bootstrapLive();
+else bootstrapPreview();
 paint();
 save();

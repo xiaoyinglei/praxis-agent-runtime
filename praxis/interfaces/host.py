@@ -25,12 +25,12 @@ from praxis.interfaces.sdk import (
     ModelResponse,
     ScriptedAdapter,
     Session,
-    connect_mcp_servers,
+    SessionOptions,
     load_scripted_responses,
     open_channels,
+    open_connected_session,
     open_session,
     open_session_controls,
-    resolve_declared_policy,
 )
 
 logger = logging.getLogger(__name__)
@@ -74,10 +74,9 @@ async def _run_job(
         if ownership is None or stopping():
             return
         workspace = Path(job.workspace)
-        bundle = session = None
+        session = None
         try:
             try:
-                ceiling = ledger.job_ceiling(job)
                 adapter = None
                 if script is not None:
                     offset = 0
@@ -88,20 +87,10 @@ async def _run_job(
                         finally:
                             controls.close()
                     adapter = ScriptedAdapter(script[offset:], delay_seconds=scripted_delay)
-                policy = resolve_declared_policy(workspace, None)
-                if ceiling is None:
-                    bundle = await connect_mcp_servers(workspace, policy=policy)
-                else:
-                    def authorize_discovery() -> None:
-                        ledger.job_ceiling(job)
-
-                    bundle = await connect_mcp_servers(
-                        workspace, policy=policy, ceilings=(ceiling,), authorize_discovery=authorize_discovery,
-                    )
-                session = open_session(
-                    workspace, adapter, model=model, thread_id=job.thread_id, db_path=db, resume_turn_id=job.turn_id,
-                    run_sweep=False, extra_tools=bundle.tools, integrations=(bundle,),
-                    tool_mode=tool_mode, enable_memory=workspace == memory_workspace, consume_memory=False,
+                session, _ = await open_connected_session(
+                    workspace, adapter=adapter, model=model, thread_id=job.thread_id, db_path=db,
+                    resume_turn_id=job.turn_id, job_ceiling=lambda: ledger.job_ceiling(job),
+                    options=SessionOptions(tool_mode=tool_mode, enable_memory=workspace == memory_workspace),
                 )
             except (ChannelForbiddenError, KeyError, ValueError) as exc:
                 if not stopping():
@@ -119,8 +108,6 @@ async def _run_job(
         finally:
             if session is not None:
                 await session.aclose()
-            elif bundle is not None:
-                await bundle.aclose()
 
 
 async def _serve(

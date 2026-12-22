@@ -4,12 +4,6 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, cast
 
-from agent_runtime.modeling.tokenization import (
-    DEFAULT_TOKENIZER_FALLBACK_MODEL,
-    TokenAccountingService,
-    TokenizerContract,
-)
-from agent_runtime.text import load_env_file
 from rag.assembly.bindings import (
     CapabilityBinding,
     ChatCapabilityBinding,
@@ -44,6 +38,12 @@ from rag.assembly.support import (
     first_non_negative_int,
     first_positive_int,
 )
+from rag.assembly.tokenizer import (
+    DEFAULT_TOKENIZER_FALLBACK_MODEL,
+    TokenAccountingService,
+    TokenizerContract,
+)
+from rag.utils.text import load_env_file
 
 
 @dataclass(frozen=True, slots=True)

@@ -29,7 +29,7 @@ from praxis.protocol.tools import (
     ToolValidationError,
     json_schema_input,
 )
-from praxis.tools.builtins.filesystem import PENDING_TOOL_CALL_ID
+from praxis.tools.builtins.results import PENDING_TOOL_CALL_ID
 
 # Derive status enum for JSON Schema — single source of truth with read side.
 _STATUS_VALUES = list(get_args(PlanStatus))

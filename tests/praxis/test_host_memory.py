@@ -800,7 +800,9 @@ def test_memory_children_have_separate_cumulative_count_and_shared_concurrency(w
                 child = await manager.spawn(
                     "extract", source="memory", parent_turn_id=anchor, maintenance_purpose="extract",
                 )
-                assert (await manager.wait(child.child_thread_id)).state == "done"
+                with pytest.raises(ValueError, match="no allocation"):
+                    await manager.wait(child.child_thread_id)
+                assert (await manager.wait(child.child_thread_id, maintenance_anchor=anchor)).state == "done"
         finally:
             await manager.aclose()
             await session.aclose()

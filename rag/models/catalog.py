@@ -6,14 +6,14 @@ from typing import Any
 
 import yaml
 
-from agent_runtime.modeling.config import (
+from rag.models.config import (
     GenerationConfig,
     GenerationTaskConfig,
     ModelCapability,
     ModelSpec,
     TokenizerModelConfig,
 )
-from agent_runtime.modeling.contracts import LLMCallStage, LLMStageBudget, parse_llm_stage_budgets
+from rag.schema.llm import LLMCallStage, LLMStageBudget, parse_llm_stage_budgets
 
 _DEFAULT_CATALOG_PATH = "configs/models.yaml"
 

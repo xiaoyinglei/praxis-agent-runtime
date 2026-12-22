@@ -1,4 +1,4 @@
-"""bash 内置工具(移植旧 agent_runtime shell.py:653-840 的子进程/进程组语义,修正 EOF)。
+"""bash 命令的进程组管理和输出收集。
 
 执行算法(brief Step 3,修正 asyncio 的 EOF 语义):
 1. ``[*sandbox.argv_prefix, "/bin/bash", "--noprofile", "--norc", "-c", command]``,cwd=workspace,
@@ -62,9 +62,9 @@ from praxis.protocol.tools import (
     normalize_process_network_domain,
 )
 from praxis.tools.builtins.child_env import child_env, scratch_dir_for
-from praxis.tools.builtins.filesystem import PENDING_TOOL_CALL_ID
 from praxis.tools.builtins.process import CommandExecution as CommandExecution
 from praxis.tools.builtins.process import CommandOutcome, bounded_preview
+from praxis.tools.builtins.results import PENDING_TOOL_CALL_ID
 
 if TYPE_CHECKING:
     from praxis.tools.builtins.command_sessions import CommandSessionHandle, CommandSessions

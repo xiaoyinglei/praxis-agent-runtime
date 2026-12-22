@@ -1,7 +1,6 @@
 """Praxis memory 状态代数 + 抽取流水线 + 作业队列(设计 §5.14;阶段4 T11;B4/B23)。
 
-旧 ``agent_runtime/harness/memory.py`` 的 update_memory 主流程移植重写
-(禁止 import 旧 runtime):claim CAS lease → 选源 → 分批 → 两阶段维护 turn
+更新顺序为获取租约 → 选源 → 分批 → 两阶段维护 turn
 → record_revision + entry_history(prune M=100)→ CAS commit → 源漂移复检。
 maintenance turn 走**唯一 spawn 原语**(``agents.spawn(source="memory")``),
 不开第二条子代理路径;份额经 ``limits_merge_grant`` 无例外规则(R-PF-5)。

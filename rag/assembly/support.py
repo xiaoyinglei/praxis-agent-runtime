@@ -1,33 +1,26 @@
 from __future__ import annotations
 
 import os
-import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, TypeVar
 
-from agent_runtime.modeling.chat import OpenAICompatibleChatGenerator
-from agent_runtime.modeling.contracts import LLMProviderResult
-from agent_runtime.modeling.providers.ollama.generator import OllamaGenerator
 from rag.assembly.models import (
     AssemblyConfig,
     AssemblyOverrides,
     ProviderConfig,
     TokenizerConfig,
 )
+from rag.providers.chat import OpenAICompatibleChatGenerator
 from rag.providers.fallback import FallbackEmbeddingRepo
 from rag.providers.huggingface.embedder import BgeM3Embedder, HuggingFaceEmbedder
 from rag.providers.huggingface.rerank import FlagEmbeddingReranker
 from rag.providers.mlx.embedder import MLXEmbedder
 from rag.providers.ollama.embedder import OllamaEmbedder
+from rag.providers.ollama.generator import OllamaGenerator
+from rag.schema.llm import LLMProviderResult
 
 T = TypeVar("T")
-_JSON_CODE_FENCE_RE = re.compile(
-    r"^\s*```\s*(?:[A-Za-z0-9_-]+)?\s*(?P<body>.*?)\s*```\s*$",
-    re.DOTALL,
-)
-
-
 @dataclass(slots=True)
 class _UnavailableProvider:
     provider_name: str
@@ -149,7 +142,7 @@ class _CompositeProvider:
         return backend
 
 
-_OpenAICompatibleChatGenerator = OpenAICompatibleChatGenerator
+
 
 
 def _backend_model_name(backend: object | None, capability: str) -> str | None:

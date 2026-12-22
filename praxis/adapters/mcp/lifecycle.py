@@ -1,7 +1,4 @@
-"""MCP stdio 生命周期:**owner task 唯一实现** + S7 envp 修复(3B §5.10;T16)。
-
-机制逐条移植旧 ``_owned_mcp_connection``(``agent_runtime/runtime/mcp.py:
-552-623``,审查点名的好设计),只换掉 S7 病灶(``:625-667``):
+"""MCP stdio 连接的创建与释放由同一任务负责。
 
 **为什么必须专起一个 owner task**:MCP SDK 的 ``stdio_client``/``ClientSession``
 内部是 AnyIO cancel scope + task group,而 AnyIO 的 cancel scope 是**任务局部**

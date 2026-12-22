@@ -88,14 +88,14 @@ rag = "rag.cli:app"
 praxis = "praxis.interfaces.cli:app"
 
 [tool.hatch.build.targets.sdist]
-exclude = ["/.agents", "/.claude", "/.vscode", "/.import_linter_cache"]
+exclude = ["/.workbuddy", "/outputs", "/agent_runtime", "/.agents", "/.claude", "/.vscode", "/.import_linter_cache"]
 
 [tool.hatch.build.targets.wheel]
-packages = ["agent_runtime", "rag", "praxis"]
+packages = ["rag", "praxis"]
 
 [tool.hatch.build.targets.wheel.force-include]
-"configs/agent-models.yaml" = "agent_runtime/_data/models.yaml"
-"configs/model-catalog.yaml" = "agent_runtime/_data/model-catalog.yaml"
+"configs/agent-models.yaml" = "praxis/_data/models.yaml"
+"configs/model-catalog.yaml" = "praxis/_data/model-catalog.yaml"
 "configs/models.yaml" = "rag/_data/models.yaml"
 
 [tool.pytest.ini_options]
@@ -119,7 +119,7 @@ python_version = "3.12"
 mypy_path = ["."]
 strict = true
 warn_unused_configs = true
-packages = ["agent_runtime", "rag", "praxis"]
+packages = ["rag", "praxis"]
 
 [[tool.mypy.overrides]]
 module = [

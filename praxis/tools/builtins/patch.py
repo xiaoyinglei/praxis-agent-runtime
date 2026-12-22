@@ -1,8 +1,4 @@
-"""apply_patch 内置工具:codex 多文件 hunk 格式的**进程内**实现(findings S1 收口)。
-
-旧 agent_runtime 的 codex_patch 自己拼 seatbelt/bwrap profile、直写宿主路径,
-并在 Linux 上另建私有视图提交——那是 S1(第二套沙箱/权限构造)的病根。本实现
-只做补丁解析与文件内容应用:
+"""apply_patch 在进程内解析并应用多文件补丁。
 
 - 权限/地板/审批**全部**交给管道:``resolve_use`` 为每个涉及路径(含 Move to
   目标)声明 ``kind="path"`` 的 ``ToolTarget``,于是 decide 的规则、执行时地板

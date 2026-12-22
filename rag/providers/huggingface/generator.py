@@ -1,13 +1,13 @@
 from __future__ import annotations
 
 import json
-import re
 from typing import Any, TypeVar, cast
 
 import torch
 from pydantic import BaseModel
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
+from rag.providers.chat_text import extract_json_object, normalize_chat_text, render_chat_prompt
 from rag.schema.model_protocols import Generator
 
 T = TypeVar("T", bound=BaseModel)
@@ -67,7 +67,7 @@ class HuggingFaceGenerator(Generator):
         do_sample = bool(kwargs.pop("do_sample", temperature > 0))
         top_p = float(kwargs.pop("top_p", 0.95))
         repetition_penalty = float(kwargs.pop("repetition_penalty", 1.0))
-        formatted_prompt = self._render_chat_prompt(self._tokenizer, prompt)
+        formatted_prompt = render_chat_prompt(self._tokenizer, prompt)
         inputs = self._tokenizer(
             formatted_prompt, # 使用包装后的 prompt
             return_tensors="pt",
@@ -99,33 +99,8 @@ class HuggingFaceGenerator(Generator):
         raw_text = cast(str, self._tokenizer.decode(generated_ids, skip_special_tokens=True))
 
         # 🚨 2. 在返回之前，剥离思考过程！
-        return self._normalize_chat_text(raw_text)
+        return normalize_chat_text(raw_text)
     
-    @staticmethod
-    def _render_chat_prompt(tokenizer: object, prompt: str) -> str:
-        apply_chat_template = getattr(tokenizer, "apply_chat_template", None)
-        if callable(apply_chat_template):
-            preferred_calls = (
-                {"tokenize": False, "add_generation_prompt": True, "enable_thinking": False},
-                {"tokenize": False, "add_generation_prompt": True},
-            )
-            for kwargs in preferred_calls:
-                try:
-                    rendered = apply_chat_template(
-                        [{"role": "user", "content": prompt}],
-                        **kwargs,
-                    )
-                except Exception:
-                    continue
-                if isinstance(rendered, str) and rendered.strip():
-                    return rendered
-        return prompt
-
-    @staticmethod
-    def _normalize_chat_text(text: str) -> str:
-        normalized = re.sub(r"<think>\s*.*?\s*</think>\s*", "", text, flags=re.DOTALL).strip()
-        return normalized or text.strip()
-
     def generate_structured(self, *, prompt: str, schema: type[T], **kwargs: Any) -> T:
         schema_json = schema.model_json_schema()
 
@@ -145,7 +120,7 @@ User task:
             **kwargs,
         )
 
-        cleaned = self._extract_json_object(raw)
+        cleaned = extract_json_object(raw)
 
         try:
             return schema.model_validate_json(cleaned)
@@ -184,21 +159,3 @@ User task:
         if dtype_name not in mapping:
             raise ValueError(f"Unsupported torch_dtype: {dtype_name}")
         return mapping[dtype_name]
-
-    @staticmethod
-    def _extract_json_object(text: str) -> str:
-        """
-        最低配 JSON 清洗：
-        - 优先直接返回
-        - 否则尝试截取第一个 {...} 块
-        """
-        stripped = text.strip()
-        if stripped.startswith("{") and stripped.endswith("}"):
-            return stripped
-
-        start = stripped.find("{")
-        end = stripped.rfind("}")
-        if start != -1 and end != -1 and start < end:
-            return stripped[start : end + 1]
-
-        return stripped

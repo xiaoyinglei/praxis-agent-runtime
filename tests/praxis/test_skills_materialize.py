@@ -63,7 +63,8 @@ from praxis.protocol.tools import (
 from praxis.store.log import ItemEntry, Store
 from praxis.store.tool_state import read_active_skills_tx
 from praxis.store.turns import create_turn
-from praxis.tools.builtins.filesystem import PENDING_TOOL_CALL_ID, create_read_tool
+from praxis.tools.builtins.filesystem import create_read_tool
+from praxis.tools.builtins.results import PENDING_TOOL_CALL_ID
 from praxis.tools.builtins.skills import (
     create_invoke_skill_tool,
     create_materialize_skill_asset_tool,

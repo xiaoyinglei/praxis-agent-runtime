@@ -261,14 +261,6 @@ generation:
     temperature: 0.5
 auto_compact_token_limit: 65536
 llm_budgets:
-  context_compaction:
-    max_input_tokens: null
-    max_output_tokens: 8192
-    safety_margin_tokens: 512
-  agent_step:
-    max_input_tokens: null
-    max_output_tokens: 32768
-    safety_margin_tokens: 512
   retrieval_summary:
     max_input_tokens: 6000
     max_output_tokens: 1024

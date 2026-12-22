@@ -32,6 +32,7 @@ import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
+from sqlite3 import Connection
 from types import ModuleType
 from typing import Any, cast
 from urllib.parse import urlsplit
@@ -70,7 +71,7 @@ from praxis.adapters.web.tools import create_web_fetch_tools
 from praxis.adapters.workspaces.checkpoints import ShadowCheckpoints
 from praxis.adapters.workspaces.delivery import GitDelivery
 from praxis.adapters.workspaces.git import GitWorktreeProvisioner
-from praxis.core.agents import SubagentManager, sweep_child_workspaces
+from praxis.core.agents import SubagentManager, sweep_child_workspaces, worker_limits
 from praxis.core.approval_review import ApprovalReviewer, ModelApprovalReviewer
 from praxis.core.budget import WEB_TOOL_NAMES
 from praxis.core.bundles import BundleJournal
@@ -88,7 +89,12 @@ from praxis.core.compaction import (
 from praxis.core.completion import CompletionEvidence, VerificationReceipt, evaluate_completion
 from praxis.core.delivery import DeliveryJournal
 from praxis.core.events import EventBus
-from praxis.core.execution import ExecutionIdentityError, ExecutionLocation, resolve_execution_location
+from praxis.core.execution import (
+    ExecutionIdentityError,
+    ExecutionLocation,
+    resolve_execution_location,
+    resolve_execution_location_tx,
+)
 from praxis.core.locks import WorkspaceWriteLock, validate_thread_id
 from praxis.core.memory import MemoryDriver, memory_scope_matches, read_memory_state
 from praxis.core.permission import network_verdict, web_execution_verdict
@@ -164,7 +170,7 @@ from praxis.protocol.workspaces import (
 from praxis.store.artifacts import ArtifactStore
 from praxis.store.channels import turn_source_tx
 from praxis.store.log import Store, read_committed_command_result
-from praxis.store.turns import get_turn, list_turns
+from praxis.store.turns import Turn, first_turn_tx, get_turn, get_turn_tx
 from praxis.tools.builtins.agent_tools import create_agent_tools
 from praxis.tools.builtins.artifacts_tool import create_read_artifact_tool
 from praxis.tools.builtins.child_env import child_env
@@ -1055,25 +1061,51 @@ def channel_resume_ceiling(workspace: Path, db_path: Path, turn_id: str) -> Perm
         store.close()
 
 
+def _session_origin(
+    database: Path, turn_id: str | None, thread_id: str | None, *, read_only: bool = False,
+) -> tuple[Turn, ExecutionLocation] | None:
+    """Read binding and execution identity together. Only child threads inherit a location on a new Turn."""
+    if not database.is_file():
+        return None
+
+    def read(conn: Connection) -> tuple[Turn, ExecutionLocation] | None:
+        if turn_id is not None:
+            turn = get_turn_tx(conn, turn_id)
+        elif thread_id is not None:
+            turn = first_turn_tx(conn, thread_id)
+        else:
+            return None
+        if turn is None:
+            return None
+        if thread_id is not None and thread_id != turn.thread_id:
+            raise ValueError(
+                f"turn {turn_id!r} belongs to thread {turn.thread_id!r}, not {thread_id!r} (different thread)"
+            )
+        try:
+            location = resolve_execution_location_tx(conn, turn, database)
+        except ExecutionIdentityError:
+            if turn_id is not None:
+                raise
+            # Leave an unresolvable thread available for diagnostic reads.
+            return None
+        if turn_id is None and location.child_assembly is None:
+            return None
+        validate_thread_id(location.thread_id)
+        return turn, location
+
+    with contextlib.closing(Store(database, read_only=read_only)) as probe:
+        return probe.snapshot(read)
+
+
 def resolve_resume_location(
     workspace: Path, turn_id: str, *, db_path: Path | None = None, thread_id: str | None = None
 ) -> ExecutionLocation:
     """Find the persisted execution location without assembling or sweeping a session."""
     candidate = db_path if db_path is not None else workspace / ".praxis" / "praxis.sqlite"
-    if not candidate.is_file():
+    origin = _session_origin(candidate, turn_id, thread_id, read_only=True)
+    if origin is None:
         raise ValueError(f"unknown turn_id: {turn_id!r}")
-    probe = Store(candidate, read_only=True)
-    try:
-        turn = get_turn(probe, turn_id)
-        if turn is None:
-            raise ValueError(f"unknown turn_id: {turn_id!r}")
-        if thread_id is not None and thread_id != turn.thread_id:
-            raise ValueError(f"turn {turn_id!r} belongs to thread {turn.thread_id!r}, not {thread_id!r}")
-        location = resolve_execution_location(probe, turn)
-        validate_thread_id(location.thread_id)
-        return location
-    finally:
-        probe.close()
+    return origin[1]
 
 
 @dataclass(frozen=True, slots=True)
@@ -1237,62 +1269,28 @@ def build_session(
     root = Path(workspace).resolve()
     if desktop_approval and mode == "bypass":
         external_read_dirs = ("/",)
-    # R-FINAL-C1 / R-FINAL-I2:resume 入口经 resume_turn_id 读回 turn binding,
-    # 重建跨进程存活的装配身份——子身份(workspace_mode/工作区根/父库路由/
-    # read_only 收窄)与 memory 启用态。spawn 把这些事实钉进 binding(agents.py),
-    # 这里经 build_child_session 等价装配重建(ceiling 共用 _child_ceilings,
-    # Session 构造唯一点不破)。None = 普通 open/run/chat,零扰动。
     child_assembly: ChildAssembly | None = None
     resume_maintenance = False
     if resume_turn_id is not None or (thread_id is not None and _child_spawn is None):
-        candidate_db = db_path if db_path is not None else root / ".praxis" / "praxis.sqlite"
-        if candidate_db.exists():
-            probe = Store(candidate_db)
-            try:
-                if resume_turn_id is not None:
-                    resume_turn = get_turn(probe, resume_turn_id)
-                else:
-                    history = list_turns(probe, thread_id=thread_id)
-                    resume_turn = history[0] if history else None
-                if resume_turn is not None:
-                    alias = resume_turn.binding.get("model_alias")
-                    if resume_turn_id is not None and model is None and isinstance(alias, str):
-                        model = alias
-                    try:
-                        location = resolve_execution_location(probe, resume_turn)
-                    except ExecutionIdentityError:
-                        if resume_turn_id is not None:
-                            raise
-                        # Leave an unresolvable thread available for diagnostic reads.
-                    else:
-                        child_assembly = location.child_assembly
-                        if child_assembly is not None or resume_turn_id is not None:
-                            if thread_id is not None and thread_id != location.thread_id:
-                                raise ValueError(
-                                    f"turn {resume_turn.turn_id!r} belongs to thread {location.thread_id!r}, "
-                                    f"not {thread_id!r} (different thread)"
-                                )
-                            root = location.workspace
-                            db_path = location.db_path
-                            thread_id = location.thread_id
-                            validate_thread_id(thread_id)
-                            tool_mode = str(resume_turn.binding.get("tool_mode", "full"))
-                            resume_maintenance = resume_turn.binding.get("memory_maintenance") is True
-                            enable_delivery = enable_delivery or resume_turn.binding.get("enable_delivery") is True
-                            stored_completion = completion_from_binding(resume_turn.binding)
-                            if "enable_subagents" in resume_turn.binding:
-                                enable_subagents = resume_turn.binding["enable_subagents"] is True
-                            enable_subagents = enable_subagents or (
-                                stored_completion is not None and stored_completion.integrate_write_children
-                            )
-                            if (
-                                consume_memory
-                                and child_assembly is None
-                                and resume_turn.binding.get("enable_memory") is True
-                            ):
-                                enable_memory = True
-            finally:
-                probe.close()
+        restored = _session_origin(db_path or root / ".praxis" / "praxis.sqlite", resume_turn_id, thread_id)
+        if restored is not None:
+            resume_turn, location = restored
+            binding = resume_turn.binding
+            root, db_path, thread_id = location.workspace, location.db_path, location.thread_id
+            child_assembly = location.child_assembly
+            alias = binding.get("model_alias")
+            if resume_turn_id is not None and model is None and isinstance(alias, str):
+                model = alias
+            tool_mode = str(binding.get("tool_mode", "full"))
+            resume_maintenance = binding.get("memory_maintenance") is True
+            enable_delivery = enable_delivery or binding.get("enable_delivery") is True
+            subagent_limits = worker_limits(subagent_limits, binding)
+            stored_completion = completion_from_binding(binding)
+            enable_subagents = binding.get("enable_subagents", enable_subagents) is True or (
+                stored_completion is not None and stored_completion.integrate_write_children
+            )
+            if consume_memory and child_assembly is None and binding.get("enable_memory") is True:
+                enable_memory = True
     owns_adapter = adapter is None
     resolved_spec: ModelSpec | None
     if adapter is None:
@@ -1764,6 +1762,7 @@ def build_session(
             budget=effective_budget,
             unit_costs=effective_unit_costs,
             child_session_factory=_child_session_factory,
+            subagent_limits=subagent_limits,
             worker_state=(
                 (lambda conn, turn: manager_holder[0].worker_state(conn, turn)) if enable_subagents else None
             ),

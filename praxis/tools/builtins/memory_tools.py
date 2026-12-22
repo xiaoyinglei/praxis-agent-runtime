@@ -1,4 +1,4 @@
-"""read_memory 内置工具(旧 agent_runtime/harness/memory.py:736-822 移植重写)。
+"""读取工作区的持久记忆。
 
 T12 有意差异(计划简化表,T17 对照钉):praxis **没有冻结快照**,也没有
 ``memory_context_revoked``——工具读**当前** committed memory state,每轮上下文
@@ -34,8 +34,8 @@ from praxis.protocol.tools import (
     ToolResult,
     json_schema_input,
 )
+from praxis.tools.builtins.results import PENDING_TOOL_CALL_ID
 
-_PENDING_TOOL_CALL_ID: Final = "pending"
 _DEFAULT_LIMIT: Final = 4
 _MAX_LIMIT: Final = 8
 _MAX_KEY_CHARS: Final = 120
@@ -111,7 +111,7 @@ def _entries(state: Mapping[str, JsonValue]) -> list[dict[str, JsonValue]]:
 def _result(payload: Mapping[str, JsonValue]) -> ToolResult:
     text = json.dumps(payload, ensure_ascii=False)
     return ToolResult(
-        tool_call_id=_PENDING_TOOL_CALL_ID,
+        tool_call_id=PENDING_TOOL_CALL_ID,
         tool_name="read_memory",
         content=(ToolContentBlock(type="text", data={"text": text}),),
         status=ResultStatus.OK,
@@ -120,7 +120,7 @@ def _result(payload: Mapping[str, JsonValue]) -> ToolResult:
 
 def _error(code: str, message: str) -> ToolResult:
     return ToolResult(
-        tool_call_id=_PENDING_TOOL_CALL_ID,
+        tool_call_id=PENDING_TOOL_CALL_ID,
         tool_name="read_memory",
         content=(ToolContentBlock(type="text", data={"text": f"{code}: {message}"}),),
         status=ResultStatus.ERROR,

@@ -3,8 +3,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Protocol
 
-from agent_runtime.text import text_unit_count
 from rag.ingest.table_semantics import deduplicate_table_columns
+from rag.utils.text import text_unit_count
 
 SUMMARY_SAMPLE_ROWS = 3
 TYPE_INFERENCE_ROWS = 50

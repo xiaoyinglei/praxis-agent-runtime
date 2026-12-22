@@ -20,11 +20,15 @@ from praxis.protocol.budget_facts import (
     AllocationSpec,
     UsageFacts,
     billable_web_result,
+    browser_adjustment,
     browser_render,
+    declares_step,
     estimate_cost,
     extension_delta,
+    model_charge,
     nonneg_int,
     parse_allocation,
+    raw_model_call_ids,
     usage_component,
 )
 from praxis.protocol.items import Item, ItemKind
@@ -70,15 +74,12 @@ class CurrentBudget:
 
 
 def _claim_charge(claim: dict[str, Any], epoch: int) -> tuple[UsageFacts, UsageFacts, int]:
-    if not claim or claim.get("outcome") == "not_sent":
-        return UsageFacts(), UsageFacts(), 0
-    same_epoch = claim["epoch"] == epoch
     started = claim.get("started", False)
-    if not same_epoch and not started:
-        return UsageFacts(), UsageFacts(), 0
-    step = claim["steps"] if "outcome" not in claim and same_epoch else 0
-    charge = UsageFacts(tokens=claim["tokens"], cost_micros=claim["cost_micros"], steps=step)
-    return charge, UsageFacts() if started else charge, step if started else 0
+    charge = model_charge(
+        claim, started=started, current=claim.get("epoch") == epoch,
+        settled="outcome" in claim, outcome=claim.get("outcome"),
+    )
+    return charge, UsageFacts() if started else charge, charge.steps if started else 0
 
 
 def _model_fact(rows: BudgetProjectionRows, state: _Counters, item: Item) -> None:
@@ -90,8 +91,7 @@ def _model_fact(rows: BudgetProjectionRows, state: _Counters, item: Item) -> Non
         if not claim and component is not None and any(component):
             rows.add_usage(item.seq, claim_id if isinstance(claim_id, str) else None, component)
             state.add_unclaimed_usage(component, 1)
-        raw_calls = payload.get("tool_calls")
-        if item.kind == ItemKind.MODEL_RESPONSE and isinstance(raw_calls, (list, tuple)) and raw_calls:
+        if declares_step(item):
             state.usage += UsageFacts(steps=1)
         return
     if not isinstance(claim_id, str):
@@ -133,7 +133,7 @@ def _web_window_charge(window: dict[str, Any]) -> UsageFacts:
         # The dispatch was already charged. The latest result can only adjust
         # its browser component, and only if published after the dispatch.
         browser_delta = (
-            int(rendered) - int(window["browser"]) if result_seq > dispatch_seq and rendered is not None else 0
+            browser_adjustment(window["browser"], rendered) if result_seq > dispatch_seq else 0
         )
         return UsageFacts(browser_requests=browser_delta)
     if result_seq:
@@ -166,15 +166,9 @@ def _change_web_call(
 
 
 def _declarations(rows: BudgetProjectionRows, state: _Counters, item: Item) -> None:
-    raw_calls = item.payload.get("tool_calls")
-    if item.kind == ItemKind.MODEL_RESPONSE and isinstance(raw_calls, (list, tuple)):
-        # Legacy unmatched calls are suppressed by the raw model declaration,
-        # including malformed declarations that cannot open a window.
-        for raw in raw_calls:
-            call_id = raw.get("call_id") if isinstance(raw, Mapping) else None
-            if isinstance(call_id, str):
-                call = rows.entry("web_call", call_id)
-                _change_web_call(rows, state, call_id, call, model_declared=True)
+    for call_id in raw_model_call_ids(item):
+        call = rows.entry("web_call", call_id)
+        _change_web_call(rows, state, call_id, call, model_declared=True)
     seen: set[str] = set()
     for declaration in declared_tool_calls(item) or ():
         call_id = declaration.call_id

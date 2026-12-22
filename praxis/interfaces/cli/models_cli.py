@@ -19,6 +19,7 @@ import subprocess
 from collections.abc import Iterator
 from contextlib import contextmanager
 from decimal import Decimal
+from pathlib import Path
 from typing import Any, NoReturn, cast
 
 import click
@@ -31,6 +32,9 @@ from praxis.interfaces.sdk import (
     ModelConfigStore,
     ModelEntry,
     ModelSpec,
+    available_catalog,
+    catalog_entry,
+    dollars_per_1m_to_micros,
     model_adapter_for,
     probe_model,
     resolve_model_credential,
@@ -83,11 +87,6 @@ def _store() -> Iterator[ModelConfigStore]:
             store.close()
 
 
-def dollars_per_1m_to_micros(value: str | int | float | Decimal) -> int:
-    """美元/1M token → micros/1M token;本模块唯一换算实现。"""
-    return int(Decimal(str(value)) * 1_000_000)
-
-
 def _price(value: str | None, option: str) -> int:
     if value is None:
         return 0
@@ -120,6 +119,34 @@ def _dollars(micros: int) -> str:
 # ---------------------------------------------------------------------------
 # models list / show
 # ---------------------------------------------------------------------------
+
+
+@app.command("catalog")
+def catalog_models() -> None:
+    """List bundled and personal aliases available for import."""
+    try:
+        catalog, origins = available_catalog(Path.cwd())
+        for alias, origin in origins.items():
+            typer.echo(f"{'*' if alias == catalog.default_model else ' '} {alias}\t{origin}")
+    except (ValueError, OSError, KeyError, TypeError, RuntimeError):
+        _fail("Could not read model catalog")
+
+
+@app.command("import")
+def import_model(model_id: str) -> None:
+    """Register one catalog alias without replacing a model, default, connection or credential."""
+    try:
+        catalog, _ = available_catalog(Path.cwd())
+        entry = catalog_entry(catalog, model_id)
+        validate_model_spec(entry.spec, _DRY_RUN_API_KEY)
+    except (ValueError, OSError, KeyError, TypeError, RuntimeError):
+        _fail("Unknown or incompatible catalog model")
+    with _store() as store:
+        revision = store.revision
+        if store.get(model_id) or store.get_connection(entry.connection.name):
+            _fail("Model or connection already registered")
+        store.import_model(entry, expected_revision=revision)
+        typer.echo(f"registered {model_id}")
 
 
 @app.command("list")

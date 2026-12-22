@@ -53,6 +53,18 @@ agent chat --model work --thread parser
 
 `work` 是本地别名，`--remote-model-id` 是模型服务识别的 ID。模型容量和输出上限按服务配置。环境变量优先于保存的凭据；`agent models login` 用隐藏输入保存凭据，macOS 使用 Keychain，POSIX 文件后端使用私有文件。Workbench 中也可以选择本机 `.env` 文件，运行时按连接配置中的变量名查找凭据。连接检查会发真实请求。
 
+Workbench 和 CLI 共用本机已注册模型。已有的 SQLite 配置优先。桌面也可以直接选用目录模型，选择时不会改写个人文件。若要在 CLI 或 SDK 中长期使用目录里的别名，先在项目目录执行以下命令。
+
+```bash
+agent models catalog
+agent models import deepseek-flash
+agent models show deepseek-flash
+```
+
+目录中的星号代表目录默认项。`import` 在一次事务中新增模型和连接，只保存凭据变量名。已有同名模型或连接时会拒绝导入。要切换本机默认项，另行执行 `agent models set-default deepseek-flash`。
+
+个人 `models.yaml` 支持旧版逐模型定义和第 2 版的独立连接定义。文件位于个人配置目录，也可用 `PRAXIS_MODEL_REGISTRY_PATH` 指向工作区及 Git 工作树之外的绝对路径。原有 `RAG_AGENT_MODELS_PATH` 或 `RAG_AGENT_MODELS` 覆盖会替代合并目录。导入前请核对服务端点和凭据变量。
+
 Praxis 将 `.env` 作为凭据文件保护。代理文件工具、受限子进程和工作区快照都排除该文件。新建的会话数据库使用私有权限，已有数据库在写入入口打开时收紧权限。
 
 自动审批的模型请求计入当前轮次的 token 预算。费用预算使用审查模型自己的单价。审查模型未配置单价时，设置了费用预算的请求会转交人工审批。

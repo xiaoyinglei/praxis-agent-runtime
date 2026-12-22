@@ -1846,3 +1846,37 @@ def test_write_child_resume_from_child_workspace_with_db_path_routes_parent_db(
             await parent.aclose()
 
     asyncio.run(scenario())
+
+
+def test_worker_state_reads_family_once_and_counts_maintenance_only_as_active(workspace: Path, store: Store) -> None:
+    threads, turns = _manual_family(store, workspace, layers=3)
+    root = get_turn(store, turns[0])
+    assert root is not None
+    maintenance = store.create_thread()
+    create_turn(store, turn_id="extract", thread_id=maintenance, binding={})
+    payload = _allocation_payload(
+        allocation_id="memory", parent_turn_id=turns[0], child_thread_id=maintenance,
+        child_root_turn_id="extract", grant=UNLIMITED,
+    )
+    payload["source"] = "memory"
+    store.append_items(threads[0], turns[0], [ItemEntry(ItemKind.CHILD_ALLOCATION, payload)])
+    session = open_session(workspace, ScriptedAdapter([]), thread_id=threads[0], run_sweep=False)
+    try:
+        manager = SubagentManager(parent=session, store=store, limits_cfg={"max_total": 3, "max_concurrent": 4})
+        statements: list[str] = []
+
+        def observe(conn):
+            conn.set_trace_callback(statements.append)
+            try:
+                return manager.worker_state(conn, root)
+            finally:
+                conn.set_trace_callback(None)
+
+        # Two model workers in the tree, only one assigned directly by this Turn.
+        assert store.snapshot(observe) == (1, 1)
+        assert len(statements) == 1
+        assert "binding" not in statements[0].lower()
+        concurrent = SubagentManager(parent=session, store=store, limits_cfg={"max_concurrent": 3})
+        assert store.snapshot(lambda conn: concurrent.worker_state(conn, root)) == (0, 1)
+    finally:
+        session.close()

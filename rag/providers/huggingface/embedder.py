@@ -3,8 +3,6 @@ from __future__ import annotations
 from collections.abc import Sequence
 from typing import Any, cast
 
-from sentence_transformers import SentenceTransformer
-
 from rag.providers.huggingface.hf_utils import (
     _load_flagembedding_module,
     resolve_local_model_reference,
@@ -45,6 +43,8 @@ class HuggingFaceEmbedder(Embedder):
         }
         if device is not None:
             model_kwargs["device"] = device
+
+        from sentence_transformers import SentenceTransformer
 
         self._model = SentenceTransformer(
             model_name_or_path,

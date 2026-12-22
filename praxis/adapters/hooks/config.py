@@ -11,7 +11,7 @@
 都属当前 uid、非 group/world 可写(因此直接放在 world-writable 目录如 /tmp
 会被拒绝)。
 
-拒绝面逐条对齐旧 ``agent_runtime/hooks.py:110-153``:
+配置文件校验规则
 - 绝对路径、``resolve(strict=True)``、workspace 之外、≤64 KiB(读 65_537 判越界);
 - JSON 数组 ≤``MAX_HOOKS`` 项;条目必填 event/name/argv,可选
   revision/timeout_seconds/tool_names/effects,未知键直接报错;

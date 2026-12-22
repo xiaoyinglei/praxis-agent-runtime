@@ -48,9 +48,10 @@ async def main():
     ])
     session = open_session(workspace, adapter, thread_id="parent", enable_subagents=True)
     try:
-        result = await session.submit("allocate a write child")
-        assert result.status.value == "completed", result
+        # Completion waits for the outstanding write child. Keep both executors alive until SIGKILL.
+        parent = asyncio.create_task(session.submit("allocate a write child"))
         await asyncio.wait_for(child_dispatch.wait(), timeout=15)
+        assert not parent.done(), parent.result()
         ready.touch()
         await asyncio.Event().wait()
     finally:

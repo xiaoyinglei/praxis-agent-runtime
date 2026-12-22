@@ -479,7 +479,7 @@ def test_session_domain_allow_never_persisted(workspace: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_spawn_wait_end_to_end_via_pipeline(workspace: Path) -> None:
+def test_spawn_wait_end_to_end_via_pipeline(workspace: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     async def scenario() -> None:
         inner = ScriptedAdapter(
             [
@@ -520,7 +520,17 @@ def test_spawn_wait_end_to_end_via_pipeline(workspace: Path) -> None:
             assert "ctx facts" in str(messages[0].payload["text"])
             assert "child task" in str(messages[0].payload["text"])
             assert result.children_summary[0].state == "done"
-            assert parent.result(result.turn_id).children_summary == result.children_summary
+            snapshot = parent.store.snapshot
+            reads = []
+
+            def counted(read):
+                reads.append(read)
+                return snapshot(read)
+
+            with monkeypatch.context() as patch:
+                patch.setattr(parent.store, "snapshot", counted)
+                assert parent.result(result.turn_id).children_summary == result.children_summary
+                assert len(reads) == 1
         finally:
             await parent.aclose()
 
@@ -1298,3 +1308,33 @@ def test_spawn_subagent_preserves_integral_float_budget_limits() -> None:
     result = asyncio.run(spawn.run(args, ToolExecContext()))
     assert result.status is ResultStatus.OK
     assert surface.calls[0][1]["requested"] == Limits(tokens=100, cost_micros=5, steps=3)
+
+
+@pytest.mark.parametrize("reassemble", [True, False])
+@pytest.mark.parametrize(("original", "host"), [(0, 4), (4, 0), (0, None)])
+def test_worker_ceiling_survives_resume(workspace: Path, original: int, host: int | None, reassemble: bool) -> None:
+    async def scenario() -> None:
+        async with aclosing(open_session(
+            workspace, ScriptedAdapter([]), thread_id="parent", budget=Limits(steps=0),
+            subagent_limits={"max_concurrent": original},
+        )) as first:
+            paused = await first.submit("go")
+            assert paused.budget_dimension == "steps"
+            assert first.status(paused.turn_id).binding["subagent_limits"] == {
+                "max_total": 16, "max_concurrent": original, "max_depth": 2,
+            }
+        adapter = ScriptedAdapter([
+            _resp("", (("s1", "spawn_subagent", {"task": "t"}),)), _resp("done"),
+        ])
+        async with aclosing(open_session(
+            workspace, adapter, thread_id="parent", resume_turn_id=paused.turn_id if reassemble else None,
+            subagent_limits={"max_concurrent": host} if host is not None else None,
+        )) as resumed:
+            result = await resumed.resume(paused.turn_id, extend={"steps": 3})
+            receipts = _result_items(resumed.store, paused.turn_id, "spawn_subagent")
+            assert receipts[0]["error_code"] == "child_limit_reached"
+            assert not result.children_summary
+            response = next(i for i in resumed.items() if i.kind == "model_response")
+            assert response.payload["request_basis"]["collaboration"]["slots"] == 0
+
+    asyncio.run(scenario())

@@ -492,6 +492,9 @@ class BridgeTest(unittest.TestCase):
         ]
         self.script.write_text(json.dumps([
             {"content": "", "tool_calls": [
+                {"call_id": "discover", "name": "discover_tools", "arguments": {"query": "inspect_data_file"}}
+            ]},
+            {"content": "", "tool_calls": [
                 {"call_id": f"directory-{index}", "name": name, "arguments": arguments}
                 for index, (name, arguments) in enumerate(calls)
             ]},
@@ -506,7 +509,8 @@ class BridgeTest(unittest.TestCase):
                                ("inspect_data_file", "销量")):
             result = next(item for item in results if item["tool_name"] == tool and item["status"] == "ok")
             self.assertIn(fragment, json.dumps(result, ensure_ascii=False))
-        self.assertEqual(sum(item["status"] == "ok" for item in results), 3)
+        self.assertEqual((results[0]["tool_name"], results[0]["status"]), ("discover_tools", "ok"))
+        self.assertEqual(sum(item["status"] == "ok" for item in results[1:]), 3)
         self.assertEqual(source.read_text(), "项目外的测试内容")
         listing = next(item for item in results if item["tool_name"] == "list_files")
         self.assertNotIn(denied.name, json.dumps(listing, ensure_ascii=False))
@@ -520,8 +524,9 @@ class BridgeTest(unittest.TestCase):
                         and view["turn"]["id"] != allowed["turn"]["id"]):
                     results = [item["payload"] for item in view["items"]
                                if item["kind"] == "tool_result" and item["turn"] == view["turn"]["id"]]
-                    self.assertEqual(len(results), len(calls))
-                    self.assertTrue(all(item["status"] != "ok" for item in results))
+                    self.assertEqual((results[0]["tool_name"], results[0]["status"]), ("discover_tools", "ok"))
+                    self.assertEqual(len(results[1:]), len(calls))
+                    self.assertTrue(all(item["status"] != "ok" for item in results[1:]))
                     break
                 time.sleep(0.08)
             else:
@@ -664,6 +669,9 @@ class BridgeTest(unittest.TestCase):
         script.write_text(
             json.dumps(
                 [
+                    {"content": "", "tool_calls": [
+                        {"call_id": "discover", "name": "discover_tools", "arguments": {"query": "web_fetch"}}
+                    ]},
                     {
                         "content": "准备读取文档。",
                         "tool_calls": [

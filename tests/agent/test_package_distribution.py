@@ -10,7 +10,7 @@ from pathlib import Path
 
 import yaml
 
-from agent_runtime.core.llm_registry import ModelRegistry
+from praxis.adapters.config.catalog import parse_catalog
 
 
 def test_built_wheel_loads_complete_public_catalog_outside_repo(
@@ -31,7 +31,7 @@ def test_built_wheel_loads_complete_public_catalog_outside_repo(
     run_dir.mkdir()
     public_config = yaml.safe_load((repo_root / "configs/agent-models.yaml").read_text(encoding="utf-8"))
     snapshot = yaml.safe_load((repo_root / "configs/model-catalog.yaml").read_text(encoding="utf-8"))
-    expected_runtime_config = ModelRegistry._load_yaml_file(repo_root / "configs/agent-models.yaml").model_dump(
+    expected_runtime_config = parse_catalog((repo_root / "configs/agent-models.yaml").read_bytes()).model_dump(
         mode="json"
     )
     decoy_yaml = textwrap.dedent(
@@ -58,7 +58,7 @@ def test_built_wheel_loads_complete_public_catalog_outside_repo(
         archive.extractall(unpacked)
         assert "praxis/interfaces/cli/__main__.py" in archive.namelist()
         assert not any(
-            name == "agent_runtime/agent.py" or name.startswith("agent_runtime/harness/") for name in archive.namelist()
+            name.startswith("agent_runtime/") for name in archive.namelist()
         )
     (unpacked / "configs").mkdir()
     (unpacked / "configs/agent-models.yaml").write_text(decoy_yaml, encoding="utf-8")
@@ -76,18 +76,17 @@ def test_built_wheel_loads_complete_public_catalog_outside_repo(
         editable_root = Path(os.environ["PRAXIS_TEST_EDITABLE_ROOT"]).resolve()
         sys.path[:] = [entry for entry in sys.path if Path(entry).resolve() != editable_root]
 
-        import agent_runtime.core.llm_registry as registry_module
+        import praxis.adapters.config.catalog as registry_module
         import praxis
 
-        model_registry = registry_module.ModelRegistry.from_env(str(Path("missing.env").resolve()))
-        assert find_spec("agent_runtime.agent") is None
-        assert find_spec("agent_runtime.harness") is None
-        resources = files("agent_runtime").joinpath("_data")
+        model_registry, origins = registry_module.available_catalog(Path.cwd())
+        assert find_spec("agent_runtime") is None
+        resources = files("praxis").joinpath("_data")
         print(json.dumps({
             "praxis_file": praxis.__file__,
             "registry_file": registry_module.__file__,
-            "runtime_config": registry_module.ModelRegistry._load_config().model_dump(mode="json"),
-            "aliases": [model_registry.get_model_definition(name).model_id for name in model_registry.model_ids],
+            "runtime_config": registry_module.bundled_catalog().model_dump(mode="json"),
+            "aliases": [registry_module.catalog_entry(model_registry, name).spec.model_id for name in origins],
             "default": model_registry.default_model,
             "snapshot_loaded": resources.joinpath("model-catalog.yaml").is_file(),
         }))

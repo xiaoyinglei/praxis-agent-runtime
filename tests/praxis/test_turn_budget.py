@@ -573,6 +573,8 @@ def test_submit_binding_carries_budget_payload(workspace: Path, open_ws: Callabl
     # T15(Q8):显式维优先,None 维折入 web 默认(32/64)。
     assert session.status(result.turn_id).binding == {
         "model": "scripted",
+        "enable_subagents": True,
+        "subagent_limits": {"max_concurrent": 4, "max_depth": 2, "max_total": 16},
         "tool_mode": "auto",
         "execution_workspace": str(workspace.resolve()),
         "workspace_identity": {"device": workspace.stat().st_dev, "inode": workspace.stat().st_ino},
@@ -589,6 +591,8 @@ def test_submit_default_binding_carries_web_defaults(workspace: Path, open_ws: C
 
     assert session.status(result.turn_id).binding == {
         "model": "scripted",
+        "enable_subagents": True,
+        "subagent_limits": {"max_concurrent": 4, "max_depth": 2, "max_total": 16},
         "tool_mode": "auto",
         "execution_workspace": str(workspace.resolve()),
         "workspace_identity": {"device": workspace.stat().st_dev, "inode": workspace.stat().st_ino},

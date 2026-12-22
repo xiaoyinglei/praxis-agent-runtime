@@ -34,7 +34,8 @@ from praxis.protocol.tools import (
     ToolValidationError,
     json_schema_input,
 )
-from praxis.tools.builtins.filesystem import PENDING_TOOL_CALL_ID, complete_text_page
+from praxis.tools.builtins.filesystem import complete_text_page
+from praxis.tools.builtins.results import PENDING_TOOL_CALL_ID
 
 _DEFAULT_MAX_BYTES = 65_536
 # 必须严格小于本工具 max_model_output_bytes(200_000):否则取满一页会被管道

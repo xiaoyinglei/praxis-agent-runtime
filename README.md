@@ -23,6 +23,8 @@ agent chat --thread first-task
 
 将 URL、模型 ID、上下文与输出上限替换为你的服务配置。有进程环境变量时，也可以直接提供 `WORK_MODEL_API_KEY`。连接检查用 `agent models check work`，会发送真实请求。可先给代理一个能查验结果的小任务，例如“找出负责 CSV 解析的入口，列出相关测试和文件位置”。[使用流程与离线演练](docs/guide.md)
 
+已有个人模型配置时，可用 `agent models catalog` 查看目录，再用 `agent models import <别名>` 注册单个模型。[模型迁移与凭据](docs/guide.md#模型和凭据)
+
 ## 选择入口
 
 | 入口 | 适合场景 | 从这里开始 |

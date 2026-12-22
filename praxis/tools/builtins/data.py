@@ -1,4 +1,4 @@
-"""inspect_data_file 内置工具(移植旧 agent_runtime/tools/builtins/data.py 读取语义)。
+"""inspect_data_file 按工作表和行范围读取数据。
 
 支持 .xlsx/.xlsm/.csv/.tsv/.json/.pdf;输出人类可读摘要(每 sheet/页一段),
 ``metadata`` 是**扁平摘要**:``format``/``size_bytes``/``sha256``/``valid``/
@@ -9,7 +9,7 @@
 
 R-T12-2(B8 不带病移植):``column_names`` 就是 1-based ``start_row`` 这一行的
 单元格文本,由迭代器行号**直接定位**,绝不叠加任何 skiprows/header-1 语义
-(旧 agent_runtime/file_manifest.py:637-645,700-704 的双重偏移缺陷不复现)。
+以免重复应用行偏移。
 不猜表头、不求值公式、不做合并单元格填充。
 
 R-T12-1(不堵事件循环):解析主体在 ``await asyncio.to_thread(...)`` 里执行,
@@ -76,7 +76,6 @@ from praxis.protocol.tools import (
     ResolvedUse,
     ResultStatus,
     Tool,
-    ToolContentBlock,
     ToolDefinition,
     ToolEffect,
     ToolResult,
@@ -84,9 +83,7 @@ from praxis.protocol.tools import (
     json_schema_input,
 )
 from praxis.tools.builtins.paths import bound_workspace_path, open_regular_file, read_target
-
-# run() 返回的占位 call id 与 filesystem.py 同一管道约定(protocol 要求非空)。
-PENDING_TOOL_CALL_ID = "pending"
+from praxis.tools.builtins.results import text_result as _result
 
 _MAX_INSPECTABLE_BYTES = 200 * 1024 * 1024
 # JSON 全量物化(解析图 + 紧凑 dump)的专属准入上限:200 MiB 准入只适用于流式格式。
@@ -307,28 +304,6 @@ def create_inspect_data_file_tool(workspace: Path, *, external_read_dirs: tuple[
         interrupt_behavior=InterruptBehavior.FINISH_CURRENT,
         timeout_seconds=60,
         max_model_output_bytes=500_000,
-    )
-
-
-def _result(
-    tool_name: str,
-    *,
-    content: str,
-    status: ResultStatus,
-    metadata: Mapping[str, Any],
-    truncated: bool = False,
-    error_code: str | None = None,
-) -> ToolResult:
-    is_error = status in {ResultStatus.ERROR, ResultStatus.TIMEOUT}
-    return ToolResult(
-        tool_call_id=PENDING_TOOL_CALL_ID,
-        tool_name=tool_name,
-        content=(ToolContentBlock(type="text", data={"text": content}),),
-        status=status,
-        is_error=is_error,
-        error_code=error_code if is_error else None,
-        truncated=truncated,
-        metadata=metadata,
     )
 
 

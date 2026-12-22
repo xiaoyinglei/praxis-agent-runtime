@@ -17,6 +17,7 @@ jobs:
       - run: uv run --all-extras ruff check .
       - run: uv run --all-extras ruff check praxis
       - run: uv run --all-extras mypy
+      - run: test ! -e agent_runtime
       - run: uv run --all-extras lint-imports
       - run: uv run --all-extras python scripts/sync_model_catalog.py --check
       - run: uv run --all-extras python scripts/check_anti_patterns.py --praxis-only

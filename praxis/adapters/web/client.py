@@ -1,4 +1,4 @@
-"""DNS 固定的公共 HTTP 客户端(agent_runtime/tools/web_http.py 好设计逐条移植)。
+"""固定解析地址的公共 HTTP 客户端。
 
 两段式:URL 预检不做 DNS(urls.py,可在批准前跑);**连接期**才逐 DNS 答案
 校验,全部答案公网才放行,且只连已校验的**数字地址**(防第二次未校验 DNS /

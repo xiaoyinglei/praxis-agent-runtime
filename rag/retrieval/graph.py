@@ -7,7 +7,6 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol, cast
 
-from agent_runtime.text import keyword_overlap, search_terms
 from rag.assembly import EmbeddingCapabilityBinding
 from rag.retrieval.evidence import CandidateLike, EvidenceBundle
 from rag.schema.core import AssetRecord, Document, SectionRecord, Source
@@ -18,6 +17,7 @@ from rag.schema.runtime import (
     VectorSearchResult,
 )
 from rag.storage.search_backends.web_search_repo import DeterministicWebSearchRepo
+from rag.utils.text import keyword_overlap, search_terms
 
 
 @dataclass(frozen=True)

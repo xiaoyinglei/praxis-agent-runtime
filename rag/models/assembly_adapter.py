@@ -2,8 +2,8 @@ from __future__ import annotations
 
 import os
 
-from agent_runtime.modeling.config import ModelRuntimeConfig, ModelSpec
 from rag.assembly.models import AssemblyOverrides, ProviderConfig, TokenizerConfig
+from rag.models.config import ModelRuntimeConfig, ModelSpec
 
 _PROVIDER_KIND_MAP: dict[str, str] = {
     "openai_compatible": "openai-compatible",

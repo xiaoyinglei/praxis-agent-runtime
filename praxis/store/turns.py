@@ -173,6 +173,15 @@ def list_turns_tx(
     return [_row_to_turn(row) for row in conn.execute(sql, params)]
 
 
+def first_turn_tx(conn: sqlite3.Connection, thread_id: str) -> Turn | None:
+    """The original Turn carries the thread's child identity, even after follow-ups."""
+    row = conn.execute(
+        f"SELECT {_TURN_COLUMNS} FROM turns WHERE thread_id = ? ORDER BY created_at, turn_id LIMIT 1",
+        (thread_id,),
+    ).fetchone()
+    return _row_to_turn(row) if row is not None else None
+
+
 def latest_turn_tx(conn: sqlite3.Connection, thread_id: str, *, status: str | None = None) -> Turn | None:
     status_filter = "" if status is None else " AND status = ?"
     params = (thread_id,) if status is None else (thread_id, status)

@@ -7,15 +7,16 @@ import pytest
 import yaml
 from pydantic import BaseModel
 
-from agent_runtime.modeling.config import ModelCapability, ModelRuntimeConfig
-from agent_runtime.modeling.contracts import LLMCallStage
 from rag.assembly.models import ProviderConfig
-from rag.assembly.support import _OpenAICompatibleChatGenerator, build_provider
+from rag.assembly.support import build_provider
 from rag.models.assembly_adapter import to_assembly_overrides
 from rag.models.catalog import ModelCatalog
+from rag.models.config import ModelCapability, ModelRuntimeConfig
 from rag.models.guard import EmbeddingSpaceMismatchError, assert_embedding_space_compatible
 from rag.models.runtime import RuntimeOverrides, resolve_runtime_config
+from rag.providers.chat import OpenAICompatibleChatGenerator
 from rag.runtime import _generator_bindings_from_chat_bindings
+from rag.schema.llm import LLMCallStage
 
 
 class _StructuredPayload(BaseModel):
@@ -496,7 +497,7 @@ def test_build_provider_missing_base_url_returns_unavailable() -> None:
 
 
 def test_openai_compatible_generator_repr_no_api_key() -> None:
-    gen = _OpenAICompatibleChatGenerator(
+    gen = OpenAICompatibleChatGenerator(
         model="deepseek-chat",
         base_url="https://api.deepseek.com/v1",
         api_key="sk-secret-key-12345",
@@ -508,7 +509,7 @@ def test_openai_compatible_generator_repr_no_api_key() -> None:
 
 
 def test_openai_compatible_generator_system_prompt() -> None:
-    gen = _OpenAICompatibleChatGenerator(
+    gen = OpenAICompatibleChatGenerator(
         model="test-model",
         base_url="http://127.0.0.1:8080/v1",
     )
@@ -536,7 +537,7 @@ def test_openai_compatible_generator_system_prompt() -> None:
 
 
 def test_openai_compatible_generator_null_content() -> None:
-    gen = _OpenAICompatibleChatGenerator(
+    gen = OpenAICompatibleChatGenerator(
         model="test-model",
         base_url="http://127.0.0.1:8080/v1",
     )
@@ -555,7 +556,7 @@ def test_openai_compatible_generator_null_content() -> None:
 
 
 def test_openai_compatible_generator_structured_fallback_parses_fenced_json() -> None:
-    gen = _OpenAICompatibleChatGenerator(
+    gen = OpenAICompatibleChatGenerator(
         model="test-model",
         base_url="http://127.0.0.1:8080/v1",
     )
@@ -575,7 +576,7 @@ def test_openai_compatible_generator_structured_fallback_parses_fenced_json() ->
 
 
 def test_openai_compatible_generator_structured_fallback_includes_schema() -> None:
-    gen = _OpenAICompatibleChatGenerator(
+    gen = OpenAICompatibleChatGenerator(
         model="test-model",
         base_url="http://127.0.0.1:8080/v1",
     )

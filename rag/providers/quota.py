@@ -28,11 +28,7 @@ async def acquire_provider_quota(
         return
     if not provider or not model:
         raise ValueError("provider and model must be non-empty")
-    if (
-        isinstance(requested_tokens, bool)
-        or not isinstance(requested_tokens, int)
-        or requested_tokens < 0
-    ):
+    if isinstance(requested_tokens, bool) or not isinstance(requested_tokens, int) or requested_tokens < 0:
         raise ValueError("requested_tokens must be a non-negative integer")
     try:
         await gate.acquire(
@@ -43,9 +39,7 @@ async def acquire_provider_quota(
     except ProviderQuotaPreflightError:
         raise
     except Exception as exc:
-        raise ProviderQuotaPreflightError(
-            f"provider quota gate failed closed: {type(exc).__name__}"
-        ) from exc
+        raise ProviderQuotaPreflightError(f"provider quota gate failed closed: {type(exc).__name__}") from exc
 
 
 __all__ = [

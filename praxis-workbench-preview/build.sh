@@ -21,7 +21,7 @@ app="$staging/Praxis Workbench.app"
 contents="$app/Contents"
 resources="$contents/Resources"
 mkdir -p "$contents/MacOS" "$resources/web" "$resources/companion"
-for file in index.html style.css scenarios.js live.js settings.js workbench.js; do
+for file in index.html style.css boot.js scenarios.js live.js settings.js workbench.js; do
   cp "$here/web/$file" "$resources/web/$file"
 done
 cp "$here/runtime/bridge.py" "$here/runtime/settings.py" "$here/runtime/attachment_import.py" "$resources/"
