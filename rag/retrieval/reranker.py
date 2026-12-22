@@ -6,9 +6,9 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal, Protocol
 
-from agent_runtime.text import keyword_overlap, search_terms
 from rag.schema.model_protocols import Reranker
 from rag.schema.query import GroundingTarget, RetrievalSignals
+from rag.utils.text import keyword_overlap, search_terms
 
 CandidateKind = Literal[
     "doc_summary",

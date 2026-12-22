@@ -1,4 +1,4 @@
-"""read/write/list_files 内置工具(移植旧 agent_runtime filesystem.py:421-608、:818-856 行为)。
+"""read、write 和 list_files 的文件访问实现。
 
 read 支持两种**互斥**模式:字节分页(``offset``/``max_bytes``)与行分页
 (``start_line``/``max_lines``,1-based,按 ``\\n`` 切行)。行模式只在行边界切分,
@@ -41,7 +41,6 @@ from praxis.protocol.tools import (
     ResolvedUse,
     ResultStatus,
     Tool,
-    ToolContentBlock,
     ToolDefinition,
     ToolEffect,
     ToolResult,
@@ -64,8 +63,7 @@ from praxis.tools.builtins.paths import (
     workspace_target,
 )
 from praxis.tools.builtins.read_access import is_read_denied, permission_sources
-
-PENDING_TOOL_CALL_ID = "pending"
+from praxis.tools.builtins.results import text_result as _result
 
 _READ_SNIFF_BYTES = 8_192
 _READ_DEFAULT_MAX_BYTES = 16_000
@@ -117,28 +115,6 @@ def complete_text_page(raw: bytes, limit: int) -> bytes:
         if not decoder.getstate()[0]:
             return raw[:end]
     return bounded
-
-
-def _result(
-    tool_name: str,
-    *,
-    content: str,
-    status: ResultStatus,
-    metadata: Mapping[str, Any],
-    truncated: bool = False,
-    error_code: str | None = None,
-) -> ToolResult:
-    is_error = status in {ResultStatus.ERROR, ResultStatus.TIMEOUT}
-    return ToolResult(
-        tool_call_id=PENDING_TOOL_CALL_ID,
-        tool_name=tool_name,
-        content=(ToolContentBlock(type="text", data={"text": content}),),
-        status=status,
-        is_error=is_error,
-        error_code=error_code if is_error else None,
-        truncated=truncated,
-        metadata=metadata,
-    )
 
 
 _READ_SCHEMA: dict[str, JsonValue] = {

@@ -1,4 +1,4 @@
-"""公共 web URL 预检(移植 agent_runtime/tools/web_http.py:72-109;S6 主机名纪律)。
+"""公共 Web URL 和主机名预检。
 
 两段式的第一段:**URL 预检不做任何 DNS**(因此可在权限批准之前跑);主机名
 到地址的裁决钉死在实际连接期(client.py 的 resolver 注入点)。主机名裁决一律

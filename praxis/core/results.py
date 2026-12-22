@@ -6,11 +6,13 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from enum import StrEnum
 from pathlib import Path
+from sqlite3 import Connection
 from typing import Literal
 
+from praxis.core.agents import children_summary_tx
 from praxis.core.approvals import pending_approval_summaries
 from praxis.core.compensation import unknown_tool_results
-from praxis.core.completion import verification_outcome, workspace_mutated
+from praxis.core.completion import ToolProof, verification_outcome, workspace_mutated
 from praxis.core.context import operator_tool_result, tool_result_text
 from praxis.core.delivery import dispatch_results
 from praxis.core.resolutions import RESOLUTION_PAUSES, PendingResolution, pending_resolutions
@@ -23,7 +25,8 @@ from praxis.protocol.items import Item, ItemKind
 from praxis.protocol.models import declared_tool_calls
 from praxis.protocol.permission import ApprovalSummary, PermissionNotice
 from praxis.protocol.workspaces import WorkspaceCheckpoints
-from praxis.store.turns import Turn
+from praxis.store.log import read_turn_items_tx
+from praxis.store.turns import Turn, get_turn_tx
 
 
 class ResumeAction(StrEnum):
@@ -103,7 +106,22 @@ def _last_model_response_text(items: Sequence[Item]) -> str:
     return ""
 
 
-def _operator_verification(result: TurnResult, items: Sequence[Item]) -> TurnResult:
+def read_result_tx(
+    conn: Connection, turn_id: str,
+) -> tuple[Turn, list[Item], tuple[ChildSummary, ...], tuple[ToolProof, ...]]:
+    """Read one parent log and all associated worker states at one ledger revision."""
+    turn = get_turn_tx(conn, turn_id)
+    if turn is None:
+        raise ValueError(f"unknown turn_id: {turn_id!r}")
+    items = read_turn_items_tx(conn, turn_id)
+    has_children = any(item.kind == ItemKind.CHILD_ALLOCATION for item in items)
+    needs_proofs = has_children or turn.binding.get("operator_tool") == VERIFY_CHANGES_TOOL
+    proofs = tuple(dispatch_results(items)) if needs_proofs else ()
+    children = children_summary_tx(conn, turn.thread_id, items, proofs) if has_children else ()
+    return turn, items, children, proofs
+
+
+def _operator_verification(result: TurnResult, items: Sequence[Item], proofs: Sequence[ToolProof]) -> TurnResult:
     request = next((i for i in items if i.kind == ItemKind.OPERATOR_REQUEST), None)
     calls = declared_tool_calls(request) if request is not None else None
     check = calls[0].arguments.get("check") if calls else None
@@ -113,7 +131,7 @@ def _operator_verification(result: TurnResult, items: Sequence[Item]) -> TurnRes
     receipt = operator_tool_result(items, VERIFY_CHANGES_TOOL)
     if receipt is None and result.status in (TurnStatus.RUNNING, TurnStatus.PAUSED):
         return replace(result, verification="pending")
-    for dispatch, item, facts in dispatch_results(items):
+    for dispatch, item, facts in proofs:
         if receipt != item or dispatch.payload.get("arguments") != calls[0].arguments:
             continue
         outcome = verification_outcome(item, facts, check)
@@ -124,11 +142,11 @@ def _operator_verification(result: TurnResult, items: Sequence[Item]) -> TurnRes
     return replace(result, verification="unknown")
 
 
-def _voluntary_check(result: TurnResult, items: Sequence[Item]) -> TurnResult:
+def _voluntary_check(result: TurnResult, proofs: Sequence[ToolProof]) -> TurnResult:
     """Report the last live check of this Turn, without imposing a completion requirement."""
     if result.status != TurnStatus.COMPLETED:
         return result
-    for call, receipt, facts in reversed(tuple(dispatch_results(items))):
+    for call, receipt, facts in reversed(proofs):
         if workspace_mutated(call, facts):
             break
         if call.payload.get("tool_name") != VERIFY_CHANGES_TOOL:
@@ -148,17 +166,19 @@ def _voluntary_check(result: TurnResult, items: Sequence[Item]) -> TurnResult:
     return result
 
 
-def with_verification(result: TurnResult, turn: Turn, items: Sequence[Item]) -> TurnResult:
+def with_verification(
+    result: TurnResult, turn: Turn, items: Sequence[Item], receipts: Sequence[ToolProof],
+) -> TurnResult:
     """Read the recorded verdict for this response. Never run checks when reading status."""
     if turn.binding.get("operator_tool") == VERIFY_CHANGES_TOOL:
-        return _operator_verification(result, items)
+        return _operator_verification(result, items, receipts)
     try:
         policy = completion_from_binding(turn.binding)
     except ValueError:
         # A reader can still show the original Turn for an unsupported policy version.
         return replace(result, verification="unknown")
     if policy is None and result.children_summary:
-        return _voluntary_check(result, items)
+        return _voluntary_check(result, receipts)
     if policy is None or not (policy.local_checks or policy.ci):
         return result
     ci = policy.ci.checks if policy.ci else ()
@@ -202,10 +222,10 @@ def with_verification(result: TurnResult, turn: Turn, items: Sequence[Item]) -> 
 
 
 def compare_verified_workspace(
-    result: TurnResult, items: Sequence[Item], checkpoints: WorkspaceCheckpoints,
+    result: TurnResult, receipts: Sequence[ToolProof], checkpoints: WorkspaceCheckpoints,
 ) -> TurnResult:
     """Local proofs of a passed candidate share one tree. CI alone has no local snapshot."""
-    for dispatch, receipt, facts in dispatch_results(items):
+    for dispatch, receipt, facts in receipts:
         if (receipt.item_id not in result.verification_proof_ids
                 or dispatch.payload.get("tool_name") != VERIFY_CHANGES_TOOL):
             continue
@@ -223,6 +243,7 @@ def compare_verified_workspace(
 def project_result(
     turn: Turn, items: Sequence[Item], workspace: Path, database: Path, *, policy_revision: str,
     approval_mode_changed: Callable[[Item], bool], children: tuple[ChildSummary, ...],
+    receipts: Sequence[ToolProof],
 ) -> TurnResult:
     last = next((i for i in reversed(items) if i.kind == ItemKind.TURN_STATUS), None)
     reason = last.payload.get("reason") if last else None
@@ -257,4 +278,4 @@ def project_result(
             and isinstance(event_id := item.payload.get("event_id"), str)
         ),
     )
-    return with_verification(result, turn, items)
+    return with_verification(result, turn, items, receipts)

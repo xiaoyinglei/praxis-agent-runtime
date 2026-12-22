@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ast
 import configparser
 import re
 import subprocess
@@ -41,15 +42,28 @@ def _entry_point(wheel: Path, command: str) -> str:
     return parser["console_scripts"][command]
 
 
+def test_production_code_has_no_retired_runtime_dependencies() -> None:
+    assert not (ROOT / "agent_runtime").exists()
+    for directory in ("praxis", "rag", "scripts", "praxis-workbench-preview/runtime"):
+        for path in (ROOT / directory).rglob("*.py"):
+            tree = ast.parse(path.read_bytes(), filename=str(path))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.ImportFrom):
+                    modules = [node.module or ""]
+                elif isinstance(node, ast.Import):
+                    modules = [alias.name for alias in node.names]
+                else:
+                    continue
+                assert all(name.split(".")[0] != "agent_runtime" for name in modules), f"{path}:{node.lineno}"
+
+
 def test_wheel_contains_runtime_and_excludes_legacy_agent(tmp_path: Path) -> None:
     wheel = _build_wheel(tmp_path)
     names = _wheel_members(wheel)
     legacy_agent_prefix = "rag/" + "agent/"
 
     assert "praxis/interfaces/cli/__main__.py" in names
-    assert not any(
-        name.startswith(("agent_runtime/cli.py", "agent_runtime/agent.py", "agent_runtime/harness/")) for name in names
-    )
+    assert not any(name.startswith("agent_runtime/") for name in names)
     assert not any(name.startswith(legacy_agent_prefix) for name in names)
     assert _entry_point(wheel, "agent") == "praxis.interfaces.cli:app"
 

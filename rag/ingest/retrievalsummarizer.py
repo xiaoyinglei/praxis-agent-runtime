@@ -4,12 +4,12 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, Protocol
 
-from agent_runtime.modeling.contracts import LLMCallStage
-from agent_runtime.modeling.gateway import LLMGateway
-from agent_runtime.modeling.tokenization import TokenAccountingService, TokenizerContract
-from agent_runtime.text import text_unit_count
+from rag.assembly.tokenizer import TokenAccountingService, TokenizerContract
 from rag.ingest.parsers.util import normalize_whitespace
+from rag.providers.llm_gateway import LLMGateway
 from rag.schema.core import ParsedSection
+from rag.schema.llm import LLMCallStage
+from rag.utils.text import text_unit_count
 
 
 class TextGenerationClient(Protocol):

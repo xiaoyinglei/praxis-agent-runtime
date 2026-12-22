@@ -4,7 +4,7 @@
 ``spawn_hook`` 只做 **spawn + 解析 + 清理**,返回 ``HookOutcome``;幂等折叠、
 started/settled item 写入与外层取消结算由 core 负责。
 
-spawn 姿势逐条对齐旧 ``agent_runtime/hooks.py:163-171``:
+子进程启动约束
 
 - ``cwd=spec.directory``(hooks.json 父目录,绝对路径);
 - ``env={"PATH": os.defpath}``——宿主环境不泄漏给 hook;

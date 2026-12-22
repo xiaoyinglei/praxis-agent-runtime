@@ -38,7 +38,7 @@ from praxis.protocol.tools import (
 )
 from praxis.tools.builtins.command import CommandSessionError
 from praxis.tools.builtins.command_worker import WORKER_BOOTSTRAP, freeze_worker
-from praxis.tools.builtins.filesystem import PENDING_TOOL_CALL_ID, complete_text_page
+from praxis.tools.builtins.filesystem import complete_text_page
 from praxis.tools.builtins.paths import atomic_write_bytes
 from praxis.tools.builtins.process import (
     MAX_STREAM_BUFFER_BYTES,
@@ -54,6 +54,7 @@ from praxis.tools.builtins.process import (
     try_job_lock,
     write_job_record,
 )
+from praxis.tools.builtins.results import PENDING_TOOL_CALL_ID
 
 SessionStatus = Literal["running", "completed", "cancelled", "lost"]
 

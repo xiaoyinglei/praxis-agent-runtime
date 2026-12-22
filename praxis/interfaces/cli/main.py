@@ -17,7 +17,7 @@ import asyncio
 import sys
 import threading
 import time
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Mapping
 from functools import partial
 from pathlib import Path
 from sqlite3 import DatabaseError
@@ -57,16 +57,14 @@ from praxis.interfaces.sdk import (
     ResumeNotConfirmed,
     ScriptedAdapter,
     Session,
+    SessionOptions,
     TurnResult,
     TurnStatus,
-    channel_resume_ceiling,
-    connect_mcp_servers,
     load_scripted_responses,
+    open_connected_session,
     open_reader,
     open_session,
     open_session_controls,
-    resolve_declared_policy,
-    resolve_mcp_config_path,
     resolve_resume_location,
 )
 from praxis.interfaces.sdk import scripted_response_from_entry as _scripted_entry  # noqa: F401
@@ -326,107 +324,6 @@ def _completion_policy(path: Path | None) -> CompletionPolicy | None:
         raise typer.BadParameter(f"invalid completion policy {path}: {exc}") from None
 
 
-def _open_session_guarded(
-    workspace: Path,
-    adapter: Any,
-    *,
-    model: str | None = None,
-    policy: PermissionPolicy | None,
-    mode: PermissionMode | None,
-    thread_id: str,
-    extra_tools: Sequence[Any] = (),
-    integrations: Sequence[Any] = (),
-    budget: Limits = UNLIMITED,
-    enable_memory: bool = False,
-    db_path: Path | None = None,
-    resume_turn_id: str | None = None,
-    enable_delivery: bool = False,
-    tool_mode: str = "auto",
-    completion_policy: CompletionPolicy | None = None,
-) -> Session:
-    """R12:open_session 的 ValueError(损坏的既有状态,如 .praxis/permissions.json
-    无法解析)是运行时失败 → 干净错误消息 + EXIT_FAILED(1),绝不裸 traceback(C4)。
-    KeyError 来自模型注册表(未注册/无默认),属于显式配置选择错误 → EXIT_USAGE(3)。
-    用法错误(--policy/--scripted 坏参)在此之前已以 BadParameter 抛出,保持退出码 3。"""
-    try:
-        return open_session(
-            workspace,
-            adapter,
-            model=model,
-            policy=policy,
-            mode=mode,
-            thread_id=thread_id,
-            extra_tools=extra_tools,
-            integrations=integrations,
-            budget=budget,
-            enable_memory=enable_memory,
-            db_path=db_path,
-            resume_turn_id=resume_turn_id,
-            enable_delivery=enable_delivery, tool_mode=tool_mode,
-            completion_policy=completion_policy,
-        )
-    except KeyError as exc:
-        message = exc.args[0] if exc.args else str(exc)
-        typer.echo(f"error: {message}", err=True)
-        raise typer.Exit(EXIT_USAGE) from None
-    except DatabaseError as exc:
-        _fail_database(workspace, db_path, exc)
-    except ValueError as exc:
-        _fail_runtime(str(exc))
-
-
-def _open_from_options(
-    workspace: Path | None,
-    model: str | None,
-    scripted: Path | None,
-    thread: str | None,
-    policy: Path | None = None,
-    mode: str | None = None,
-    budget: Limits = UNLIMITED,
-    enable_memory: bool = False,
-    db_path: Path | None = None,
-    resume_turn_id: str | None = None,
-    enable_delivery: bool = False,
-    tool_mode: str = "auto",
-    completion_policy: CompletionPolicy | None = None,
-) -> Session:
-    # Task 8:policy/mode 经 sdk 透传给 composition(来源序在 composition 执行;
-    # mode 与 policy 正交,C5——这里不折叠、不改写)。
-    resolved_policy = _load_policy_file(Path(policy)) if policy is not None else None
-    resolved_mode = cast("PermissionMode | None", mode)
-    if scripted is not None:
-        adapter: Any = ScriptedAdapter(_load_scripted(Path(scripted)))
-        return _open_session_guarded(
-            _resolve_workspace(workspace),
-            adapter,
-            policy=resolved_policy,
-            mode=resolved_mode,
-            thread_id=_resolve_thread(thread),
-            budget=budget,
-            enable_memory=enable_memory,
-            db_path=db_path,
-            resume_turn_id=resume_turn_id,
-            enable_delivery=enable_delivery, tool_mode=tool_mode,
-            completion_policy=completion_policy,
-        )
-    # R-T6-2:CLI 不再直接构造 provider adapter;模型解析与唯一分派都在
-    # composition(_adapter_and_spec_from_registry → _adapter_for)。
-    return _open_session_guarded(
-        _resolve_workspace(workspace),
-        None,
-        model=model,
-        policy=resolved_policy,
-        mode=resolved_mode,
-        thread_id=_resolve_thread(thread),
-        budget=budget,
-        enable_memory=enable_memory,
-        db_path=db_path,
-        resume_turn_id=resume_turn_id,
-        enable_delivery=enable_delivery, tool_mode=tool_mode,
-        completion_policy=completion_policy,
-    )
-
-
 def _open_controls(
     workspace: Path | None, thread: str | None, *, db_path: Path | None = None,
     policy: Path | None = None, mode: PermissionMode | None = None,
@@ -560,53 +457,6 @@ def _print_turn_ref(session: Session, result: TurnResult) -> None:
 # ---------------------------------------------------------------------------
 
 
-def _mcp_configured(workspace: Path) -> bool:
-    """是否存在 MCP 配置;配置损坏时返回 True,让 connect 路径给出干净错误。
-
-    无配置时走**逐字不变的**既有同步装配路径(空 bundle 不引入任何行为变化;
-    既有 CLI 测试不因 T19 改写)。显式路径/信任门错误属于运行时失败,交给
-    ``_connect_bundle`` 统一打印并退出 1。
-    """
-    try:
-        return resolve_mcp_config_path(workspace) is not None
-    except ValueError:
-        return True
-
-
-def _policy_snapshot(workspace: Path, policy: Path | None) -> PermissionPolicy:
-    """Load the trusted declaration used to authorize the initial MCP connection."""
-    explicit = _load_policy_file(Path(policy)) if policy is not None else None
-    try:
-        return resolve_declared_policy(workspace, explicit)
-    except ValueError as exc:
-        typer.echo(f"error: {exc}", err=True)
-        raise typer.Exit(EXIT_FAILED) from None
-
-
-def _adapter_for_options(model: str | None, scripted: Path | None) -> Any:
-    if scripted is not None:
-        return ScriptedAdapter(_load_scripted(Path(scripted)))
-    return None
-
-
-async def _connect_bundle(
-    workspace: Path, policy: PermissionPolicy, *, ceiling: PermissionPolicy | None = None,
-    authorize_discovery: Callable[[], None] | None = None,
-) -> McpBundle:
-    try:
-        if ceiling is None:
-            return await connect_mcp_servers(workspace, policy=policy)
-        return await connect_mcp_servers(
-            workspace, policy=policy, ceilings=(ceiling,), authorize_discovery=authorize_discovery,
-        )
-    except (OSError, ValueError) as exc:
-        typer.echo(f"error: {exc}", err=True)
-        if "MCP configuration must name an absolute file outside the workspace" in str(exc):
-            typer.echo("Open a project directory or pass --workspace /path/to/project. "
-                       "MCP configuration must remain outside that project.", err=True)
-        raise typer.Exit(EXIT_FAILED) from None
-
-
 def _report_mcp_statuses(bundle: McpBundle) -> None:
     """把跳过/不可用诊断如实打到 stderr(绝不静默吞掉一个 server)。"""
     for status in bundle.statuses:
@@ -619,39 +469,27 @@ def _report_mcp_statuses(bundle: McpBundle) -> None:
         )
 
 
-def _open_mcp_session(
-    workspace: Path,
-    bundle: McpBundle,
-    *,
-    model: str | None,
-    scripted: Path | None,
-    policy: PermissionPolicy | None,
-    mode: str | None,
-    thread: str | None,
-    budget: Limits = UNLIMITED,
-    enable_memory: bool = False,
-    db_path: Path | None = None,
-    resume_turn_id: str | None = None,
-    enable_delivery: bool = False,
-    tool_mode: str = "auto",
-    completion_policy: CompletionPolicy | None = None,
-) -> Session:
-    return _open_session_guarded(
-        workspace,
-        _adapter_for_options(model, scripted),
-        model=model,
-        policy=policy,
-        mode=cast("PermissionMode | None", mode),
-        thread_id=_resolve_thread(thread),
-        extra_tools=bundle.tools,
-        integrations=(bundle,),
-        budget=budget,
-        enable_memory=enable_memory,
-        db_path=db_path,
-        resume_turn_id=resume_turn_id,
-        enable_delivery=enable_delivery, tool_mode=tool_mode,
-        completion_policy=completion_policy,
-    )
+async def _foreground(
+    root: Path, *, model: str | None, scripted: Path | None, thread: str | None, policy: PermissionPolicy | None,
+    mode: str | None, options: SessionOptions, db_path: Path | None, turn_id: str | None = None,
+) -> tuple[Session, McpBundle | None]:
+    adapter = ScriptedAdapter(_load_scripted(scripted)) if scripted is not None else None
+    try:
+        return await open_connected_session(
+            root, adapter=adapter, model=model, thread_id=_resolve_thread(thread),
+            policy=policy, mode=cast(PermissionMode | None, mode), db_path=db_path,
+            resume_turn_id=turn_id, options=options, report=_report_mcp_statuses,
+        )
+    except (KeyError, ChannelForbiddenError) as exc:
+        typer.echo(f"error: {exc.args[0] if exc.args else exc}", err=True)
+        raise typer.Exit(EXIT_USAGE) from None
+    except DatabaseError as exc:
+        _fail_database(root, db_path, exc)
+    except (ValueError, OSError) as exc:
+        if "MCP configuration must name an absolute file outside the workspace" in str(exc):
+            typer.echo("Open a project directory or pass --workspace /path/to/project. "
+                       "MCP configuration must remain outside that project.", err=True)
+        _fail_runtime(str(exc))
 
 
 async def _close_foreground[T](session: Session, result: T) -> T:
@@ -718,23 +556,9 @@ def run(
         finally:
             controls.close()
         return
-    if not _mcp_configured(root):
-        # 无 MCP:既有同步装配路径逐字保留(T19 零行为变化)。
-        session = _open_from_options(
-            workspace, model, scripted, thread, policy, mode, budget, enable_memory, db_path,
-            enable_delivery=enable_delivery, tool_mode=tool_mode,
-            completion_policy=completion,
-        )
-        try:
-            result = asyncio.run(_close_after(session, session.submit(prompt)))
-        except ConversationBusy as exc:
-            typer.echo(f"busy: {exc}", err=True)
-            raise typer.Exit(EXIT_FAILED) from None
-        _print_turn_ref(session, result)
-        raise typer.Exit(_report_turn(result))
     raise typer.Exit(
         asyncio.run(
-            _run_with_mcp(
+            _run_foreground_command(
                 root,
                 prompt,
                 model=model,
@@ -752,7 +576,7 @@ def run(
     )
 
 
-async def _run_with_mcp(
+async def _run_foreground_command(
     root: Path,
     prompt: str,
     *,
@@ -768,43 +592,17 @@ async def _run_with_mcp(
     tool_mode: str = "auto",
     completion_policy: CompletionPolicy | None = None,
 ) -> int:
-    """Q9:connect → open_session → submit → ``finally`` aclose 都在同一 loop。
-
-    MCP owner task 活在连接它的 loop 里;``asyncio.run`` 之外再 close 会让
-    进程组逃逸。``session.aclose`` 先 integrations 后 store,bundle aclose
-    幂等(与 Session.close 双触达无害)。
-    """
-    snapshot = _policy_snapshot(root, policy)
-    bundle = await _connect_bundle(root, snapshot)
-    _report_mcp_statuses(bundle)
-    session: Session | None = None
-    result: TurnResult | None = None
+    session, _ = await _foreground(
+        root, model=model, scripted=scripted, thread=thread, policy=_load_policy_file(policy) if policy else None,
+        mode=mode, db_path=db_path, options=SessionOptions(
+            budget=budget, enable_memory=enable_memory, enable_delivery=enable_delivery,
+            tool_mode=tool_mode, completion_policy=completion_policy,
+        ),
+    )
     try:
-        session = _open_mcp_session(
-            root,
-            bundle,
-            model=model,
-            scripted=scripted,
-            policy=snapshot if policy is not None else None,
-            mode=mode,
-            thread=thread,
-            budget=budget,
-            enable_memory=enable_memory,
-            db_path=db_path,
-            enable_delivery=enable_delivery, tool_mode=tool_mode,
-            completion_policy=completion_policy,
-        )
-        try:
-            result = await session.submit(prompt)
-        except ConversationBusy as exc:
-            typer.echo(f"busy: {exc}", err=True)
-            return EXIT_FAILED
-    finally:
-        if session is not None:
-            result = await _close_foreground(session, result)
-        else:
-            await bundle.aclose()
-    if result is None or session is None:
+        result = await _close_after(session, session.submit(prompt))
+    except ConversationBusy as exc:
+        typer.echo(f"busy: {exc}", err=True)
         return EXIT_FAILED
     _print_turn_ref(session, result)
     return _report_turn(result)
@@ -948,34 +746,13 @@ def resume(
             controls.close()
         print_queued(job)
         return
-    if location.operator_tool is not None or not _mcp_configured(root):
-        if location.operator_tool is not None:
-            if model is not None or scripted is not None or enable_memory:
-                raise typer.BadParameter("An operator turn resumes without model or memory options.")
-            session = _open_controls(root, thread, db_path=db_path, policy=policy, mode=cast(PermissionMode, mode))
-        else:
-            session = _open_from_options(
-                root, model, scripted, thread, policy, mode,
-                enable_memory=enable_memory, db_path=db_path, resume_turn_id=turn_id,
-            )
-        try:
-            result = asyncio.run(_close_after(session, session.resume(
-                turn_id, confirm=confirm, approval=approval_map or None,
-                resolutions=resolutions or None, reconcile=reconcile_map or None, extend=extend_map or None,
-            )))
-        except (ChannelForbiddenError, ResumeNotConfirmed, ValueError) as exc:
-            typer.echo(f"error: {exc}", err=True)
-            raise typer.Exit(EXIT_USAGE) from None
-        except ConversationBusy as exc:
-            typer.echo(f"busy: {exc}", err=True)
-            raise typer.Exit(EXIT_FAILED) from None
-        _print_turn_ref(session, result)
-        raise typer.Exit(_report_turn(result))
+    if location.operator_tool is not None and (model is not None or scripted is not None or enable_memory):
+        raise typer.BadParameter("An operator turn resumes without model or memory options.")
     raise typer.Exit(
         asyncio.run(
-            _resume_with_mcp(
+            _resume_foreground_command(
                 root,
-                turn_id,
+                turn_id, operator=location.operator_tool is not None,
                 confirm=confirm,
                 approval=approval_map or None,
                 resolutions=resolutions or None, reconcile=reconcile_map or None,
@@ -992,11 +769,11 @@ def resume(
     )
 
 
-async def _resume_with_mcp(
+async def _resume_foreground_command(
     root: Path,
     turn_id: str,
     *,
-    confirm: bool,
+    operator: bool, confirm: bool,
     approval: Mapping[str, Literal["allow", "deny"]] | None,
     reconcile: Mapping[str, Literal["ok", "failed"]] | None,
     resolutions: Mapping[str, str] | None,
@@ -1009,56 +786,22 @@ async def _resume_with_mcp(
     enable_memory: bool = False,
     db_path: Path | None = None,
 ) -> int:
-    """与 ``_run_with_mcp`` 同一条单 loop 纪律(connect → resume → aclose)。"""
-    snapshot = _policy_snapshot(root, policy)
+    if operator:
+        session = _open_controls(root, thread, db_path=db_path, policy=policy, mode=cast(PermissionMode, mode))
+    else:
+        session, _ = await _foreground(
+            root, model=model, scripted=scripted, thread=thread, policy=_load_policy_file(policy) if policy else None,
+            mode=mode, db_path=db_path, turn_id=turn_id, options=SessionOptions(enable_memory=enable_memory),
+        )
     try:
-        database = db_path or (root / ".praxis" / "praxis.sqlite")
-        ceiling = channel_resume_ceiling(root, database, turn_id)
-    except ChannelForbiddenError as exc:
+        result = await _close_after(session, session.resume(
+            turn_id, confirm=confirm, approval=approval, reconcile=reconcile, resolutions=resolutions, extend=extend,
+        ))
+    except (ChannelForbiddenError, ResumeNotConfirmed, ValueError) as exc:
         typer.echo(f"error: {exc}", err=True)
         return EXIT_USAGE
-    def authorize_discovery() -> None:
-        channel_resume_ceiling(root, database, turn_id)
-
-    try:
-        bundle = await _connect_bundle(
-            root, snapshot, ceiling=ceiling, authorize_discovery=authorize_discovery if ceiling is not None else None,
-        )
-    except ChannelForbiddenError as exc:
-        typer.echo(f"error: {exc}", err=True)
-        return EXIT_USAGE
-    _report_mcp_statuses(bundle)
-    session: Session | None = None
-    result: TurnResult | None = None
-    try:
-        session = _open_mcp_session(
-            root,
-            bundle,
-            model=model,
-            scripted=scripted,
-            policy=snapshot if policy is not None else None,
-            mode=mode,
-            thread=thread,
-            enable_memory=enable_memory,
-            db_path=db_path,
-            resume_turn_id=turn_id,
-        )
-        try:
-            result = await session.resume(
-                turn_id, confirm=confirm, approval=approval, reconcile=reconcile, resolutions=resolutions, extend=extend
-            )
-        except (ChannelForbiddenError, ResumeNotConfirmed, ValueError) as exc:
-            typer.echo(f"error: {exc}", err=True)
-            return EXIT_USAGE
-        except ConversationBusy as exc:
-            typer.echo(f"busy: {exc}", err=True)
-            return EXIT_FAILED
-    finally:
-        if session is not None:
-            result = await _close_foreground(session, result)
-        else:
-            await bundle.aclose()
-    if result is None or session is None:
+    except ConversationBusy as exc:
+        typer.echo(f"busy: {exc}", err=True)
         return EXIT_FAILED
     _print_turn_ref(session, result)
     return _report_turn(result)
@@ -1232,7 +975,7 @@ async def _serve_chat(
             typer.echo(result)
 
 
-async def _chat_with_mcp(
+async def _chat_foreground_command(
     root: Path,
     *,
     model: str | None,
@@ -1246,34 +989,15 @@ async def _chat_with_mcp(
     db_path: Path | None = None,
     ui: str = "classic",
 ) -> int:
-    """Q9:整个 REPL 活在一个 ``asyncio.run`` 里(MCP owner task 不跨 loop)。"""
-    snapshot = _policy_snapshot(root, policy)
-    bundle = await _connect_bundle(root, snapshot)
-    _report_mcp_statuses(bundle)
-    session: Session | None = None
-    try:
-        session = _open_mcp_session(
-            root,
-            bundle,
-            model=model,
-            scripted=scripted,
-            policy=snapshot if policy is not None else None,
-            mode=mode,
-            thread=thread,
-            enable_memory=enable_memory, tool_mode=tool_mode,
-            completion_policy=completion_policy,
-            db_path=db_path,
-        )
-        await _serve_chat(
-            session, db_path=db_path, policy=snapshot if policy is not None else None,
-            mcp_bundle=bundle, model=model, ui=ui,
-        )
-        return EXIT_COMPLETED
-    finally:
-        if session is not None:
-            await session.aclose()
-        else:
-            await bundle.aclose()
+    explicit = _load_policy_file(policy) if policy else None
+    session, bundle = await _foreground(
+        root, model=model, scripted=scripted, thread=thread, policy=explicit, mode=mode, db_path=db_path,
+        options=SessionOptions(enable_memory=enable_memory, tool_mode=tool_mode, completion_policy=completion_policy),
+    )
+    await _close_after(session, _serve_chat(
+        session, db_path=db_path, policy=explicit, mcp_bundle=bundle, model=model, ui=ui,
+    ))
+    return EXIT_COMPLETED
 
 
 @app.command()
@@ -1306,19 +1030,9 @@ def chat(
         session = _open_controls(root, thread, db_path=db_path)
         asyncio.run(_close_after(session, _serve_chat(session, background=True, db_path=db_path, ui=ui)))
         return
-    if not _mcp_configured(root):
-        session = _open_from_options(
-            workspace, model, scripted, thread, policy, mode, enable_memory=enable_memory, tool_mode=tool_mode,
-            completion_policy=completion, db_path=db_path,
-        )
-        asyncio.run(_close_after(session, _serve_chat(
-            session, db_path=db_path, policy=_load_policy_file(policy) if policy is not None else None,
-            model=model, ui=ui,
-        )))
-        return
     raise typer.Exit(
         asyncio.run(
-            _chat_with_mcp(
+            _chat_foreground_command(
                 root,
                 model=model,
                 scripted=scripted,

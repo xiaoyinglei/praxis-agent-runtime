@@ -5,6 +5,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
+import yaml
 from bridge import Bridge
 
 from praxis.interfaces.sdk import ConnectionEntry, ModelConfigStore, ModelEntry, ModelSpec
@@ -219,3 +220,57 @@ def test_resume_reuses_historical_alias_and_refuses_a_changed_wire_model(source)
         with pytest.raises(ValueError, match="供应商模型已变更"):
             bridge.model_session(root, "chosen", "ask", "historical", "a-selected-next-model", None)
         session.assert_not_called()
+
+
+@pytest.mark.parametrize("version", [1, 2])
+def test_cli_import_matches_desktop_and_preserves_registered_default(source, monkeypatch, version):
+    from typer.testing import CliRunner
+
+    from praxis.interfaces.cli import app
+
+    bridge, root, host = source
+    monkeypatch.chdir(root)
+    path = host / "models.yaml"
+    data = yaml.safe_load(path.read_text())
+    row = data["models"]["chosen-personal"]
+    if version == 1:
+        data["version"] = 1
+        row.update(data.pop("connections")[row.pop("connection")])
+    row.update(input_cost_per_1m=1.2345675, output_cost_per_1m=5, cache_read_cost_per_1m=0.2, cache_write_cost_per_1m=0)
+    path.write_text(yaml.safe_dump(data))
+    original = path.read_bytes()
+    expected = bridge.model_catalog(root)[0]["chosen-personal"].entry
+    assert expected.spec.cost.input_per_1m == 1234568
+    runner = CliRunner()
+    assert "chosen-personal" in runner.invoke(app, ["models", "catalog"]).stdout
+    assert runner.invoke(app, ["models", "set-default", "registered-ollama"]).exit_code == 0
+    args = ["models", "import", "chosen-personal"]
+    result = runner.invoke(app, args)
+    assert result.exit_code == 0, (result.output, result.exception)
+    assert runner.invoke(app, args).exit_code != 0
+    selected, default = bridge.model_catalog(root)
+    assert default == "registered-ollama"
+    assert selected["chosen-personal"].source == "praxis"
+    assert selected["chosen-personal"].entry.spec == expected.spec
+    assert path.read_bytes() == original
+
+
+@pytest.mark.parametrize("invalid", [
+    "models: []\n",
+    "models: {}\nmodels: {}\n",
+    "models:\n  unsafe:\n    provider: ollama\n    context_window_tokens: 8192\n"
+    "    defaults:\n      provider_options:\n        api_key: secret-value\n",
+])
+def test_bad_personal_catalog_cannot_change_registered_models(source, monkeypatch, invalid):
+    from typer.testing import CliRunner
+
+    from praxis.interfaces.cli import app
+
+    bridge, root, host = source
+    monkeypatch.chdir(root)
+    (host / "models.yaml").write_text(invalid)
+    result = CliRunner().invoke(app, ["models", "catalog"])
+    assert result.exit_code != 0
+    assert "secret-value" not in result.output
+    entries, _ = bridge.model_catalog(root)
+    assert "registered-ollama" in entries and "unsafe" not in entries

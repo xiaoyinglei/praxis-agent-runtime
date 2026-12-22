@@ -59,8 +59,8 @@ from praxis.protocol.workspaces import (
     WorkspaceAppliedFile,
     WorkspaceCheckpoints,
 )
-from praxis.tools.builtins.filesystem import PENDING_TOOL_CALL_ID
 from praxis.tools.builtins.read_access import require_snapshot_access
+from praxis.tools.builtins.results import PENDING_TOOL_CALL_ID
 
 _REWIND_EFFECTS = frozenset({ToolEffect.DESTRUCTIVE, ToolEffect.WRITE_WORKSPACE})
 _REWIND_SCHEMA: dict[str, JsonValue] = {

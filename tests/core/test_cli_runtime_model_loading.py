@@ -54,7 +54,7 @@ def _stub_rerank_provider() -> _CompositeProvider:
 
 def test_embedding_service_url_env_sets_embedding_provider() -> None:
     """When RAG_EMBEDDING_SERVICE_URL is set, embedding_provider should be set."""
-    from agent_runtime.modeling.config import ModelCapability, ModelRuntimeConfig, ModelSpec
+    from rag.models.config import ModelCapability, ModelRuntimeConfig, ModelSpec
 
     runtime_config = ModelRuntimeConfig(
         primary_model=ModelSpec(
@@ -77,7 +77,7 @@ def test_embedding_service_url_env_sets_embedding_provider() -> None:
 
 def test_rerank_service_url_env_sets_rerank_provider() -> None:
     """When RAG_RERANK_SERVICE_URL is set, rerank_provider should be set."""
-    from agent_runtime.modeling.config import ModelCapability, ModelRuntimeConfig, ModelSpec
+    from rag.models.config import ModelCapability, ModelRuntimeConfig, ModelSpec
 
     runtime_config = ModelRuntimeConfig(
         primary_model=ModelSpec(
@@ -107,7 +107,7 @@ def test_rerank_service_url_env_sets_rerank_provider() -> None:
 
 def test_require_rerank_false_strips_reranker_and_runtime_provider() -> None:
     """require_rerank=False strips both rerank config and rerank_provider."""
-    from agent_runtime.modeling.config import ModelCapability, ModelRuntimeConfig, ModelSpec
+    from rag.models.config import ModelCapability, ModelRuntimeConfig, ModelSpec
 
     runtime_config = ModelRuntimeConfig(
         primary_model=ModelSpec(
@@ -141,7 +141,7 @@ def test_require_rerank_false_strips_reranker_and_runtime_provider() -> None:
 
 def test_require_rerank_true_preserves_reranker() -> None:
     """When require_rerank=True and YAML has reranker, it should be preserved."""
-    from agent_runtime.modeling.config import ModelCapability, ModelRuntimeConfig, ModelSpec
+    from rag.models.config import ModelCapability, ModelRuntimeConfig, ModelSpec
 
     runtime_config = ModelRuntimeConfig(
         primary_model=ModelSpec(
@@ -190,7 +190,7 @@ def test_cli_reranker_model_plus_env_conflict() -> None:
 
 def test_no_service_url_env_uses_yaml_default() -> None:
     """Without service URL env, YAML default provider should be used (no runtime provider)."""
-    from agent_runtime.modeling.config import ModelCapability, ModelRuntimeConfig, ModelSpec
+    from rag.models.config import ModelCapability, ModelRuntimeConfig, ModelSpec
 
     runtime_config = ModelRuntimeConfig(
         primary_model=ModelSpec(

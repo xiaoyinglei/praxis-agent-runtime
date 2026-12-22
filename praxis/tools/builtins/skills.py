@@ -69,13 +69,13 @@ from praxis.protocol.tools import (
     ToolValidationError,
     json_schema_input,
 )
-from praxis.tools.builtins.filesystem import PENDING_TOOL_CALL_ID
 from praxis.tools.builtins.paths import (
     atomic_write_bytes,
     parent_descriptor,
     workspace_parent_descriptor,
     workspace_target,
 )
+from praxis.tools.builtins.results import PENDING_TOOL_CALL_ID
 
 logger = logging.getLogger(__name__)
 

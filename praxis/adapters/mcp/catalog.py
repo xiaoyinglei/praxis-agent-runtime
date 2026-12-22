@@ -1,7 +1,6 @@
 """MCP ``tools/list`` 完整目录:分页、资源上限与全或无发布(T16 交接;T17)。
 
-逐条移植旧 ``agent_runtime/runtime/mcp.py:522-549`` 的 ``_list_all_tools``
-(审查点名的正确设计):
+工具目录按游标分页读取。
 
 - **cursor 续取**:首页无参,后续页用 ``PaginatedRequestParams(cursor=...)``;
   ``nextCursor`` 为 None 才是终点。

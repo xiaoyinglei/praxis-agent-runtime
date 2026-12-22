@@ -27,6 +27,7 @@ from praxis.core.agents import (
     cascade_for_tx,
     children_summary,
     wait_for_child_activity,
+    worker_limits,
 )
 from praxis.core.approval_review import (
     ApprovalReviewer,
@@ -56,7 +57,7 @@ from praxis.core.compensation import unknown_tool_results as _unknown_results
 from praxis.core.completion import CompletionEvidence, completion_instructions
 from praxis.core.context import operator_tool_result
 from praxis.core.context_window import ContextWindow
-from praxis.core.delivery import attributed_file_edits, read_delivery_preview, review_coverage
+from praxis.core.delivery import attributed_file_edits, dispatch_results, read_delivery_preview, review_coverage
 from praxis.core.events import EventBus, Subscription
 from praxis.core.execution import (
     ExecutionLocation,
@@ -71,7 +72,7 @@ from praxis.core.permission import apply_update, extend_policy
 from praxis.core.pipeline import SandboxCompiler, SandboxFinalizer, tool_result_entry
 from praxis.core.recovery import mark_interrupted, sweep
 from praxis.core.resolutions import RESOLUTION_PAUSES, pending_resolutions, resolve_entries, restore_original
-from praxis.core.results import compare_verified_workspace, project_result, with_verification
+from praxis.core.results import compare_verified_workspace, project_result, read_result_tx, with_verification
 from praxis.core.statemachine import TurnStatus, transition
 from praxis.core.tool_discovery import same_tool, step_tools
 from praxis.core.turn import (
@@ -332,7 +333,8 @@ class Session:
         budget: Limits = UNLIMITED,
         unit_costs: CostMicros | None = None,
         child_session_factory: ChildSessionFactory | None = None,
-        worker_state: Callable[[Connection, str], tuple[int, int]] | None = None,
+        subagent_limits: Mapping[str, int] | None = None,
+        worker_state: Callable[[Connection, Turn], tuple[int, int]] | None = None,
         persist_always: bool = True,
         memory: MemoryDriver | None = None,
         enable_memory: bool = False,
@@ -412,6 +414,7 @@ class Session:
         # 阶段4 T5:子 Session 工厂(composition 注入,内部仍调 build_session——
         # Session 构造唯一点不破)。None = 未装配(单测直构路径),spawn 明确拒绝。
         self._child_session_factory = child_session_factory
+        self._subagent_limits = worker_limits(subagent_limits)
         self._worker_state = worker_state
         self._child_workspace_mode = child_workspace_mode
         # 阶段4 T6(㉖):read_only 子共享父工作区——always 落盘会写父
@@ -1120,6 +1123,7 @@ class Session:
         if self._memory_enabled:
             binding["enable_memory"] = True
         binding["tool_mode"] = self._tool_mode
+        binding["subagent_limits"] = dict(self._subagent_limits)
         binding["enable_subagents"] = "spawn_subagent" in self._tools
         if self._delivery_enabled:
             binding["enable_delivery"] = True
@@ -1775,15 +1779,11 @@ class Session:
 
     def result(self, turn_id: str, *, compare_workspace: bool = False) -> TurnResult:
         """重建历史结论。显式请求时另行比较当前文件，避免订阅轮询反复扫描工作区。"""
-        turn, items = self._store.snapshot(
-            lambda conn: (get_turn_tx(conn, turn_id), read_turn_items_tx(conn, turn_id)),
-        )
-        if turn is None:
-            raise ValueError(f"unknown turn_id: {turn_id!r}")
+        turn, items, children, receipts = self._store.snapshot(lambda conn: read_result_tx(conn, turn_id))
         result = project_result(
             turn, items, self._workspace, self._store.db_path, policy_revision=self._permissions.policy.revision,
             approval_mode_changed=self._approval_mode_changed,
-            children=children_summary(self._store, turn.thread_id, turn_id),
+            children=children, receipts=receipts,
         )
         if (compare_workspace and result.verification == "passed" and result.verification_proof_ids
                 and self._checkpoints is not None
@@ -1793,7 +1793,9 @@ class Session:
                     proof_id = result.verification_proof_ids[0]
                     if not any(item.item_id == proof_id for item in items):
                         items = self._store.snapshot(lambda conn: read_receipt_turn_tx(conn, turn.thread_id, proof_id))
-                    return compare_verified_workspace(result, items, self._checkpoints)
+                        receipts = ()
+                    return compare_verified_workspace(result, receipts or tuple(dispatch_results(items)),
+                                                      self._checkpoints)
             except (CheckpointError, OSError, ValueError):
                 # A missing historical snapshot cannot invalidate the recorded verdict.
                 return result
@@ -2429,14 +2431,14 @@ class Session:
             # R6-4:once 授权是调用域——本执行批结束即清除,绝不下渗后续批。
             if self._permissions.once_rules or self._permissions.ceilings != original_ceilings:
                 self._permissions = replace(self._permissions, once_rules=(), ceilings=original_ceilings)
-        # children 状态注记并入 TurnResult(尾部默认字段,无子恒空零扰动)。
-        summary = children_summary(self._store, self._thread_id, turn_id)
-        if summary:
-            result = replace(result, children_summary=summary)
+        recorded, items, children, receipts = self._store.snapshot(lambda conn: read_result_tx(conn, turn_id))
+        if children:
+            result = replace(result, children_summary=children)
         if result.status == TurnStatus.PAUSED and result.reason in RESOLUTION_PAUSES:
-            result = replace(result, pending_resolutions=self.result(turn_id).pending_resolutions)
-        if completion_policy is not None or operator == VERIFY_CHANGES_TOOL or summary:
-            result = with_verification(result, turn, self._store.read_turn_items(turn_id))
+            result = replace(result, pending_resolutions=pending_resolutions(
+                items, pending_stop_hooks(items), self._workspace, self._store.db_path,
+            ))
+        result = with_verification(result, recorded, items, receipts)
         # A hosted root can enqueue; the resident host owns its consumer.
         if self._memory_enabled and operator is None and result.status in (
             TurnStatus.COMPLETED,

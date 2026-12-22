@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from typing import Final
 
 from praxis.protocol.budget import Limits, limits_from_payload
-from praxis.protocol.items import Item
+from praxis.protocol.items import Item, ItemKind
 from praxis.protocol.json import JsonValue
 from praxis.protocol.models import CostMicros, Usage
 
@@ -22,8 +22,7 @@ BUDGET_DIMENSIONS: Final[tuple[str, ...]] = (
 )
 
 
-# 阶段3 的 web 工具族(旧 agent_runtime/tools/builtins/web.py:41 WEB_TOOL_NAMES,
-# 禁止 import)。T15 的 dispatch gate 复用同一集合。
+# 派发检查和预算重放共用同一组 Web 工具名。
 BROWSER_TOOL_NAMES: Final[frozenset[str]] = frozenset({
     "browser_open", "browser_inspect", "browser_interact", "browser_screenshot", "browser_share",
 })
@@ -86,7 +85,7 @@ class AllocationSpec:
 
 
 # ---------------------------------------------------------------------------
-# 单价:旧 agent_runtime/budget/pricing.py ``_ceil_cost`` 语义移植
+# 将每百万 token 单价折算到单次费用，向上取整。
 # ---------------------------------------------------------------------------
 
 
@@ -155,9 +154,33 @@ def browser_render(item: Item) -> bool | None:
     return rendered if isinstance(rendered, bool) else None
 
 
-def charged_browser(result: Item, claimed: bool) -> bool:
-    rendered = browser_render(result)
-    return claimed if rendered is None else rendered
+def browser_adjustment(claimed: bool, rendered: bool | None) -> int:
+    return 0 if rendered is None else int(rendered) - int(claimed)
+
+
+def model_charge(
+    amounts: Mapping[str, JsonValue], *, started: bool, current: bool, settled: bool, outcome: object,
+) -> UsageFacts:
+    """A receipt supersedes the reservation. An uncertain dispatch remains billable."""
+    if outcome == "not_sent" or not (started or current):
+        return UsageFacts()
+    return UsageFacts(
+        tokens=nonneg_int(amounts.get("tokens")), cost_micros=nonneg_int(amounts.get("cost_micros")),
+        steps=nonneg_int(amounts.get("steps")) if current and not settled else 0,
+    )
+
+
+def declares_step(item: Item) -> bool:
+    calls = item.payload.get("tool_calls")
+    return item.kind == ItemKind.MODEL_RESPONSE and isinstance(calls, (list, tuple)) and bool(calls)
+
+
+def raw_model_call_ids(item: Item) -> tuple[str, ...]:
+    """Historical unmatched dispatches use raw IDs even if a declaration was malformed."""
+    calls = item.payload.get("tool_calls")
+    if item.kind != ItemKind.MODEL_RESPONSE or not isinstance(calls, (list, tuple)):
+        return ()
+    return tuple(key for call in calls if isinstance(call, Mapping) and isinstance(key := call.get("call_id"), str))
 
 
 def parse_allocation(item: Item) -> AllocationSpec | None:

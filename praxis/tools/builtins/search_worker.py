@@ -5,7 +5,7 @@
 只有不可变权限快照、私有目录列表与请求跨进程边界;不使用 shell、不做 PATH
 查找、不读用户 ripgrep 配置、不用 Python 正则求值(rg 的正则是公开契约)。
 
-移植语义(只读参照 agent_runtime/tools/builtins/search_worker.py,禁止 import):
+文件访问约束
 - 逐文件读取用 ``O_NOFOLLOW`` 且逐级目录 fd 打开,父目录被替换为 symlink 也不能
   把读取面扩大到未授权子树;非常规文件拒。S-1 沙箱适配:走查从已授权的
   workspace 根开始(而非 ``/``),否则座位带必须给宿主祖先目录 file-read*;

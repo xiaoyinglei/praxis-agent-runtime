@@ -62,11 +62,17 @@ from __future__ import annotations
 
 import os
 import stat
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
 from praxis.adapters.browser_plugin.install import BrowserPluginError, BrowserPluginStatus, browser_plugin_store
+from praxis.adapters.config.catalog import (
+    available_catalog,
+    bundled_catalog,
+    catalog_entry,
+    dollars_per_1m_to_micros,
+)
 from praxis.adapters.config.credentials import (
     credential_source,
     delete_web_search_credential,
@@ -140,7 +146,9 @@ from praxis.core.budget import (
     remaining,
 )
 from praxis.core.channels import Channels
+from praxis.core.compaction import default_compact_limit
 from praxis.core.compensation import UnresolvedCall, close_unresolved, unclosed_windows
+from praxis.core.context import operator_tool_result
 from praxis.core.events import Subscription
 from praxis.core.host_jobs import HostJobs
 from praxis.core.journal import journal_markdown
@@ -165,6 +173,7 @@ from praxis.core.planning import latest_plan
 from praxis.core.session import ConversationBusy, ResumeNotConfirmed, Session
 from praxis.core.statemachine import TurnStatus
 from praxis.core.turn import ResumeAction, TurnResult
+from praxis.core.verification import verification_check, verification_checks
 from praxis.protocol.agents import (
     AGENT_TOOL_NAMES,
     ChildActiveError,
@@ -201,6 +210,7 @@ from praxis.protocol.host import HostJob, HostJobConflictError, HostJobInvalidEr
 from praxis.protocol.items import Item, ItemKind
 from praxis.protocol.models import (
     CostMicros,
+    ModelAdapter,
     ModelEvent,
     ModelReasoningDelta,
     ModelResponse,
@@ -234,6 +244,53 @@ from praxis.tools.builtins.agent_tools import create_agent_tools
 from praxis.tools.builtins.skills import create_invoke_skill_tool, load_skill_catalog
 
 open_session = build_session
+
+
+async def open_connected_session(
+    workspace: Path, *, thread_id: str, options: SessionOptions,
+    adapter: ModelAdapter | None = None, model: str | None = None, db_path: Path | None = None,
+    policy: PermissionPolicy | None = None, mode: PermissionMode | None = None,
+    resume_turn_id: str | None = None, job_ceiling: Callable[[], PermissionPolicy | None] | None = None,
+    report: Callable[[McpBundle], None] | None = None,
+) -> tuple[Session, McpBundle | None]:
+    """Connect and transfer resource ownership to Session on the caller's loop.
+
+    The host already owns recovery and memory. Channel authorization is read
+    again during discovery, before any tool can be exposed.
+    """
+    def ceiling() -> PermissionPolicy | None:
+        if job_ceiling is not None:
+            return job_ceiling()
+        if resume_turn_id is not None:
+            return channel_resume_ceiling(workspace, db_path or workspace / ".praxis/praxis.sqlite", resume_turn_id)
+        return None
+
+    def authorize() -> None:
+        ceiling()
+
+    limit = ceiling()
+    bundle = None
+    if resolve_mcp_config_path(workspace) is not None:
+        bundle = await connect_mcp_servers(
+            workspace, policy=resolve_declared_policy(workspace, policy),
+            ceilings=(limit,) if limit is not None else (),
+            authorize_discovery=authorize if limit is not None else None,
+        )
+    try:
+        if bundle is not None and report is not None:
+            report(bundle)
+        session = open_session(
+            workspace, adapter, thread_id=thread_id, model=model, db_path=db_path, policy=policy, mode=mode,
+            resume_turn_id=resume_turn_id, run_sweep=job_ceiling is None, consume_memory=job_ceiling is None,
+            extra_tools=bundle.tools if bundle else (), integrations=(bundle,) if bundle else (),
+            budget=options.budget, enable_memory=options.enable_memory, enable_delivery=options.enable_delivery,
+            completion_policy=options.completion_policy, tool_mode=options.tool_mode,
+        )
+        return session, bundle
+    except BaseException:
+        if bundle is not None:
+            await bundle.aclose()
+        raise
 
 
 class HistoryReader:
@@ -403,8 +460,11 @@ __all__ = [
     "WorkspaceCheckpoint",
     "apply_update",
     "assemble_model_events",
+    "available_catalog",
     "browser_plugin_store",
     "build_tree",
+    "bundled_catalog",
+    "catalog_entry",
     "channel_resume_ceiling",
     "close_unresolved",
     "configure_memory",
@@ -414,8 +474,10 @@ __all__ = [
     "create_invoke_skill_tool",
     "credential_source",
     "decide_mcp_config_trust",
+    "default_compact_limit",
     "delete_memory",
     "delete_web_search_credential",
+    "dollars_per_1m_to_micros",
     "edit_memory",
     "explain_memory",
     "exposure",
@@ -435,9 +497,11 @@ __all__ = [
     "model_adapter_for",
     "normalize_mcp_name",
     "open_channels",
+    "open_connected_session",
     "open_reader",
     "open_session",
     "open_session_controls",
+    "operator_tool_result",
     "probe_model",
     "read_channel_configuration",
     "read_memory_status",
@@ -455,6 +519,8 @@ __all__ = [
     "unclosed_windows",
     "validate_http_mcp_url",
     "validate_model_spec",
+    "verification_check",
+    "verification_checks",
     "web_configuration_path",
     "web_search_credential_source",
 ]

@@ -1,15 +1,4 @@
-"""协议层权限策略:冻结 pydantic 模型、校验器与规则匹配代数(设计 §5.3)。
-
-移植自旧 agent_runtime/permission_policy.py:数据模型(25-132)更名而来
-(_FrozenModel→FrozenPolicyModel,Decision→PolicyVerdict,Decision 这个名字
-留给 permission.py 的判定结果数据类);解析与匹配代数(Task 2,134-414 的
-resolve/path_reason/path_access/tool_decision/network_decision/
-command_network_allowed/_lexical/_same_path/_under_path/_domain_matches)以本模块
-纯函数形式重写,是全项目规则匹配的唯一实现(core 判定管线与沙箱 profile 编译器
-共用,不得有第二套)。
-刻意不移植:user_config 依赖、_PROTECTED 地板(阶段 2 Task 3 floor.py 正交机制)、
-ceilings 嵌套与 intersection(ceiling 组合在 Task 4 判定层按最严者胜完成)、
-with_read_files/with_read_references/explain(上层能力,非匹配代数)。
+"""核心权限判定和沙箱配置生成共用的策略模型、校验器和规则匹配函数。
 """
 
 from __future__ import annotations

@@ -5,9 +5,6 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, cast
 
-from agent_runtime.modeling.contracts import DEFAULT_LLM_STAGE_BUDGETS, LLMCallStage, LLMStageBudget
-from agent_runtime.modeling.gateway import LLMGateway
-from agent_runtime.modeling.tokenization import TokenAccountingService, TokenizerContract
 from rag.assembly import (
     AssemblyDiagnostics,
     AssemblyRequest,
@@ -18,6 +15,7 @@ from rag.assembly import (
     ProviderConfig,
 )
 from rag.assembly.support import build_provider
+from rag.assembly.tokenizer import TokenAccountingService, TokenizerContract
 from rag.ingest.parsers import (
     DoclingParserRepo,
     ExcelParserRepo,
@@ -42,6 +40,7 @@ from rag.ingest.retrievalsummarizer import RetrievalSummarizer, RetrievalSummary
 from rag.ingest.section_refiner import SectionRefiner
 from rag.ingest.table_executor import TableExecutor, _AssetMetadataRepo, _RangeReadableObjectStore
 from rag.providers.generation import AnswerGenerationService, AnswerGenerator, GeneratorBinding
+from rag.providers.llm_gateway import LLMGateway
 from rag.query_pipeline import _QueryPipeline
 from rag.retrieval.authorization_service import AuthorizationService
 from rag.retrieval.context import (
@@ -67,6 +66,7 @@ from rag.retrieval.reranker import ModelBackedRerankService
 from rag.retrieval.synthesis_service import SynthesisService
 from rag.schema.core import Document, ProcessingStateRecord, Source, SourceType, StorageTier
 from rag.schema.graph import GraphEdge, GraphNode
+from rag.schema.llm import DEFAULT_LLM_STAGE_BUDGETS, LLMCallStage, LLMStageBudget
 from rag.schema.runtime import CacheEntry, DataContractMetadataRepo, ProviderAttempt, VisualDescriptionRepo
 from rag.storage import StorageBundle, StorageConfig
 from rag.storage.data_contract_service import DataContractService
@@ -159,7 +159,7 @@ class _ChatGeneratorAdapter:
         method = getattr(backend, "generate_text_with_usage", None)
         if callable(method):
             return method(prompt=prompt, **kwargs)
-        from agent_runtime.modeling.contracts import LLMProviderResult
+        from rag.schema.llm import LLMProviderResult
 
         return LLMProviderResult(value=self.generate_text(prompt=prompt, **kwargs))
 
@@ -174,7 +174,7 @@ class _ChatGeneratorAdapter:
         method = getattr(backend, "generate_structured_with_usage", None)
         if callable(method):
             return method(prompt=prompt, schema=schema, **kwargs)
-        from agent_runtime.modeling.contracts import LLMProviderResult
+        from rag.schema.llm import LLMProviderResult
 
         return LLMProviderResult(value=self.generate_structured(prompt=prompt, schema=schema, **kwargs))
 
@@ -288,7 +288,7 @@ class RAGRuntime:
     assembly_service: CapabilityAssemblyService = field(default_factory=CapabilityAssemblyService, repr=False)
     telemetry_service: TelemetryService | None = None
     vlm_repo: VisualDescriptionRepo | None = None
-    generation_config: object | None = None  # GenerationConfig from agent_runtime.modeling.config
+    generation_config: object | None = None  # GenerationConfig from rag.models.config
     chat_context_window_tokens: int = 32_768
     llm_stage_budgets: dict[LLMCallStage, LLMStageBudget] = field(
         default_factory=lambda: {stage: budget.model_copy() for stage, budget in DEFAULT_LLM_STAGE_BUDGETS.items()}

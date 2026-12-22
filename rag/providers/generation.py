@@ -11,9 +11,8 @@ from uuid import uuid4
 
 from pydantic import BaseModel, Field, ValidationError
 
-from agent_runtime.modeling.contracts import LLMCallStage
-from agent_runtime.modeling.gateway import LLMGateway
-from agent_runtime.text import keyword_overlap, looks_command_like, search_terms, split_sentences
+from rag.providers.llm_gateway import LLMGateway
+from rag.schema.llm import LLMCallStage
 from rag.schema.model_protocols import Generator
 from rag.schema.query import (
     AnswerCitation,
@@ -28,6 +27,7 @@ from rag.schema.runtime import (
     ProviderAttempt,
     RuntimeMode,
 )
+from rag.utils.text import keyword_overlap, looks_command_like, search_terms, split_sentences
 
 _DOC_ALIAS_RE = re.compile(r"\[(Doc-\d+)\]")
 _JSON_CODE_FENCE_RE = re.compile(

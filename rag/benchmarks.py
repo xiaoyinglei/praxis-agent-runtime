@@ -22,7 +22,6 @@ import httpx
 from datasets import load_dataset
 from tqdm.auto import tqdm
 
-from agent_runtime.text import load_env_file
 from rag import AssemblyRequest, CapabilityRequirements, RAGRuntime, StorageComponentConfig, StorageConfig
 from rag.assembly import AssemblyConfig, AssemblyOverrides, CapabilityAssemblyService, ProviderConfig, TokenizerConfig
 from rag.ingest.pipeline import IngestRequest
@@ -35,6 +34,7 @@ from rag.schema.runtime import (
     DataContractMetadataRepo,
     RuntimeMode,
 )
+from rag.utils.text import load_env_file
 
 if TYPE_CHECKING:
     from typing import Literal

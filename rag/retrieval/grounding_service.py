@@ -11,11 +11,11 @@ from pathlib import Path
 from threading import BoundedSemaphore
 from typing import Any, Protocol, cast
 
-from agent_runtime.text import DEFAULT_TOKENIZER_FALLBACK_MODEL, keyword_overlap, search_terms
 from rag.ingest.asset_anchors import asset_anchor
 from rag.schema.core import AssetRecord, LayoutMetaCacheRecord, SectionRecord
 from rag.schema.query import EvidenceItem, GroundingTarget
 from rag.utils.guard import CircuitBreaker
+from rag.utils.text import DEFAULT_TOKENIZER_FALLBACK_MODEL, keyword_overlap, search_terms
 
 MAX_COMPUTE_BLOCK_TOKENS = 1_500
 MAX_SCHEMA_COLUMNS = 30

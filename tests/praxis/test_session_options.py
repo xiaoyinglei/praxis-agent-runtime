@@ -14,8 +14,8 @@ from praxis.interfaces.cli import app
 def test_sdk_budget_survives_reopen_and_cli_extension(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     real = sdk.open_session
 
-    def scripted(workspace, **kwargs):
-        return real(workspace, sdk.ScriptedAdapter([]), **kwargs)
+    def scripted(workspace, adapter=None, **kwargs):
+        return real(workspace, adapter or sdk.ScriptedAdapter([]), **kwargs)
 
     monkeypatch.setattr(sdk, "open_session", scripted)
     options = praxis.SessionOptions(budget=praxis.Limits(steps=0))
@@ -55,8 +55,8 @@ def test_invalid_budget_is_rejected_before_open(invalid) -> None:
 def test_public_sdk_tool_mode_survives_resume(tmp_path: Path, monkeypatch, mode: str) -> None:
     real = sdk.open_session
 
-    def scripted(workspace, **kwargs):
-        return real(workspace, sdk.ScriptedAdapter([]), **kwargs)
+    def scripted(workspace, adapter=None, **kwargs):
+        return real(workspace, adapter or sdk.ScriptedAdapter([]), **kwargs)
 
     monkeypatch.setattr(sdk, "open_session", scripted)
     options = praxis.SessionOptions(budget=praxis.Limits(steps=0), tool_mode=mode)

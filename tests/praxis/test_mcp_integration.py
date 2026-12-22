@@ -945,7 +945,7 @@ def test_run_without_mcp_never_connects(
     async def explode(*_args: Any, **_kwargs: Any) -> McpBundle:
         raise AssertionError("connect_mcp_servers must not run without MCP configuration")
 
-    monkeypatch.setattr(cli_main, "connect_mcp_servers", explode)
+    monkeypatch.setattr(sdk_pkg, "connect_mcp_servers", explode)
     result = runner.invoke(
         app,
         ["run", "hi", "--workspace", str(workspace), "--scripted", str(script)],

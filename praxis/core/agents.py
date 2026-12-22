@@ -70,7 +70,7 @@ from praxis.core.budget import (
     protected_tail,
 )
 from praxis.core.compensation import close_unresolved, unknown_tool_results
-from praxis.core.completion import child_disposition
+from praxis.core.completion import ToolProof, child_disposition
 from praxis.core.delivery import dispatch_results
 from praxis.core.events import EventBus
 from praxis.core.execution import resolve_execution_location, resolve_execution_location_tx, workspace_identity
@@ -210,8 +210,25 @@ def _allocation_refs(items: Sequence[Item], turn_id: str) -> tuple[_AllocationRe
     return tuple(refs)
 
 
+def worker_limits(host: Mapping[str, int] | None, binding: Mapping[str, JsonValue] | None = None) -> dict[str, int]:
+    """Old Turns inherit host defaults. A recorded ceiling can only tighten them."""
+    limits = dict(SUBAGENT_LIMITS_DEFAULT)
+    for recorded, source in ((False, host), (True, binding.get("subagent_limits") if binding else None)):
+        if source is None:
+            continue
+        if not isinstance(source, Mapping):
+            raise ValueError("invalid subagent limits")
+        for name, value in source.items():
+            if name not in limits:
+                raise ValueError(f"unknown subagent limit: {name!r}")
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                raise ValueError(f"subagent limit {name!r} must be a non-negative integer")
+            limits[name] = min(value, limits[name]) if recorded else value
+    return limits
+
+
 def _family_usage(
-    conn: sqlite3.Connection, root_thread_id: str, snapshot: FamilyBudgetSnapshot | None = None,
+    conn: sqlite3.Connection, root_thread_id: str, snapshot: FamilyBudgetSnapshot,
 ) -> tuple[tuple[str, ...], int]:
     """Return one parent Turn per model allocation, and the active count including maintenance."""
     pending = [root_thread_id]
@@ -222,8 +239,7 @@ def _family_usage(
         if thread in scanned:
             continue
         scanned.add(thread)
-        if snapshot is not None:
-            snapshot.watch_thread(conn, thread)
+        snapshot.watch_thread(conn, thread)
         for item in read_thread_allocations_tx(conn, thread):
             ref = _parse_ref(item)
             if ref is not None and ref.child_thread_id != root_thread_id:
@@ -231,7 +247,7 @@ def _family_usage(
                 pending.append(ref.child_thread_id)
     active = 0
     for turn_id in allocations:
-        turn = snapshot.watch_turn(conn, turn_id) if snapshot else get_turn_tx(conn, turn_id)
+        turn = snapshot.watch_turn(conn, turn_id)
         if turn is None or TRANSITIONS[TurnStatus(turn.status)]:
             active += 1
     return tuple(ref.parent_turn_id for ref in allocations.values() if ref.source == "model"), active
@@ -341,22 +357,27 @@ def cancel_turn(
 
 
 def children_summary(store: Store, thread_id: str, turn_id: str) -> tuple[ChildSummary, ...]:
-    """父 turn 的 children 状态注记(Session._execute 完成后并入 TurnResult)。"""
+    def read(conn: sqlite3.Connection) -> tuple[ChildSummary, ...]:
+        items = read_turn_items_tx(conn, turn_id)
+        return children_summary_tx(conn, thread_id, items, tuple(dispatch_results(items)))
+    return store.snapshot(read)
+
+
+def children_summary_tx(
+    conn: sqlite3.Connection, thread_id: str, items: Sequence[Item], receipts: Sequence[ToolProof],
+) -> tuple[ChildSummary, ...]:
     summaries: list[ChildSummary] = []
-    items = store.read_turn_items(turn_id)
-    results = None
     for item in items:
         if item.kind != ItemKind.CHILD_ALLOCATION or item.thread_id != thread_id or (ref := _parse_ref(item)) is None:
             continue
         integration = None
         if ref.workspace_mode == "write":
-            if results is None:
-                results = tuple(dispatch_results(items))
-            integration, _ = child_disposition(results, item, ref.child_thread_id)
-        turn = get_turn(store, ref.child_root_turn_id)
-        state: ChildStateLabel = (
-            _STATUS_TO_LABEL.get(turn.status, "running") if turn is not None else "running"
-        )
+            integration, _ = child_disposition(receipts, item, ref.child_thread_id)
+        row = conn.execute(
+            "SELECT status FROM turns WHERE turn_id = ? AND thread_id = ?",
+            (ref.child_root_turn_id, ref.child_thread_id),
+        ).fetchone()
+        state: ChildStateLabel = _STATUS_TO_LABEL.get(row[0], "running") if row else "running"
         summaries.append(
             ChildSummary(
                 child_thread_id=ref.child_thread_id,
@@ -512,21 +533,37 @@ class SubagentManager:
         self._provisioner = provisioner
         self._reconcile_workspace_writers = reconcile_workspace_writers
         self._save_bundle = save_bundle
-        limits = dict(SUBAGENT_LIMITS_DEFAULT)
-        for name, value in limits_cfg.items():
-            if name not in limits:
-                raise ValueError(f"unknown subagent limit: {name!r}")
-            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-                raise ValueError(f"subagent limit {name!r} must be a non-negative integer")
-            limits[name] = value
-        self._limits = limits
+        self._limits = worker_limits(limits_cfg)
         self._drivers: dict[str, _Driver] = {}
 
-    def worker_state(self, conn: sqlite3.Connection, turn_id: str) -> tuple[int, int]:
-        """Advisory only. Admission rechecks the family and the current budget."""
-        parents, active = _family_usage(conn, self.parent.thread_id)
-        slots = min(self._limits["max_total"] - len(parents), self._limits["max_concurrent"] - active)
-        return (max(0, slots) if self._limits["max_depth"] else 0), parents.count(turn_id)
+    def worker_state(self, conn: sqlite3.Connection, turn: Turn) -> tuple[int, int]:
+        """One narrow advisory read. Admission still observes the entire family transactionally."""
+        limits = worker_limits(self._limits, turn.binding)
+        # Keep the current family row outermost. Reordering this join by kind alone
+        # repeatedly scans every allocation in the database for each descendant.
+        usage = conn.execute("""
+            WITH RECURSIVE family(thread, child, parent, source) AS (
+                SELECT ?, NULL, NULL, NULL
+                UNION
+                SELECT json_extract(i.payload, '$.child_thread_id'),
+                       json_extract(i.payload, '$.child_root_turn_id'),
+                       coalesce(json_extract(i.payload, '$.parent_turn_id'), i.turn_id),
+                       json_extract(i.payload, '$.source')
+                FROM family f CROSS JOIN items i ON i.thread_id = f.thread AND i.kind = ?
+            )
+            SELECT f.parent, f.source, t.status
+            FROM family f LEFT JOIN turns t ON t.turn_id = f.child
+            WHERE f.child IS NOT NULL AND f.thread != ?
+        """, (self.parent.thread_id, ItemKind.CHILD_ALLOCATION, self.parent.thread_id))
+        total = assigned = active = 0
+        for parent, source, status in usage:
+            if source != "memory":
+                total += 1
+                assigned += parent == turn.turn_id
+            if status is None or TRANSITIONS[TurnStatus(status)]:
+                active += 1
+        slots = min(limits["max_total"] - total, limits["max_concurrent"] - active)
+        return (max(0, slots) if limits["max_depth"] else 0), assigned
 
     # -- spawn ----------------------------------------------------------------
 
@@ -572,6 +609,7 @@ class SubagentManager:
             if location.workspace != self.parent.workspace or location.child_assembly is not None:
                 raise ChildLimitError(f"memory anchor {parent_turn_id!r} is outside this root workspace")
             parent_thread_id = location.thread_id
+            limits = worker_limits(self._limits, anchor.binding)
         else:
             if observe_maintenance is not None or register_maintenance is not None:
                 raise ValueError("maintenance callbacks require a memory allocation")
@@ -584,14 +622,15 @@ class SubagentManager:
             parent_turn = get_turn(self._store, parent_turn_id)
             if parent_turn is None or not TRANSITIONS[TurnStatus(parent_turn.status)]:
                 raise ChildLimitError(f"parent turn {parent_turn_id!r} is terminal; cannot spawn children")
+            limits = worker_limits(self._limits, parent_turn.binding)
             for key in ("model", "model_alias", "reasoning_effort", "tool_mode"):
                 if key in parent_turn.binding:
                     inherited[key] = parent_turn.binding[key]
         if isinstance(depth, bool) or not isinstance(depth, int) or depth < 0:
             raise ValueError("depth must be a non-negative integer")
-        if depth + 1 > self._limits["max_depth"]:
+        if depth + 1 > limits["max_depth"]:
             raise ChildLimitError(
-                f"subagent depth limit exceeded (max_depth={self._limits['max_depth']})"
+                f"subagent depth limit exceeded (max_depth={limits['max_depth']})"
             )
         tracker = BudgetTracker(
             store=self._store,
@@ -615,13 +654,13 @@ class SubagentManager:
             if observe_maintenance is not None:
                 observe_maintenance(conn, snapshot)
             parents, active = _family_usage(conn, snapshot.root_thread_id, snapshot)
-            if source == "model" and len(parents) >= self._limits["max_total"]:
+            if source == "model" and len(parents) >= limits["max_total"]:
                 raise ChildLimitError(
-                    f"subagent total count limit exceeded (max_total={self._limits['max_total']})"
+                    f"subagent total count limit exceeded (max_total={limits['max_total']})"
                 )
-            if active >= self._limits["max_concurrent"]:
+            if active >= limits["max_concurrent"]:
                 raise ChildLimitError(
-                    f"subagent concurrent limit exceeded (max_concurrent={self._limits['max_concurrent']})"
+                    f"subagent concurrent limit exceeded (max_concurrent={limits['max_concurrent']})"
                 )
 
         def preview_grant() -> tuple[Limits, FamilyBudgetSnapshot]:

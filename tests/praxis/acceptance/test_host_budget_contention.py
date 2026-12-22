@@ -208,13 +208,13 @@ def test_compaction_and_continuation_share_actual_cost_allowance(tmp_path: Path)
                     entries.extend((
                         ItemEntry(ItemKind.USER_MESSAGE, {"text": "Historical user input."}),
                         ItemEntry(ItemKind.MODEL_RESPONSE, {
-                            "content": "Historical response.", "tool_calls": [], "usage": usage_payload(Usage(0, 0)),
+                            "content": "Historical response. " * 40, "tool_calls": [], "usage": usage_payload(Usage(0, 0)),
                         }),
                     ))
                 session.store.append_items(session.thread_id, None, entries)
                 with pytest.MonkeyPatch.context() as patch:
                     patch.setattr(session, "_compact_limit_tokens", 1)
-                    patch.setattr(session, "_measure_tokens", lambda _req: 1000)
+                    patch.setattr(session, "_measure_tokens", lambda req: sum(len(m.content or "") for m in req.messages))
                     patch.setattr(session, "_summary_max_output_tokens", 60)
                     result = await session.submit("Carry on with the prior work.")
                 items = session.store.read_turn_items(result.turn_id)

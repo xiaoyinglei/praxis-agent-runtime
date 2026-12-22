@@ -1,4 +1,4 @@
-"""有界 HTML→文本抽取(stdlib ``html.parser``;agent_runtime/tools/web_content.py 语义移植)。
+"""使用标准库 html.parser 有界提取 HTML 文本。
 
 只保留 T12 需要的部分:**无可导航链接清单**(有意差异:旧 ``links``/``view=links``
 面不移植——超限回读由管道外部化 + ``read_artifact`` 覆盖,分析用 ``search_text``),

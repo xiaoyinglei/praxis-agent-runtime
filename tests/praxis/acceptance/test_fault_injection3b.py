@@ -228,14 +228,15 @@ def test_mcp_server_killed_mid_session_bounded_failure_and_clean_reconnect(tmp_p
         bundle = await _connect(workspace)
         assert [s.connected for s in bundle.statuses] == [True]
         pid = _server_pid(token)
-        # 缝:第二条剧本消费前(首个 echo 已提交)SIGKILL 真 server 进程。
+        # 缝:发现工具并提交首个 echo 后,在第二次调用前SIGKILL 真 server 进程。
         adapter = _SeamedAdapter(
             [
+                _resp_call("lookup", "discover_tools", {"query": "mcp__probe__echo"}),
                 _resp_call("c1", "mcp__probe__echo", {"message": "first"}),
                 _resp_call("c2", "mcp__probe__echo", {"message": "second"}),
                 _RESP_DONE,
             ],
-            {1: lambda: os.kill(pid, signal.SIGKILL)},
+            {2: lambda: os.kill(pid, signal.SIGKILL)},
         )
         session = build_session(
             workspace, adapter, policy=PermissionPolicy(), extra_tools=bundle.tools, integrations=(bundle,)

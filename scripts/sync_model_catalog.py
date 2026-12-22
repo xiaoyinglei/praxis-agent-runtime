@@ -13,8 +13,9 @@ from pathlib import Path
 
 import yaml
 
-from agent_runtime.core.llm_registry import ModelRegistry
-from agent_runtime.model_config_io import load_model_yaml
+from praxis.adapters.config.catalog import catalog_entry, parse_catalog
+from praxis.adapters.config.catalog_io import load_model_yaml
+from rag.models.catalog import ModelCatalog
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -74,13 +75,10 @@ def main() -> int:
     args = parser.parse_args()
     outputs = rendered_configs(ROOT)
     # Validate the complete candidate using the real production parser before writing.
-    import tempfile
-
-    with tempfile.TemporaryDirectory(prefix="praxis-catalog-check-") as directory:
-        for index, content in enumerate(outputs.values()):
-            path = Path(directory) / f"{index}.yaml"
-            path.write_text(content, encoding="utf-8")
-            ModelRegistry(ModelRegistry._load_yaml_file(path))
+    ModelCatalog._parse(load_model_yaml(outputs[ROOT / "configs/models.yaml"]))
+    catalog = parse_catalog(outputs[ROOT / "configs/agent-models.yaml"])
+    for alias in catalog.models:
+        catalog_entry(catalog, alias)
     stale = [path for path, content in outputs.items() if path.read_text(encoding="utf-8") != content]
     if args.check:
         for path in stale:

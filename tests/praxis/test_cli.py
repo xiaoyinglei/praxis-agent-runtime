@@ -656,7 +656,7 @@ class _FlakySession:
 
 
 def _stub_chat_open(monkeypatch: pytest.MonkeyPatch, session: Any) -> None:
-    monkeypatch.setattr(cli_main, "open_session", lambda *args, **kwargs: session)
+    monkeypatch.setattr(sdk_pkg, "open_session", lambda *args, **kwargs: session)
 
 
 def test_chat_error_boundary_survives(workspace: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1080,7 +1080,7 @@ def test_cli_policy_and_mode_forwarded_orthogonally(
         captured.update(kwargs)
         return _FlakySession([], ["ok"])
 
-    monkeypatch.setattr(cli_main, "open_session", fake_open)
+    monkeypatch.setattr(sdk_pkg, "open_session", fake_open)
     policy = _write_policy(
         tmp_path, "pol.json", json.dumps({"approval": "never", "tools": [{"pattern": "bash", "decision": "deny"}]})
     )
@@ -1743,7 +1743,7 @@ def test_cli_run_forwards_model_and_no_adapter(
         captured.update(kwargs)
         return _FlakySession([], ["forwarded"])
 
-    monkeypatch.setattr(cli_main, "open_session", fake_open)
+    monkeypatch.setattr(sdk_pkg, "open_session", fake_open)
     result = runner.invoke(
         app,
         ["run", "hi", "--workspace", str(workspace), "--model", "ds"],
@@ -1981,15 +1981,15 @@ def test_resume_routes_bound_workspace_before_mcp_and_policy_lookup(
 
     looked_up = []
 
-    def mcp_configured(path: Path) -> bool:
+    def mcp_configured(path: Path) -> Path | None:
         looked_up.append(path)
-        return path == caller
+        return path if path == caller else None
 
     def policy_snapshot(path: Path, policy: Path | None):
         pytest.fail(f"looked up policy in the caller workspace {path}")
 
-    monkeypatch.setattr(cli_main, "_mcp_configured", mcp_configured)
-    monkeypatch.setattr(cli_main, "_policy_snapshot", policy_snapshot)
+    monkeypatch.setattr(sdk_pkg, "resolve_mcp_config_path", mcp_configured)
+    monkeypatch.setattr(sdk_pkg, "resolve_declared_policy", policy_snapshot)
     script = _write_script(tmp_path, "bound.json", [{"content": "bound workspace resumed"}])
     result = runner.invoke(
         app,
@@ -2023,11 +2023,11 @@ def test_mcp_chat_reloads_workspace_policy_after_approval_prompt(
             return "y"
         return next(inputs)
 
-    async def connect_bundle(_workspace: Path, _policy: sdk_pkg.PermissionPolicy) -> sdk_pkg.McpBundle:
+    async def connect_bundle(_workspace: Path, **kwargs: Any) -> sdk_pkg.McpBundle:
         return sdk_pkg.McpBundle((), ())
 
-    monkeypatch.setattr(cli_main, "_mcp_configured", lambda _workspace: True)
-    monkeypatch.setattr(cli_main, "_connect_bundle", connect_bundle)
+    monkeypatch.setattr(sdk_pkg, "resolve_mcp_config_path", lambda _workspace: tmp_path / "mcp.yaml")
+    monkeypatch.setattr(sdk_pkg, "connect_mcp_servers", connect_bundle)
     monkeypatch.setattr(cli_main, "_read_answer_async", read_answer)
     result = runner.invoke(
         app, ["chat", "--workspace", str(workspace), "--scripted", str(script)], env=_CLEAN_ENV,

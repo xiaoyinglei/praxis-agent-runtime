@@ -3,11 +3,7 @@
 ``Limits`` 是预算树(阶段4 T2)与子代理(T5)共用的唯一限额形状:``None`` 表示
 该维不 enforce(无限),不是"未知";零是"有界且已耗尽"。
 
-``limits_merge_grant`` 是设计 §5.5 份额公式的**唯一表达**:spawn 子代理时按维
-独立取 ``min(requested or remaining, floor(remaining × fraction))``。旧 B2 病灶
-(``agent_runtime/harness/budget_ops.py:88`` 在 requested 为 None 时直接
-``granted = remaining``)让单个子代理吸干父预算;这里份额上限是算法而不是调用方
-特判,子代理结构性地拿不到超过父剩余的 ``fraction``。
+子代理的每一维分配额都受父任务剩余预算份额限制。省略申请值时仍应用份额上限。
 """
 
 from __future__ import annotations
@@ -54,8 +50,7 @@ _LIMIT_DIMENSIONS: Final[tuple[str, ...]] = (
 # 子分配 spawn 的默认份额上限(设计 §5.5:配置数据,不是特判)。
 MAX_CHILD_FRACTION: Final[float] = 0.5
 
-# 子代理并发/深度/总量默认上限;对照旧 agent_runtime/harness/subagents.py:25
-# 的 DEFAULT_LIMITS,数值不变,形状改为不可变映射。
+# 子代理并发、深度和总量的默认上限。
 SUBAGENT_LIMITS_DEFAULT: Final[Mapping[str, int]] = MappingProxyType(
     {"max_concurrent": 4, "max_depth": 2, "max_total": 16}
 )

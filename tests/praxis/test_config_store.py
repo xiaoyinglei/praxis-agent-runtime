@@ -510,3 +510,16 @@ def test_schema_tables_are_the_documented_three(tmp_path: Path) -> None:
 def test_sqlite_integrity_check(store: ModelConfigStore) -> None:
     assert store._conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
     assert sqlite3.sqlite_version_info >= (3, 24)
+
+def test_catalog_import_is_one_revision_and_rolls_back_connection_on_conflict(store: ModelConfigStore) -> None:
+    entry = ModelEntry(ModelSpec("worker"), ConnectionEntry("primary", "ollama", "http://localhost:11434"), 0)
+    version = store.revision
+    assert store.import_model(entry, expected_revision=version) == version + 1
+    duplicate = ModelEntry(entry.spec, ConnectionEntry("unused", "ollama", "http://localhost:11435"), 0)
+    with pytest.raises(ConfigVersionConflict):
+        store.import_model(duplicate, expected_revision=version)
+    with pytest.raises(sqlite3.IntegrityError):
+        store.import_model(duplicate, expected_revision=version + 1)
+    assert store.revision == version + 1
+    assert store.get_connection("unused") is None
+    assert store.get("worker").connection == entry.connection

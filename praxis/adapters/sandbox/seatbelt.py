@@ -1,15 +1,6 @@
-"""Seatbelt 后端:macOS sandbox-exec profile 的唯一渲染实现(设计 §5.3/§4.2;S1/S2;D4)。
+"""macOS sandbox-exec 配置生成。
 
-移植自旧 agent_runtime/tools/builtins/shell.py(只读参照,不 import):
-- _build_command_sandbox_profile(1806-1932)→ render_profile 骨架;
-- _seatbelt_permission_rules(1155-1200)→ _permission_regions 不相交子树;
-- _escape_seatbelt_string(2214)→ _escape_seatbelt_string;
-- _trusted_toolchain_roots(1935)/_linked_git_metadata_roots(2160)→ 只读工具链区
-  (uv 管理 CPython 与 git worktree 元数据,使 bash/python/git 在沙箱内可用)。
-
-刻意差异(report 留档):
-- 地板段由 protocol/floor.py FLOOR_ENTRIES 循环生成(D4 单一来源)——旧
-  .venv/node_modules/.agents/.codex/.aws 第二份清单不移植;地板 deny 全域生效
+- 全局拒绝规则由 protocol/floor.py 的 FLOOR_ENTRIES 生成
   (与 floor_reason 的任意路径成分匹配一致,不排除 scratch);
 - private_paths 双形态(词法+realpath)subpath deny 取代旧 command_state_directory()
   deny(host_private_paths 单一来源;/var ↔ /private/var 内核解析形态都覆盖);

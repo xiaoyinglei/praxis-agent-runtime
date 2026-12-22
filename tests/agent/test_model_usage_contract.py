@@ -5,15 +5,9 @@ import json
 import pytest
 from pydantic import ValidationError
 
-from agent_runtime.core.llm_config import ModelProvider, ModelSpec
-from agent_runtime.core.model_request import (
-    ModelSettings,
-    bind_model_call_record,
-    build_model_request,
-    build_stable_context,
-    model_call_record_payload,
-)
-from agent_runtime.modeling.contracts import (
+from praxis.adapters.config.catalog import CatalogModel as ModelSpec
+from praxis.adapters.config.catalog import ModelProvider
+from rag.schema.llm import (
     MAX_RAW_PROVIDER_USAGE_BYTES,
     LLMUsage,
     normalize_llm_usage,
@@ -24,7 +18,7 @@ from agent_runtime.modeling.contracts import (
 def test_openai_compatible_usage_keeps_reported_prompt_cache_hits(response_shape) -> None:
     from types import SimpleNamespace
 
-    from agent_runtime.modeling.openai_wire import parse_openai_usage
+    from rag.providers.openai_usage import parse_openai_usage
 
     raw = {"prompt_tokens": 1000, "completion_tokens": 200,
            "prompt_cache_hit_tokens": 900, "prompt_cache_miss_tokens": 100}
@@ -132,66 +126,6 @@ def test_invalid_or_inconsistent_token_accounting_fails_closed() -> None:
             output_tokens=1,
             input_tokens_include_cache=True,
             usage_source="provider",
-        )
-
-
-def test_model_call_record_binds_usage_to_exact_request_evidence() -> None:
-    request = build_model_request(
-        request_id="req-usage-evidence",
-        context=build_stable_context(
-            instructions=("Be precise.",),
-            initial_user_task="Answer once.",
-        ),
-        selected_tools=(),
-        settings=ModelSettings(model="test-model"),
-    )
-    usage = normalize_llm_usage(
-        input_tokens=10,
-        output_tokens=2,
-        cache_read_input_tokens=4,
-        input_tokens_include_cache=True,
-        usage_source="provider",
-        raw_provider_usage={"prompt_tokens": 10, "completion_tokens": 2},
-    )
-
-    record = bind_model_call_record(
-        request=request,
-        provider_wire_hash="wire_exact_hash",
-        usage=usage,
-    )
-    assert record.usage is not usage
-    assert usage.raw_provider_usage is not None
-    usage.raw_provider_usage["prompt_tokens"] = 999
-    payload = model_call_record_payload(record)
-
-    assert record.request_id == request.request_id
-    assert record.prompt_revision == request.prompt_revision
-    assert record.toolset_revision == request.toolset_revision
-    assert record.provider_wire_hash == "wire_exact_hash"
-    assert record.usage.raw_provider_usage == {
-        "completion_tokens": 2,
-        "prompt_tokens": 10,
-    }
-    assert payload["request_id"] == "req-usage-evidence"
-    usage_payload = payload["usage"]
-    assert isinstance(usage_payload, dict)
-    assert usage_payload["cache_read_input_tokens"] == 4
-    assert set(usage_payload) == {
-        "logical_input_tokens",
-        "uncached_input_tokens",
-        "cache_read_input_tokens",
-        "cache_write_input_tokens",
-        "output_tokens",
-        "usage_source",
-        "raw_provider_usage",
-    }
-    json.dumps(payload, ensure_ascii=False, allow_nan=False)
-
-    with pytest.raises(ValueError, match="normalized usage"):
-        bind_model_call_record(
-            request=request,
-            provider_wire_hash="wire_legacy_usage",
-            usage=LLMUsage(input_tokens=10, output_tokens=2, source="provider"),
         )
 
 

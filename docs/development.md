@@ -13,6 +13,20 @@
 
 完整的系统图和责任边界见 [系统架构](architecture.md)。
 
+## 旧 Python 包迁移
+
+Agent 执行循环从 `praxis/` 进入。[导入合同](../.importlinter)约束 Praxis 与 RAG 互相独立。旧的 `agent_runtime` 包已移除。已有 Thread、Turn、审批和摘要继续从工作区日志读取，无需转换。外部脚本需要更新导入路径。
+
+| 用途 | 当前入口 |
+| --- | --- |
+| Agent 会话与操作 | `from praxis import open_session, open_controls` |
+| RAG 文本和结构化生成 | `rag.providers.llm_gateway.LLMGateway` |
+| RAG 模型配置与用量类型 | `rag.models.config`、`rag.schema.llm` |
+| RAG 分词和文本处理 | `rag.assembly.tokenizer`、`rag.utils.text` |
+| RAG 预算和提供方配额 | `rag.providers.budget`、`rag.providers.quota` |
+
+旧 Agent 的请求对象、工具清单和流式工具桥接没有保留。历史实现可从 Git 的 `887ec89a` 查看。
+
 ## 本机检查
 
 ```bash

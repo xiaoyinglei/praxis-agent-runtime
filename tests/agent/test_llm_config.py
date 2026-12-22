@@ -2,17 +2,17 @@ from __future__ import annotations
 
 import pytest
 
-from agent_runtime.core.llm_config import (
-    AgentModelsConfig,
+from praxis.adapters.config.catalog import (
+    Catalog,
+    CatalogModel,
     ModelProvider,
-    ModelSpec,
     normalize_model_endpoint,
 )
 
 
-class TestModelSpec:
+class TestCatalogModel:
     def test_minimal_mlx_spec_requires_explicit_context_window(self) -> None:
-        spec = ModelSpec(
+        spec = CatalogModel(
             provider=ModelProvider.MLX,
             context_window_tokens=32_768,
         )
@@ -22,21 +22,21 @@ class TestModelSpec:
         assert spec.max_output_tokens is None
         assert spec.timeout_seconds == 120.0
         assert spec.base_url is None
-        assert spec.defaults == {}
+        assert spec.defaults.model_dump(exclude_none=True) == {}
 
     def test_context_window_is_required(self) -> None:
         with pytest.raises(
             ValueError,
             match="context_window_tokens",
         ):
-            ModelSpec.model_validate(
+            CatalogModel.model_validate(
                 {
                     "provider": "mlx",
                 }
             )
 
     def test_explicit_output_capability(self) -> None:
-        spec = ModelSpec(
+        spec = CatalogModel(
             provider=ModelProvider.MLX,
             context_window_tokens=32_768,
             max_output_tokens=16_384,
@@ -46,7 +46,7 @@ class TestModelSpec:
         assert spec.max_output_tokens == 16_384
 
     def test_ollama_spec_with_output_limit(self) -> None:
-        spec = ModelSpec(
+        spec = CatalogModel(
             provider=ModelProvider.OLLAMA,
             base_url="http://localhost:11434",
             context_window_tokens=32_768,
@@ -58,7 +58,7 @@ class TestModelSpec:
         assert spec.max_output_tokens == 1_024
 
     def test_defaults_stores_temperature(self) -> None:
-        spec = ModelSpec(
+        spec = CatalogModel(
             provider=ModelProvider.MLX,
             context_window_tokens=32_768,
             defaults={
@@ -67,15 +67,15 @@ class TestModelSpec:
             },
         )
 
-        assert spec.defaults["temperature"] == 0.0
-        assert spec.defaults["top_p"] == 0.9
+        assert spec.defaults.temperature == 0.0
+        assert spec.defaults.top_p == 0.9
 
     def test_rejects_removed_max_context_window_field(self) -> None:
         with pytest.raises(
             ValueError,
             match="extra",
         ):
-            ModelSpec.model_validate(
+            CatalogModel.model_validate(
                 {
                     "provider": "mlx",
                     "context_window_tokens": 65_536,
@@ -88,7 +88,7 @@ class TestModelSpec:
             ValueError,
             match="max_output_tokens",
         ):
-            ModelSpec(
+            CatalogModel(
                 provider=ModelProvider.MLX,
                 context_window_tokens=32_768,
                 max_output_tokens=32_769,
@@ -132,7 +132,7 @@ class TestModelSpec:
             ValueError,
             match="extra",
         ):
-            ModelSpec.model_validate(
+            CatalogModel.model_validate(
                 {
                     "provider": "ollama",
                     "context_window_tokens": 32_768,
@@ -144,21 +144,21 @@ class TestModelSpec:
             ValueError,
             match="greater than 0",
         ):
-            ModelSpec(
+            CatalogModel(
                 provider=ModelProvider.OLLAMA,
                 context_window_tokens=32_768,
                 max_output_tokens=-1,
             )
 
 
-class TestAgentModelsConfig:
+class TestCatalog:
     def test_minimal_config(self) -> None:
-        spec = ModelSpec(
+        spec = CatalogModel(
             provider=ModelProvider.MLX,
             context_window_tokens=32_768,
         )
 
-        config = AgentModelsConfig(
+        config = Catalog(
             models={"main": spec},
             default_model="main",
         )
@@ -169,16 +169,16 @@ class TestAgentModelsConfig:
         assert len(config.models) == 1
 
     def test_config_with_fallback(self) -> None:
-        main = ModelSpec(
+        main = CatalogModel(
             provider=ModelProvider.MLX,
             context_window_tokens=32_768,
         )
-        fast = ModelSpec(
+        fast = CatalogModel(
             provider=ModelProvider.MLX,
             context_window_tokens=16_384,
         )
 
-        config = AgentModelsConfig(
+        config = Catalog(
             models={
                 "main": main,
                 "fast": fast,
@@ -194,12 +194,12 @@ class TestAgentModelsConfig:
             ValueError,
             match="models must not be empty",
         ):
-            AgentModelsConfig(
+            Catalog(
                 default_model="missing",
             )
 
     def test_rejects_missing_default_model(self) -> None:
-        spec = ModelSpec(
+        spec = CatalogModel(
             provider=ModelProvider.MLX,
             context_window_tokens=32_768,
         )
@@ -208,13 +208,13 @@ class TestAgentModelsConfig:
             ValueError,
             match="default_model not found",
         ):
-            AgentModelsConfig(
+            Catalog(
                 models={"real": spec},
                 default_model="missing",
             )
 
     def test_rejects_missing_fallback_model(self) -> None:
-        spec = ModelSpec(
+        spec = CatalogModel(
             provider=ModelProvider.MLX,
             context_window_tokens=32_768,
         )
@@ -223,19 +223,19 @@ class TestAgentModelsConfig:
             ValueError,
             match="fallback_model not found",
         ):
-            AgentModelsConfig(
+            Catalog(
                 models={"real": spec},
                 default_model="real",
                 fallback_model="missing",
             )
 
     def test_default_and_fallback_same_model_is_valid(self) -> None:
-        spec = ModelSpec(
+        spec = CatalogModel(
             provider=ModelProvider.MLX,
             context_window_tokens=32_768,
         )
 
-        config = AgentModelsConfig(
+        config = Catalog(
             models={"shared": spec},
             default_model="shared",
             fallback_model="shared",
@@ -265,7 +265,7 @@ fallback_model: Qwen3-8B-MLX-4bit
 """
 
         data = yaml.safe_load(yaml_text)
-        config = AgentModelsConfig.model_validate(data)
+        config = Catalog.model_validate(data)
 
         assert config.default_model == "Qwen3-14B-MLX-4bit"
         assert config.fallback_model == "Qwen3-8B-MLX-4bit"

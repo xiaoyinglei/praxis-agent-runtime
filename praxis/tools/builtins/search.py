@@ -1,6 +1,6 @@
 """search_text 内置工具:打包 ripgrep + 隔离 worker 子进程(Task 11)。
 
-公开契约(对照旧 agent_runtime/tools/builtins/search.py,只抄语义、禁止 import):
+调用参数与结果约定
 - 输入 ``pattern``(1..2000)、``path``(默认 ".")、``glob``、``regex``(缺省按
   旧标记表自动探测)、``context_lines``(默认 2,0..50)、``max_results``
   (默认 40,1..200)、``offset``(跳过的匹配行数,默认 0);
@@ -55,10 +55,10 @@ from praxis.protocol.tools import (
     json_schema_input,
 )
 from praxis.tools.builtins.child_env import child_env, scratch_dir_for
-from praxis.tools.builtins.filesystem import PENDING_TOOL_CALL_ID
 from praxis.tools.builtins.paths import bound_workspace_path, workspace_target
 from praxis.tools.builtins.process import await_main_exit, sandbox_python_executable, signal_group
 from praxis.tools.builtins.read_access import permission_declarations
+from praxis.tools.builtins.results import PENDING_TOOL_CALL_ID
 from praxis.tools.builtins.search_worker import LIMITS
 
 _DEFAULT_CONTEXT_LINES = 2

@@ -37,12 +37,14 @@ from praxis.protocol.budget_facts import (
     MODEL_DIMENSIONS,
     WEB_BROWSER_CLAIM,
     billable_web_result,
+    browser_adjustment,
     browser_render,
-    charged_browser,
+    declares_step,
     extend_limits,
     extension_delta,
-    nonneg_int,
+    model_charge,
     parse_allocation,
+    raw_model_call_ids,
     usage_component,
 )
 from praxis.protocol.budget_facts import (
@@ -194,16 +196,10 @@ def _attempt_charge(items: Sequence[Item]) -> tuple[UsageFacts, frozenset[str]]:
     for claim_id, item in claims.items():
         receipt = settled.get(claim_id)
         outcome = receipt.payload.get("outcome") if receipt is not None else None
-        if outcome == "not_sent" or (claim_id not in started and item.payload.get("epoch") != epoch):
-            continue
-        charge = receipt.payload if receipt is not None and outcome == "settled" else item.payload
-        usage += UsageFacts(
-            tokens=nonneg_int(charge.get("tokens")), cost_micros=nonneg_int(charge.get("cost_micros")),
-            # Once there is a receipt, the declaration itself is the source of step usage.
-            steps=(
-                nonneg_int(item.payload.get("steps"))
-                if receipt is None and item.payload.get("epoch") == epoch else 0
-            ),
+        usage += model_charge(
+            receipt.payload if receipt is not None and outcome == "settled" else item.payload,
+            started=claim_id in started, current=item.payload.get("epoch") == epoch,
+            settled=receipt is not None, outcome=outcome,
         )
     return usage, frozenset(claims)
 
@@ -215,9 +211,7 @@ def fold_turn_facts(items: Sequence[Item], *, unit_costs: CostMicros | None) -> 
     恢复已有调用不创建新声明，不会因重开重复计步。
 
     **web 保守面**:web ``tool_call`` 已落库(= reserve-before-IO:dispatch 前
-    写入),但其声明窗口没有配对 ``tool_result`` ⇒ dispatch 后中断,保守记 1
-    (旧 ``agent_runtime/harness/budget_ops.py:284-322`` reserve 语义的 parity;
-    禁止 import)。有结果时按结果 status 计费,不重复计。窗口归属见下条。
+    写入)，但声明窗口没有配对的 tool_result 时，保守记 1。有结果时按状态计费一次。
 
     **web 拒绝豁免(T15)**:``error_code == WEB_REQUEST_BUDGET_EXCEEDED`` 的
     结果是 dispatch 前预算拒绝(管道 gate 自产,零网络 IO),与 denied /
@@ -262,10 +256,7 @@ def fold_turn_facts(items: Sequence[Item], *, unit_costs: CostMicros | None) -> 
                     ),
                     unit_costs,
                 )
-        if item.kind == ItemKind.MODEL_RESPONSE:
-            raw_calls = item.payload.get("tool_calls")
-            if isinstance(raw_calls, (list, tuple)) and len(raw_calls) > 0:
-                steps += 1
+        steps += declares_step(item)
 
     web_requests, browser_requests = _web_browser_facts(items)
     return UsageFacts(
@@ -305,7 +296,7 @@ def _web_browser_facts(items: Sequence[Item]) -> tuple[int, int]:
         nonlocal web, browser
         if dispatch is not None:
             if result.seq > dispatch[0]:
-                browser += int(charged_browser(result, dispatch[1])) - int(dispatch[1])
+                browser += browser_adjustment(dispatch[1], browser_render(result))
         elif result.payload.get(WEB_DISPATCH_ACCOUNTING) is not True and billable_web_result(result):
             web += 1
             browser += int(browser_render(result) is True)
@@ -323,17 +314,7 @@ def _web_browser_facts(items: Sequence[Item]) -> tuple[int, int]:
             settle(item, None)
 
     # An unresolved historical dispatch with no result remains a conservative charge.
-    declared_call_ids: set[str] = set()
-    for item in items:
-        if item.kind != ItemKind.MODEL_RESPONSE:
-            continue
-        raw_calls = item.payload.get("tool_calls")
-        if isinstance(raw_calls, (list, tuple)):
-            for entry in raw_calls:
-                if isinstance(entry, Mapping):
-                    declared_id = entry.get("call_id")
-                    if isinstance(declared_id, str):
-                        declared_call_ids.add(declared_id)
+    declared_call_ids = {key for item in items for key in raw_model_call_ids(item)}
     for unresolved in unclosed_windows(items, {}):
         if unresolved.started and unresolved.call.name in WEB_TOOL_NAMES:
             declaration = by_seq[unresolved.declaration_seq]
@@ -366,8 +347,6 @@ def _web_browser_facts(items: Sequence[Item]) -> tuple[int, int]:
 def protected_tail(limit: int | None) -> int:
     """收尾/恢复专用的 token 保护尾。
 
-    逐字移植旧 ``agent_runtime/budget/accounting.py:187-195``
-    ``protected_tokens_for_limit``(禁止 import):
     ``None → 0``;``limit ≤ 1 → 0``;否则
     ``min(8192, max(1, limit // 10), limit - 1)``。普通模型调用不得吃保护尾,
     compaction 续作可以(旧 ``ensure_token_headroom(allow_protected=...)``)。

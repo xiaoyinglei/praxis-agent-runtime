@@ -1,6 +1,6 @@
 """``praxis memory``:工作区 memory 的人类面 CLI(阶段4 T13;设计 §5.14)。
 
-最小集(控制器裁决,旧 ``agent_runtime/cli.py:274-330`` 语义):
+可用命令
 ``status`` / ``configure`` / ``remember`` / ``edit`` / ``delete`` / ``explain``;全部支持
 ``--json``。update 归后台 driver(Q6),
 relocate 因每 workspace 一库(scope 机制消亡)不存在。

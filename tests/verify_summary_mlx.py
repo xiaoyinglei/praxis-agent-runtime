@@ -12,10 +12,11 @@ import re
 import pytest
 
 from rag.assembly.bindings import ChatCapabilityBinding
-from rag.assembly.support import _CompositeProvider, _OpenAICompatibleChatGenerator
+from rag.assembly.support import _CompositeProvider
 from rag.ingest.retrievalsummarizer import RetrievalSummarizer, RetrievalSummaryConfig
 from rag.models import resolve_runtime_config
 from rag.models.catalog import ModelCatalog
+from rag.providers.chat import OpenAICompatibleChatGenerator
 from rag.runtime import _ChatGeneratorAdapter
 from rag.schema.core import ParsedSection
 
@@ -30,7 +31,7 @@ pytestmark = pytest.mark.skipif(
 
 def _make_chat_adapter(model_spec):
     """从 ModelSpec 构建 _ChatGeneratorAdapter（不手写 model/base_url）"""
-    generator = _OpenAICompatibleChatGenerator(
+    generator = OpenAICompatibleChatGenerator(
         model=model_spec.id,
         base_url=model_spec.base_url or "http://127.0.0.1:8080/v1",
         api_key="not-needed",

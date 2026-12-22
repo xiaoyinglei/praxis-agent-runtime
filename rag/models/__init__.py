@@ -1,4 +1,4 @@
-from agent_runtime.modeling.config import (
+from rag.models.config import (
     GenerationConfig,
     GenerationTaskConfig,
     ModelCapability,

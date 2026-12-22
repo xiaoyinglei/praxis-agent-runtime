@@ -170,7 +170,7 @@ class TurnDeps:
     model_settings: ModelSettings = ModelSettings()
     tool_mode: str = "auto"
     use_agent_instructions: bool = False
-    worker_state: Callable[[Connection, str], tuple[int, int]] | None = None
+    worker_state: Callable[[Connection, Turn], tuple[int, int]] | None = None
     worker_mode: WorkspaceMode | None = None
 
 
@@ -685,6 +685,7 @@ async def run_turn(
     overflows = failures = 0
     rejected: frozenset[int] = frozenset()
     turn = get_turn(deps.store, state.turn_id)
+    query_workers = deps.worker_state
     window = deps.context_window if deps.context_window is not None else ContextWindow(state.thread_id)
 
     def live_context(conn: Connection) -> tuple[list[Item], list[Item], int, bool, Item | None]:
@@ -694,8 +695,6 @@ async def run_turn(
             conn, raw, str(deps.workspace), state.thread_id, active_turn_id=state.turn_id, is_context_window=True,
         )
         work.observe_window(conn, eligible)
-        if deps.worker_state is not None:
-            work.worker_slots, work.assigned = deps.worker_state(conn, state.turn_id)
         return (raw, eligible, through, turn_has_item_tx(conn, state.turn_id, ItemKind.CANCEL_REQUEST),
                 latest_turn_plan_item_tx(conn, state.turn_id))
 
@@ -792,6 +791,11 @@ async def run_turn(
             work.reads.retain(items)
             permissions = deps.refresh_permissions() if deps.refresh_permissions else deps.permissions
             step = step_tools(deps.tools, permissions, deps.tool_mode, work.discoveries)
+            if (query_workers is not None and turn is not None and deps.use_agent_instructions
+                    and any(t.definition.name == "spawn_subagent" for t in step.published)):
+                work.worker_slots, work.assigned = deps.store.snapshot(
+                    lambda conn: query_workers(conn, turn)
+                )
             compact_limit = deps.compact_limit_tokens
             window_limit = deps.context_window_tokens
             omitted: set[str] = set()

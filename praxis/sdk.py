@@ -61,43 +61,13 @@ async def open_session(
     if resume_turn_id is not None and options is not None:
         raise ValueError("resume uses the stored session options, use resume(extend=...) for extra budget")
     settings = options or SessionOptions()
-    ceiling = None
     if resume_turn_id is not None:
         location = _runtime.resolve_resume_location(root, resume_turn_id, db_path=db_path, thread_id=thread_id)
         root, db_path, thread_id = location.workspace, location.db_path, location.thread_id
-        ceiling = _runtime.channel_resume_ceiling(root, db_path, resume_turn_id)
-
-    def authorize_discovery() -> None:
-        if db_path is not None and resume_turn_id is not None:
-            _runtime.channel_resume_ceiling(root, db_path, resume_turn_id)
-
-    declared = _runtime.resolve_declared_policy(root, policy)
-    bundle = await _runtime.connect_mcp_servers(
-        root,
-        policy=declared,
-        ceilings=(ceiling,) if ceiling is not None else (),
-        authorize_discovery=authorize_discovery if ceiling is not None else None,
+    session, _ = await _runtime.open_connected_session(
+        root, thread_id=thread_id if thread_id is not None else "default", model=model, db_path=db_path,
+        policy=policy, mode=mode, resume_turn_id=resume_turn_id, options=settings,
     )
-    try:
-        session = _runtime.open_session(
-            root,
-            model=model,
-            thread_id=thread_id if thread_id is not None else "default",
-            db_path=db_path,
-            policy=policy,
-            mode=mode,
-            budget=settings.budget,
-            enable_memory=settings.enable_memory,
-            enable_delivery=settings.enable_delivery,
-            tool_mode=settings.tool_mode,
-            completion_policy=settings.completion_policy,
-            extra_tools=bundle.tools,
-            integrations=(bundle,),
-            resume_turn_id=resume_turn_id,
-        )
-    except BaseException:
-        await bundle.aclose()
-        raise
     try:
         yield session
     finally:

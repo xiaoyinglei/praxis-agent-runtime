@@ -11,10 +11,7 @@ credential 层保存,表结构由测试钉死。
   ``check_same_thread=False`` 打开,由同一把锁保证线程安全。
 - 跨进程写经 ``BEGIN IMMEDIATE`` + ``busy_timeout=5000`` 串行。
 - 全局 revision 存在 ``model_config`` 的 ``revision`` 键,每次成功写 +1。
-  CAS 不信任调用方/实例的内存视角:进入 IMMEDIATE 事务后 re-read 存储真值;
-  ``expected_revision`` 不符时在同一事务内再做一次 re-read——这是**故意的
-  no-op 守卫**(同事务必得同值),不制造可观测的第二状态、也不改写调用方
-  视角;仍不符即带 ``observed_revision`` 干净抛出(R-T5-1;存储层不自动重放)。
+  写锁内读取一次 revision，发现冲突即报告当前版本，由调用方决定是否重试。
 - 写事务只做最小 SQL;序列化/校验一律在 BEGIN 之前完成(会话库"写事务只
   INSERT"纪律的等价物:事务里不做哈希/重活)。
 - 读经 ``OrderedDict`` LRU 缓存(``_CACHE_MAX = 64``)+ 同一把锁;任何写**尝试**
@@ -236,14 +233,9 @@ class ModelConfigStore:
             try:
                 stored = _read_revision(conn)
                 if expected_revision is not None and stored != expected_revision:
-                    # 故意的 no-op 守卫:同一 IMMEDIATE 事务内第二次 re-read 必得
-                    # 同一值,它不是"可观测的第二状态",也不给调用方重放机会。
-                    # 保留它只让拒绝路径与"已读过存储真值"的结构一致。
-                    stored = _read_revision(conn)
-                    if stored != expected_revision:
-                        raise ConfigVersionConflict(observed_revision=stored)
+                    raise ConfigVersionConflict(observed_revision=stored)
                 action(conn)
-                new_revision = _read_revision(conn) + 1
+                new_revision = stored + 1
                 conn.execute(
                     "UPDATE model_config SET value = ? WHERE key = 'revision'",
                     (str(new_revision),),
@@ -311,6 +303,25 @@ class ModelConfigStore:
             return tuple(_connection_from_row(row, name_key="name") for row in rows)
 
     # -- models -----------------------------------------------------------------
+
+    def import_model(self, entry: ModelEntry, *, expected_revision: int) -> int:
+        """Atomically add a new model and its private connection, never overwrite either."""
+        c = entry.connection
+        spec = dataclasses.replace(entry.spec, provider=c.provider, base_url=None, api_key_env=None)
+        definition, cost, now = _spec_definition(spec), _cost_json(spec.cost), time.time()
+
+        def insert(conn: sqlite3.Connection) -> None:
+            conn.execute(
+                "INSERT INTO connections(name, provider, base_url, api_key_env, location, updated_at) "
+                "VALUES (?,?,?,?,?,?)",
+                (c.name, c.provider, c.base_url, c.api_key_env, c.location, now),
+            )
+            conn.execute(
+                "INSERT INTO models(model_id, connection, definition, cost, revision, updated_at) VALUES (?,?,?,?,1,?)",
+                (spec.model_id, c.name, definition, cost, now),
+            )
+
+        return self._write(insert, expected_revision=expected_revision)
 
     def upsert_model(self, entry: ModelEntry, *, expected_revision: int | None = None) -> int:
         """新增/更新模型;返回新的全局 revision。

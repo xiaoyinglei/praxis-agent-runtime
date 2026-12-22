@@ -77,6 +77,9 @@ class HostJobs:
         self._session = session
         self._store = session.store
 
+    def owns_pause(self, turn_id: str, status_seq: int) -> bool:
+        return self._store.snapshot(lambda conn: host_owns_pause_tx(conn, turn_id, status_seq))
+
     def enqueue_start(self, request_key: str, text: str) -> HostJob:
         return self._store.transact(lambda conn: self.enqueue_start_tx(conn, request_key, text))
 

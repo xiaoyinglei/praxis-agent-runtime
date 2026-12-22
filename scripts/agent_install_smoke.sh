@@ -39,6 +39,9 @@ verify_base() {
     "$venv/bin/agent" run --help
     "$venv/bin/agent" host status --help
     "$venv/bin/agent" models list
+    "$venv/bin/agent" models catalog
+    "$venv/bin/agent" models import deepseek-flash
+    "$venv/bin/agent" models show deepseek-flash
     "$python" -I - "$artifact" <<'PY'
 import json
 import sys
@@ -48,17 +51,15 @@ from importlib.resources import files
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
-import agent_runtime
 import praxis
-from agent_runtime.modeling.tokenization import TokenAccountingService, TokenizerContract
+from rag.assembly.tokenizer import TokenAccountingService, TokenizerContract
 from rag.models.runtime import resolve_runtime_config
 
 package = distribution("praxis-agent")
 direct_url = json.loads(package.read_text("direct_url.json") or "{}")
 assert Path(unquote(urlsplit(direct_url["url"]).path)) == Path(sys.argv[1]), direct_url
 assert "archive_info" in direct_url, direct_url
-assert agent_runtime.__spec__.origin is None
-assert all(find_spec(f"agent_runtime.{name}") is None for name in ("agent", "cli", "host_worker"))
+assert find_spec("agent_runtime") is None
 assert next(entry.value for entry in package.entry_points if entry.name == "agent") == "praxis.interfaces.cli:app"
 assert Path(praxis.__file__).resolve().is_relative_to(Path(sys.prefix).resolve())
 print("Installed Praxis", praxis.__file__)
@@ -73,7 +74,7 @@ assert {
 for module in ("pandas", "openpyxl", "pymupdf", "docx", "scipy", "matplotlib"):
     __import__(module)
 
-agent_data = files("agent_runtime")
+agent_data = files("praxis")
 assert agent_data.joinpath("_data", "models.yaml").is_file()
 assert agent_data.joinpath("_data", "model-catalog.yaml").is_file()
 assert files("praxis.adapters.models").joinpath(

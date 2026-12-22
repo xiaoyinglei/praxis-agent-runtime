@@ -144,6 +144,7 @@ def test_submit_completes_and_result_reconstructs(workspace: Path, open_ws: Call
     assert turn.binding == {
         "model": "scripted",
         "enable_subagents": True,
+        "subagent_limits": {"max_concurrent": 4, "max_depth": 2, "max_total": 16},
         "tool_mode": "auto",
         "execution_workspace": str(workspace.resolve()),
         "workspace_identity": {"device": workspace.stat().st_dev, "inode": workspace.stat().st_ino},

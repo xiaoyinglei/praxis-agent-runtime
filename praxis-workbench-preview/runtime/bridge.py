@@ -31,44 +31,43 @@ from settings import (
     search_setting,
     skill_setting,
     skills,
-    task_permissions,
-    workspace_usage,
 )
 
-from agent_runtime.budget.pricing import pricing_micros_per_1m
-from agent_runtime.core.llm_registry import ModelRegistry
-from praxis.core.compaction import default_compact_limit
-from praxis.core.context import operator_tool_result
-from praxis.core.verification import verification_check, verification_checks
 from praxis.interfaces.chat import Chat
 from praxis.interfaces.host_process import HostPaths, host_status, launch_host
 from praxis.interfaces.sdk import (
     ArtifactStore,
-    ConnectionEntry,
+    HostJobs,
     ModelApprovalReviewer,
     ModelConfigStore,
     ModelEntry,
     ModelOutputPreview,
-    ModelSpec,
     ScriptedAdapter,
     Session,
+    available_catalog,
+    bundled_catalog,
+    catalog_entry,
     connect_mcp_servers,
+    default_compact_limit,
     latest_plan,
     load_scripted_responses,
     model_adapter_for,
     open_session,
     open_session_controls,
+    operator_tool_result,
     resolve_declared_policy,
     resolve_mcp_config_path,
     resolve_model_credential,
+    verification_check,
+    verification_checks,
 )
+from praxis.interfaces.workspace import task_permissions, workspace_usage
 from praxis.protocol.attachments import MAX_ATTACHMENTS
 from praxis.protocol.delivery import DeliveryConflictError, DeliveryUnavailableError
 from praxis.protocol.floor import host_config_dir
 from praxis.protocol.json import thaw_json
-from praxis.protocol.models import REASONING_EFFORTS, CostMicros
+from praxis.protocol.models import REASONING_EFFORTS
 from praxis.protocol.workspaces import CheckpointError
-from praxis.store.host import host_owns_pause_tx
 
 MODEL = "deepseek-flash"
 DIRECT_MODELS = {MODEL: "DeepSeek Flash", "deepseek-v4-pro": "DeepSeek V4 Pro"}
@@ -129,62 +128,6 @@ class WorkbenchModel:
         if spec and spec.provider == "openai-compatible" and spec.api_key_env and spec.base_url:
             return spec.api_key_env, spec.base_url.rstrip("/")
         return None
-
-
-def imported_model(definition, origin):
-    source = "personal" if origin == "user" else "catalog"
-    provider = {"openai_compatible": "openai-compatible", "ollama": "ollama"}.get(definition.provider.value)
-    label = definition.provider_name or definition.provider.value
-    if not provider or not definition.base_url:
-        return WorkbenchModel(definition.model_id, label, source, problem="当前内核没有此连接的运行适配器。")
-    defaults = definition.defaults
-    options = (
-        defaults.provider_options.model_dump(mode="json", exclude_none=True) if defaults.provider_options else {}
-    )
-    options.update(
-        {
-            name: getattr(defaults, name)
-            for name in ("top_p", "parallel_tool_calls", "seed", "reasoning_effort")
-            if getattr(defaults, name) is not None
-        }
-    )
-    prices = pricing_micros_per_1m(
-        input_cost_per_1m=definition.input_cost_per_1m,
-        output_cost_per_1m=definition.output_cost_per_1m,
-        cache_read_cost_per_1m=definition.cache_read_cost_per_1m,
-        cache_write_cost_per_1m=definition.cache_write_cost_per_1m,
-    )
-    cost = (
-        CostMicros(**{name + "_per_1m": price for name, price in prices.items()})
-        if all(price is not None for price in prices.values())
-        else CostMicros()
-    )
-    output_limit = defaults.max_output_tokens or definition.max_output_tokens or 4096
-    spec = ModelSpec(
-        model_id=definition.model_id,
-        provider=provider,
-        remote_model_id=definition.remote_model_id,
-        base_url=definition.base_url,
-        api_key_env=definition.api_key_env,
-        context_window_tokens=definition.context_window_tokens,
-        max_output_tokens=min(output_limit, definition.context_window_tokens - 1),
-        supports_tools=definition.supports_tools,
-        tokenizer_model=definition.tokenizer_model,
-        timeout_seconds=definition.timeout_seconds,
-        auto_compact_token_limit=definition.auto_compact_token_limit,
-        cost=cost,
-        provider_options=options,
-    )
-    connection = ConnectionEntry(
-        "workbench-model", provider, definition.base_url, definition.api_key_env, definition.location
-    )
-    return WorkbenchModel(
-        definition.model_id,
-        label,
-        source,
-        ModelEntry(spec, connection, 0),
-        installation_credentials=origin in {"builtin", "user"},
-    )
 
 
 def credentials_from_file(root, names):
@@ -389,9 +332,7 @@ class Bridge:
         host_owned = (
             result.status.value == "paused"
             and status_seq is not None
-            and session.store.snapshot(
-                lambda conn: host_owns_pause_tx(conn, turn.turn_id, status_seq),
-            )
+            and HostJobs(session).owns_pause(turn.turn_id, status_seq)
         )
         return {
             "id": turn.turn_id,
@@ -604,19 +545,27 @@ class Bridge:
                 }
                 default = store.default_model()
         for name in DIRECT_MODELS:
-            entries.setdefault(name, WorkbenchModel(name, "deepseek", "direct", installation_credentials=True))
+            if name not in entries:
+                entries[name] = WorkbenchModel(
+                    name, "deepseek", "direct", self.direct_entry(name), installation_credentials=True
+                )
         try:
-            previous = ModelRegistry.from_env(str(Path(self.temporary_config.name) / "no-dotenv"), workspace=root)
-        except (ValueError, OSError):
-            return entries, default or MODEL
-        for name in previous.model_ids:
+            previous, origins = available_catalog(root or Path.cwd())
+        except (ValueError, OSError, KeyError, TypeError, RuntimeError):
+            previous = bundled_catalog()
+            origins = dict.fromkeys(previous.models, "builtin")
+        for name, origin in origins.items():
             if name in entries:
                 continue
-            origin = previous.origin(name)
+            model = previous.models[name]
+            source = "personal" if origin == "user" else "catalog"
             try:
-                entries[name] = imported_model(previous.get_model_definition(name), origin)
+                entry = catalog_entry(previous, name)
+                entries[name] = WorkbenchModel(
+                    name, model.provider_name or model.provider.value, source, entry,
+                    installation_credentials=origin in {"builtin", "user"},
+                )
             except (ValueError, TypeError):
-                source = "personal" if origin == "user" else "catalog"
                 entries[name] = WorkbenchModel(name, "", source, problem="此模型配置与当前内核不兼容。")
         if previous.default_model in entries:
             name = previous.default_model
@@ -681,9 +630,7 @@ class Bridge:
         rows = []
         for choice in entries.values():
             problem, _ = self.model_access(choice, resolved, workspace, bundled)
-            spec = choice.entry.spec if choice.entry else (
-                self.direct_entry(choice.model_id).spec if choice.is_direct else None
-            )
+            spec = choice.entry.spec if choice.entry else None
             rows.append(
                 {
                     "id": choice.model_id,
@@ -731,8 +678,7 @@ class Bridge:
     def model_store(entry):
         store = ModelConfigStore(Path(":memory:"))
         try:
-            store.upsert_connection(entry.connection)
-            store.upsert_model(entry)
+            store.import_model(entry, expected_revision=store.revision)
         except BaseException:
             store.close()
             raise
@@ -825,14 +771,10 @@ class Bridge:
 
     @staticmethod
     def direct_entry(model):
-        connection = ConnectionEntry("workbench-deepseek-direct", "openai-compatible", ENDPOINT, DIRECT_CREDENTIAL)
-        spec = ModelSpec(
-            model,
-            context_window_tokens=1_048_576,
-            max_output_tokens=65_536,
-            tokenizer_model="deepseek-v4-official" if model == MODEL else None,
-        )
-        return ModelEntry(spec, connection, revision=0)
+        entry = catalog_entry(bundled_catalog(), model)
+        if model not in DIRECT_MODELS or (entry.spec.api_key_env, entry.spec.base_url) != (DIRECT_CREDENTIAL, ENDPOINT):
+            raise ValueError("直连模型与凭据端点不匹配。")
+        return entry
 
     def direct_credential(self):
         credential = resolve_model_credential(DIRECT_CREDENTIAL, ENDPOINT)
