@@ -307,8 +307,11 @@ class BridgeTest(unittest.TestCase):
         message = next(
             item["payload"] for item in reversed(completed["items"]) if item["kind"] == "model_response"
         )
-        self.assertIn("<h2>Changes</h2>", message["content_html"])
-        self.assertNotIn("<script>", message["content_html"])
+        self.assertNotIn("content_html", message)
+        heading, bullet, literal = message["blocks"]
+        self.assertEqual((heading["heading"], heading["text"]), (2, "Changes"))
+        self.assertEqual((bullet["marker"], bullet["text"]), ("• ", "Report updated"))
+        self.assertEqual((literal["kind"], literal["text"]), ("text", "<script>alert(1)</script>"))
         review = self.ok("turn_diff", thread=thread, turn=turn)
         self.assertEqual([file["path"] for file in review["files"]], ["report.txt"])
         patch = review["files"][0]["patch"]

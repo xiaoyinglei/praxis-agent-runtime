@@ -43,8 +43,9 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-from collections.abc import AsyncIterator, Callable, Mapping
-from contextlib import AsyncExitStack, asynccontextmanager
+from collections.abc import AsyncIterator, Callable, Iterator, Mapping
+from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 
 import httpx
@@ -137,6 +138,25 @@ class GuardedMcpTransport(httpx.AsyncBaseTransport):
         await self._inner.aclose()
 
 
+_bearer_provider: ContextVar[Callable[[str, str], str | None] | None] = ContextVar(
+    "mcp_bearer_provider", default=None
+)
+
+
+@contextmanager
+def mcp_bearer_provider(provider: Callable[[str, str], str | None]) -> Iterator[None]:
+    """Scope a trusted host's keychain alternative to this task and its children.
+
+    The provider must check both the server name and exact endpoint. Returning
+    None preserves the configured keychain lookup. Never export tokens to env.
+    """
+    token = _bearer_provider.set(provider)
+    try:
+        yield
+    finally:
+        _bearer_provider.reset(token)
+
+
 def _resolve_bearer(config: HttpServerConfig) -> str | None:
     """env 优先、Keychain 回落的 bearer 解析链;缺失时点名来源(绝不回显值)。"""
     if config.bearer_token_env_var is not None:
@@ -150,6 +170,13 @@ def _resolve_bearer(config: HttpServerConfig) -> str | None:
             f"missing MCP credential environment variable: {config.bearer_token_env_var}"
         )
     if config.keychain:
+        provider = _bearer_provider.get()
+        if provider is not None:
+            supplied = provider(config.name, config.url)
+            if supplied is not None:
+                if not supplied.strip() or not supplied.isascii() or not supplied.isprintable():
+                    raise ValueError("Invalid host MCP credential")
+                return supplied
         stored = credentials.load_mcp_bearer(config.name, config.url)
         if stored is None:
             raise ValueError(
