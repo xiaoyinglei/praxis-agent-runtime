@@ -12,6 +12,8 @@ from hashlib import sha256
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from workspace_actions import GITHUB_ENDPOINTS, allow_mcp_host, mcp_info
+
 from praxis.adapters.browser_plugin.install import browser_asset_name
 from praxis.adapters.config.skill_sources import change_skill_source, skill_sources
 from praxis.adapters.web.client import PublicHttpClient, web_proxy_configuration
@@ -412,13 +414,17 @@ def add_mcp(root, req):
     elif req["transport"] == "http":
         auth = req["auth"]
         token = req.get("bearer", "").strip()
+        if auth == "gh":
+            if name != "github" or req["url"] not in GITHUB_ENDPOINTS:
+                raise ValueError("GitHub CLI 只能用于名为 github 的官方 GitHub MCP。")
+            token = ""
         if auth == "keychain" and not token:
             raise ValueError("请输入 MCP 令牌。")
         entry = mcp.http_entry(
             name,
             url=req["url"],
             bearer_env=req.get("bearer_env") if auth == "env" else None,
-            keychain=auth == "keychain",
+            keychain=auth in {"keychain", "gh"},
             oauth=auth == "oauth",
             read_write=req.get("read_write") is True,
             **common,
@@ -449,7 +455,11 @@ async def mcp_setting(bridge, req, root):
     op = req["op"]
     name = req.get("name")
     async with bridge.mcp_lock:
-        if op == "mcp-add":
+        if op == "mcp-allow-host":
+            if any(key[0] == root for key in bridge.tasks):
+                raise ValueError("请先等待工作区任务结束。")
+            await asyncio.to_thread(allow_mcp_host, root, req)
+        elif op == "mcp-add":
             if isinstance(token := req.get("bearer"), str) and token.strip():
                 bridge.secrets.add(token.strip())
             await asyncio.to_thread(add_mcp, root, req)
@@ -468,16 +478,37 @@ async def mcp_setting(bridge, req, root):
         if op == "mcp-login":
             await login_mcp_oauth(root, name, redirect_handler=open_oauth_url)
         if op in {"mcp-reconnect", "mcp-login"}:
-            bundle = await connect_mcp_servers(root, policy=resolve_declared_policy(root, None))
+            bridge.mcp_statuses.pop(root, None)
+            bridge.mcp_names.pop(root, None)
+            bundle = await connect_mcp_servers(root, policy=resolve_declared_policy(root, None), refresh_catalog=True)
             try:
-                bridge.mcp_statuses[root] = bundle.statuses
+                bridge.record_mcp(root, bundle)
             finally:
                 await bundle.aclose()
         elif op != "mcp-list":
             bridge.mcp_statuses.pop(root, None)
+            bridge.mcp_names.pop(root, None)
         with bridge.controls(root, "workbench-index") as session:
             rows = Capabilities(session, background=False, bundle=None, policy=None).mcp_rows(
                 bridge.mcp_statuses.get(root, ()),
             )
         entries = {entry["name"]: entry for entry in mcp.configured_servers(root)}
-        return [{**asdict(row), "keychain": bool(entries[row.name].get("keychain"))} for row in rows]
+        policy = resolve_declared_policy(root, None)
+        statuses = {status.server_name: status for status in bridge.mcp_statuses.get(root, ())}
+        projected = []
+        for row in rows:
+            entry = entries[row.name]
+            info = mcp_info(entry, policy, root)
+            status = statuses.get(row.name)
+            ready = bool(status and (status.connected or status.cached) and status.tool_count)
+            item = {**asdict(row), **info, "keychain": bool(entry.get("keychain")), "ready": ready}
+            if row.enabled and info["host"] and info["network"] != "allow":
+                item["state"] = "需授权域名" if info["network"] == "ask" else "网络策略已禁止"
+                item["ready"] = False
+            elif row.enabled and status and not ready:
+                if row.oauth and "OAuth requires login" in row.detail:
+                    item["state"] = "需要 OAuth 登录"
+                elif info["github"] and "credential is invalid" in row.detail:
+                    item["state"] = "令牌无效，请更新或使用 GitHub CLI"
+            projected.append(item)
+        return {"servers": projected, "tools": bridge.mcp_names.get(root, [])}

@@ -1,0 +1,437 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {};
+	objectVersion = 56;
+	objects = {
+        000000000000000000000076 = {
+            isa = PBXFileReference;
+            lastKnownFileType = sourcecode.swift;
+            path = "ProjectPreferences.swift";
+            sourceTree = "<group>";
+        };
+        0000000000000000000000DA = {
+            isa = PBXBuildFile;
+            fileRef = 000000000000000000000076;
+        };
+		000000000000000000000064 = {
+			isa = PBXFileReference;
+			lastKnownFileType = sourcecode.swift;
+			path = "App.swift";
+			sourceTree = "<group>";
+		};
+		000000000000000000000065 = {
+			isa = PBXFileReference;
+			lastKnownFileType = sourcecode.swift;
+			path = "RuntimeProcess.swift";
+			sourceTree = "<group>";
+		};
+		000000000000000000000066 = {
+			isa = PBXFileReference;
+			lastKnownFileType = sourcecode.swift;
+			path = "Approvals.swift";
+			sourceTree = "<group>";
+		};
+		000000000000000000000067 = {
+			isa = PBXFileReference;
+			lastKnownFileType = sourcecode.swift;
+			path = "Attachments.swift";
+			sourceTree = "<group>";
+		};
+		000000000000000000000068 = {
+			isa = PBXFileReference;
+			lastKnownFileType = sourcecode.swift;
+			path = "Composer.swift";
+			sourceTree = "<group>";
+		};
+		000000000000000000000069 = {
+			isa = PBXFileReference;
+			lastKnownFileType = sourcecode.swift;
+			path = "Conversation.swift";
+			sourceTree = "<group>";
+		};
+		00000000000000000000006A = {
+			isa = PBXFileReference;
+			lastKnownFileType = sourcecode.swift;
+			path = "Markdown.swift";
+			sourceTree = "<group>";
+		};
+		00000000000000000000006B = {
+			isa = PBXFileReference;
+			lastKnownFileType = sourcecode.swift;
+			path = "Preferences.swift";
+			sourceTree = "<group>";
+		};
+		00000000000000000000006C = {
+			isa = PBXFileReference;
+			lastKnownFileType = sourcecode.swift;
+			path = "PreferencesDrafts.swift";
+			sourceTree = "<group>";
+		};
+		00000000000000000000006D = {
+			isa = PBXFileReference;
+			lastKnownFileType = sourcecode.swift;
+			path = "PreferencesExtensions.swift";
+			sourceTree = "<group>";
+		};
+		00000000000000000000006E = {
+			isa = PBXFileReference;
+			lastKnownFileType = sourcecode.swift;
+			path = "PreferencesMCP.swift";
+			sourceTree = "<group>";
+		};
+		00000000000000000000006F = {
+			isa = PBXFileReference;
+			lastKnownFileType = sourcecode.swift;
+			path = "PreferencesModels.swift";
+			sourceTree = "<group>";
+		};
+		000000000000000000000070 = {
+			isa = PBXFileReference;
+			lastKnownFileType = sourcecode.swift;
+			path = "Protocol.swift";
+			sourceTree = "<group>";
+		};
+		000000000000000000000071 = {
+			isa = PBXFileReference;
+			lastKnownFileType = sourcecode.swift;
+			path = "Review.swift";
+			sourceTree = "<group>";
+		};
+		000000000000000000000072 = {
+			isa = PBXFileReference;
+			lastKnownFileType = sourcecode.swift;
+			path = "Tasks.swift";
+			sourceTree = "<group>";
+		};
+		000000000000000000000073 = {
+			isa = PBXFileReference;
+			lastKnownFileType = sourcecode.swift;
+			path = "Transcript.swift";
+			sourceTree = "<group>";
+		};
+		000000000000000000000074 = {
+			isa = PBXFileReference;
+			lastKnownFileType = sourcecode.swift;
+			path = "Workbench.swift";
+			sourceTree = "<group>";
+		};
+		000000000000000000000075 = {
+			isa = PBXFileReference;
+			lastKnownFileType = sourcecode.swift;
+			path = "Workspace.swift";
+			sourceTree = "<group>";
+		};
+		0000000000000000000000C8 = {
+			isa = PBXBuildFile;
+			fileRef = 000000000000000000000064;
+		};
+		0000000000000000000000C9 = {
+			isa = PBXBuildFile;
+			fileRef = 000000000000000000000065;
+		};
+		0000000000000000000000CA = {
+			isa = PBXBuildFile;
+			fileRef = 000000000000000000000066;
+		};
+		0000000000000000000000CB = {
+			isa = PBXBuildFile;
+			fileRef = 000000000000000000000067;
+		};
+		0000000000000000000000CC = {
+			isa = PBXBuildFile;
+			fileRef = 000000000000000000000068;
+		};
+		0000000000000000000000CD = {
+			isa = PBXBuildFile;
+			fileRef = 000000000000000000000069;
+		};
+		0000000000000000000000CE = {
+			isa = PBXBuildFile;
+			fileRef = 00000000000000000000006A;
+		};
+		0000000000000000000000CF = {
+			isa = PBXBuildFile;
+			fileRef = 00000000000000000000006B;
+		};
+		0000000000000000000000D0 = {
+			isa = PBXBuildFile;
+			fileRef = 00000000000000000000006C;
+		};
+		0000000000000000000000D1 = {
+			isa = PBXBuildFile;
+			fileRef = 00000000000000000000006D;
+		};
+		0000000000000000000000D2 = {
+			isa = PBXBuildFile;
+			fileRef = 00000000000000000000006E;
+		};
+		0000000000000000000000D3 = {
+			isa = PBXBuildFile;
+			fileRef = 00000000000000000000006F;
+		};
+		0000000000000000000000D4 = {
+			isa = PBXBuildFile;
+			fileRef = 000000000000000000000070;
+		};
+		0000000000000000000000D5 = {
+			isa = PBXBuildFile;
+			fileRef = 000000000000000000000071;
+		};
+		0000000000000000000000D6 = {
+			isa = PBXBuildFile;
+			fileRef = 000000000000000000000072;
+		};
+		0000000000000000000000D7 = {
+			isa = PBXBuildFile;
+			fileRef = 000000000000000000000073;
+		};
+		0000000000000000000000D8 = {
+			isa = PBXBuildFile;
+			fileRef = 000000000000000000000074;
+		};
+		0000000000000000000000D9 = {
+			isa = PBXBuildFile;
+			fileRef = 000000000000000000000075;
+		};
+		000000000000000000000001 = {
+			isa = PBXProject;
+			buildConfigurationList = 00000000000000000000000A;
+			compatibilityVersion = "Xcode 14.0";
+			developmentRegion = zh_CN;
+			knownRegions = (zh_CN, en, Base);
+			mainGroup = 000000000000000000000003;
+			productRefGroup = 000000000000000000000004;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				000000000000000000000002,
+			);
+		};
+		000000000000000000000002 = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 00000000000000000000000B;
+			buildPhases = (
+				000000000000000000000007,
+				000000000000000000000008,
+				000000000000000000000009,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = PraxisWorkbench;
+			productName = "Praxis Workbench";
+			productReference = 000000000000000000000005;
+			productType = "com.apple.product-type.application";
+		};
+		000000000000000000000014 = {
+			isa = PBXFileReference;
+			lastKnownFileType = text.plist.xml;
+			path = "Info.plist";
+			sourceTree = "<group>";
+		};
+		000000000000000000000015 = {
+			isa = PBXFileReference;
+			lastKnownFileType = folder;
+			path = "runtime";
+			sourceTree = "<group>";
+		};
+		000000000000000000000016 = {
+			isa = PBXFileReference;
+			lastKnownFileType = folder;
+			path = "Tests";
+			sourceTree = "<group>";
+		};
+		000000000000000000000017 = {
+			isa = PBXFileReference;
+			lastKnownFileType = text.script.sh;
+			path = "build.sh";
+			sourceTree = "<group>";
+		};
+		000000000000000000000018 = {
+			isa = PBXFileReference;
+			lastKnownFileType = text.script.sh;
+			path = "stage-runtime.sh";
+			sourceTree = "<group>";
+		};
+		000000000000000000000019 = {
+			isa = PBXFileReference;
+			lastKnownFileType = text.script.sh;
+			path = "make-icon.sh";
+			sourceTree = "<group>";
+		};
+		000000000000000000000003 = {
+			isa = PBXGroup;
+			children = (
+				000000000000000000000064,
+				000000000000000000000065,
+				000000000000000000000006,
+				000000000000000000000014,
+				000000000000000000000015,
+				000000000000000000000016,
+				000000000000000000000017,
+				000000000000000000000018,
+				000000000000000000000019,
+				000000000000000000000004,
+			);
+			sourceTree = "<group>";
+		};
+		000000000000000000000004 = {
+			isa = PBXGroup;
+			children = (
+				000000000000000000000005,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+		000000000000000000000005 = {
+			isa = PBXFileReference;
+			explicitFileType = wrapper.application;
+			path = "Praxis Workbench.app";
+			sourceTree = BUILT_PRODUCTS_DIR;
+		};
+		000000000000000000000006 = {
+			isa = PBXGroup;
+			children = (
+				000000000000000000000066,
+				000000000000000000000067,
+				000000000000000000000068,
+				000000000000000000000069,
+				00000000000000000000006A,
+				00000000000000000000006B,
+				00000000000000000000006C,
+				00000000000000000000006D,
+				00000000000000000000006E,
+				00000000000000000000006F,
+				000000000000000000000070,
+				000000000000000000000071,
+				000000000000000000000072,
+				000000000000000000000073,
+				000000000000000000000074,
+				000000000000000000000075,
+				000000000000000000000076,
+			);
+			path = Native;
+			sourceTree = "<group>";
+		};
+		000000000000000000000007 = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				0000000000000000000000C8,
+				0000000000000000000000C9,
+				0000000000000000000000CA,
+				0000000000000000000000CB,
+				0000000000000000000000CC,
+				0000000000000000000000CD,
+				0000000000000000000000CE,
+				0000000000000000000000CF,
+				0000000000000000000000D0,
+				0000000000000000000000D1,
+				0000000000000000000000D2,
+				0000000000000000000000D3,
+				0000000000000000000000D4,
+				0000000000000000000000D5,
+				0000000000000000000000D6,
+				0000000000000000000000D7,
+				0000000000000000000000D8,
+				0000000000000000000000D9,
+				0000000000000000000000DA,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		000000000000000000000008 = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		000000000000000000000009 = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputPaths = ("$(TARGET_BUILD_DIR)/$(EXECUTABLE_PATH)",);
+			name = "Embed Python runtime and app icon";
+			outputPaths = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/zsh;
+			shellScript = "set -eu\nresources=\"$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH\"\nzsh \"$SRCROOT/stage-runtime.sh\" \"$resources\" \"${PRAXIS_RUNTIME_ARCHIVE:-}\" \"${PRAXIS_BROWSER_ARCHIVE:-}\"\nzsh \"$SRCROOT/make-icon.sh\" \"$TARGET_BUILD_DIR/$EXECUTABLE_PATH\" \"$resources\"\n";
+		};
+		00000000000000000000000A = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				00000000000000000000001E,
+				00000000000000000000001F,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		00000000000000000000001E = {
+			isa = XCBuildConfiguration;
+			name = Debug;
+			buildSettings = {
+				SDKROOT = macosx;
+				MACOSX_DEPLOYMENT_TARGET = 13.0;
+				SWIFT_VERSION = 5.0;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
+				ONLY_ACTIVE_ARCH = YES;
+				ARCHS = "$(NATIVE_ARCH_ACTUAL)";
+			};
+		};
+		00000000000000000000001F = {
+			isa = XCBuildConfiguration;
+			name = Release;
+			buildSettings = {
+				SDKROOT = macosx;
+				MACOSX_DEPLOYMENT_TARGET = 13.0;
+				SWIFT_VERSION = 5.0;
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
+				ONLY_ACTIVE_ARCH = YES;
+				ARCHS = "$(NATIVE_ARCH_ACTUAL)";
+			};
+		};
+		00000000000000000000000B = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				000000000000000000000020,
+				000000000000000000000021,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		000000000000000000000020 = {
+			isa = XCBuildConfiguration;
+			name = Debug;
+			buildSettings = {
+				PRODUCT_NAME = "Praxis Workbench";
+				PRODUCT_BUNDLE_IDENTIFIER = local.praxis.workbench;
+				EXECUTABLE_NAME = PraxisWorkbench;
+				INFOPLIST_FILE = Info.plist;
+				CODE_SIGN_IDENTITY = "-";
+				CODE_SIGN_STYLE = Manual;
+				ENABLE_APP_SANDBOX = NO;
+			};
+		};
+		000000000000000000000021 = {
+			isa = XCBuildConfiguration;
+			name = Release;
+			buildSettings = {
+				PRODUCT_NAME = "Praxis Workbench";
+				PRODUCT_BUNDLE_IDENTIFIER = local.praxis.workbench;
+				EXECUTABLE_NAME = PraxisWorkbench;
+				INFOPLIST_FILE = Info.plist;
+				CODE_SIGN_IDENTITY = "-";
+				CODE_SIGN_STYLE = Manual;
+				ENABLE_APP_SANDBOX = NO;
+			};
+		};
+	};
+	rootObject = 000000000000000000000001;
+}

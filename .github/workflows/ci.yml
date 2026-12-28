@@ -42,6 +42,6 @@ jobs:
           /usr/bin/sandbox-exec -p '(version 1)(allow default)' /usr/bin/true
       - run: uv sync --locked
       - run: uv run pytest -q tests/praxis praxis-workbench-preview/runtime
-      - run: node --test praxis-workbench-preview/runtime/test_draft_ui.mjs praxis-workbench-preview/web/test_live_telemetry.mjs
-      - name: Check AppKit and WebKit compilation
-        run: swiftc -typecheck -framework AppKit -framework WebKit praxis-workbench-preview/App.swift praxis-workbench-preview/RuntimeProcess.swift
+      - run: zsh praxis-workbench-preview/test-native.sh
+      - name: Check SwiftUI and AppKit application
+        run: swiftc -typecheck -target "$(uname -m)-apple-macosx13.0" -framework AppKit -framework SwiftUI praxis-workbench-preview/App.swift praxis-workbench-preview/RuntimeProcess.swift praxis-workbench-preview/Native/*.swift

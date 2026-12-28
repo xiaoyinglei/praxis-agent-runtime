@@ -32,6 +32,7 @@ from settings import (
     skill_setting,
     skills,
 )
+from workspace_actions import git_action, github_account, mcp_auth, memory_action
 
 from praxis.interfaces.chat import Chat
 from praxis.interfaces.host_process import HostPaths, host_status, launch_host
@@ -157,6 +158,51 @@ def credentials_from_file(root, names):
     }
 
 
+def markdown_blocks(text):
+    """Send display data only. The native client never evaluates HTML or scripts."""
+    blocks = []
+    lists = []
+    marker = ""
+    heading = quote = 0
+    table = None
+    for token in MARKDOWN.parse(text):
+        kind = token.type
+        if kind in {"ordered_list_open", "bullet_list_open"}:
+            lists.append(int(token.attrGet("start") or 1) if kind == "ordered_list_open" else None)
+        elif kind in {"ordered_list_close", "bullet_list_close"}:
+            lists.pop()
+        elif kind == "list_item_open":
+            marker = "• " if lists[-1] is None else f"{lists[-1]}. "
+            if lists[-1] is not None:
+                lists[-1] += 1
+        elif kind == "heading_open":
+            heading = int(token.tag[1:])
+        elif kind == "heading_close":
+            heading = 0
+        elif kind == "blockquote_open":
+            quote += 1
+        elif kind == "blockquote_close":
+            quote -= 1
+        elif kind == "table_open":
+            table = []
+            blocks.append({"kind": "table", "rows": table})
+        elif kind == "tr_open":
+            table.append([])
+        elif kind == "table_close":
+            table = None
+        elif kind == "inline" and table is not None:
+            table[-1].append(token.content)
+        elif kind == "inline":
+            blocks.append({"kind": "text", "heading": heading, "quote": quote, "indent": len(lists),
+                           "marker": marker, "text": token.content})
+            marker = ""
+        elif kind in {"code_block", "fence"}:
+            blocks.append({"kind": "code", "text": token.content, "language": token.info.strip()})
+        elif kind == "hr":
+            blocks.append({"kind": "divider"})
+    return blocks
+
+
 def wire_item(item, redact, *, workspace=None):
     payload = thaw_json(item.payload)
     if item.kind == "model_response":
@@ -175,7 +221,7 @@ def wire_item(item, redact, *, workspace=None):
                 payload["command_preview"] = command
     payload = json.loads(redact(json.dumps(payload)))
     if item.kind == "model_response" and isinstance(content := payload.get("content"), str) and content:
-        payload["content_html"] = MARKDOWN.render(redact(content))
+        payload["blocks"] = markdown_blocks(redact(content))
     return {
         "seq": item.seq,
         "id": item.item_id,
@@ -283,6 +329,7 @@ class Bridge:
         self.recovered = set()
         self.secrets = set()
         self.mcp_statuses = {}
+        self.mcp_names = {}
         self.mcp_lock = asyncio.Lock()
         self.settings_tasks = set()
         self.temporary_config = TemporaryDirectory(prefix="praxis-workbench-config-")
@@ -297,6 +344,10 @@ class Bridge:
             yield session
         finally:
             session.close()
+
+    def record_mcp(self, root, bundle):
+        self.mcp_statuses[root] = bundle.statuses
+        self.mcp_names[root] = [tool.definition.name for tool in bundle.tools] if bundle.statuses else []
 
     def redact(self, value):
         for secret in tuple(self.secrets):
@@ -449,11 +500,14 @@ class Bridge:
                     }:
                         record = wire_item(item, self.redact, workspace=root)
                         if item.kind in {"model_response", "summary"}:
+                            estimate = (record["payload"].get("context") or {}).get("input_estimate")
                             record["payload"] = {
                                 key: value
                                 for key, value in record["payload"].items()
                                 if key in {"usage", "reasoning_present", "has_text", "tool_call_count"}
                             }
+                            if type(estimate) is int and estimate >= 0:
+                                record["payload"]["input_estimate"] = estimate
                         review.append(record)
             draft_revision, draft = session.draft_snapshot()
             return {
@@ -686,7 +740,7 @@ class Bridge:
 
     def model_session(
         self, root, thread, mode, turn, model, effort, *, review_model=None, bundle=None, external_read_dirs=(),
-        desktop_approval=False,
+        desktop_approval=False, enable_memory=False,
     ):
         if turn:
             with self.controls(root, thread, mode) as controls:
@@ -696,6 +750,8 @@ class Bridge:
         else:
             binding = {}
         integration = {"extra_tools": bundle.tools, "integrations": (bundle,)} if bundle else {}
+        if enable_memory:
+            integration["enable_memory"] = True
         if self.script:
             with self.controls(root, thread, mode) as controls:
                 progress = controls.model_response_count(turn) if turn else 0
@@ -820,6 +876,10 @@ class Bridge:
             session.unsubscribe(subscription)
 
     async def drive(self, op, req, root, thread, mode, turn):
+        with mcp_auth(req):
+            await self._drive(op, req, root, thread, mode, turn)
+
+    async def _drive(self, op, req, root, thread, mode, turn):
         session = None
         bundle = None
         key = (root, thread)
@@ -846,6 +906,8 @@ class Bridge:
                 session = await asyncio.to_thread(open_session_controls, root, thread_id=thread, mode=mode)
             elif session is None:
                 mcp_options = {}
+                if req.get("enable_memory") is True and not turn:
+                    mcp_options["enable_memory"] = True
                 if external_read_dirs:
                     mcp_options["external_read_dirs"] = external_read_dirs
                 if desktop_approval:
@@ -853,7 +915,7 @@ class Bridge:
                 if resolve_mcp_config_path(root) is not None:
                     policy = resolve_declared_policy(root, None)
                     bundle = await connect_mcp_servers(root, policy=policy)
-                    self.mcp_statuses[root] = bundle.statuses
+                    self.record_mcp(root, bundle)
                     mcp_options["bundle"] = bundle
                 session = await asyncio.to_thread(
                     self.model_session,
@@ -938,6 +1000,8 @@ class Bridge:
 
     async def handle(self, req):
         op = req["op"]
+        if op == "github-account":
+            return await asyncio.to_thread(github_account)
         if op in {"plugin-status", "plugin-install", "plugin-enable", "plugin-disable"}:
             return await asyncio.to_thread(browser_setting, op)
         if op in {"model-check", "model-check-existing", "model-save", "model-default", "model-task-save"}:
@@ -978,6 +1042,12 @@ class Bridge:
             root = project_path(req["workspace"]) if req.get("workspace") else None
             return await asyncio.to_thread(self.model_rows, root)
         root = project_path(req["workspace"])
+        if op.startswith(("git-", "memory-")):
+            if op not in {"git-status","memory-status","memory-explain"} and any(key[0] == root for key in self.tasks):
+                raise ValueError("请先等待工作区任务结束。")
+            if op.startswith("git-"):
+                return await asyncio.to_thread(git_action, root, req)
+            return await asyncio.to_thread(memory_action, self, root, req)
         if op in {"task-permissions", "task-permissions-save"}:
             if op == "task-permissions-save" and any(location == root for location, _ in self.tasks):
                 raise ValueError("请在当前任务结束后再保存工作区权限。")
@@ -988,6 +1058,7 @@ class Bridge:
             return await asyncio.to_thread(skills, root)
         if op in {
             "mcp-list",
+            "mcp-allow-host",
             "mcp-add",
             "mcp-enable",
             "mcp-disable",
@@ -996,7 +1067,8 @@ class Bridge:
             "mcp-login",
             "mcp-reconnect",
         }:
-            return await mcp_setting(self, req, root)
+            with mcp_auth(req):
+                return await mcp_setting(self, req, root)
         if op in {"host-status", "host-start"}:
             paths = HostPaths.resolve(root, None)
             if op == "host-start":
@@ -1216,7 +1288,7 @@ class Bridge:
                 continue
             if req.get("op") in {
                 "mcp-login", "mcp-reconnect", "model-check", "model-check-existing", "plugin-install", "host-start",
-                "search-check",
+                "search-check", "github-account", "git-fetch", "git-push", "git-pull",
             }:
                 task = asyncio.create_task(self.respond(req))
                 self.settings_tasks.add(task)

@@ -88,7 +88,11 @@ rag = "rag.cli:app"
 praxis = "praxis.interfaces.cli:app"
 
 [tool.hatch.build.targets.sdist]
-exclude = ["/.workbuddy", "/outputs", "/agent_runtime", "/.agents", "/.claude", "/.vscode", "/.import_linter_cache"]
+exclude = [
+  "/.workbuddy", "/outputs", "/agent_runtime", "/.agents", "/.claude", "/.vscode", "/.import_linter_cache",
+  "/praxis-workbench-preview/.build", "/praxis-workbench-preview/Release", "/praxis-workbench-preview/*.app",
+  "/praxis-workbench-preview/**/xcuserdata",
+]
 
 [tool.hatch.build.targets.wheel]
 packages = ["rag", "praxis"]

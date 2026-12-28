@@ -8,7 +8,7 @@
 | SDK、后台与终端的一致性 | [SDK](../praxis/sdk.py)、[宿主](../praxis/interfaces/host.py)、[装配](../praxis/composition.py) | `tests/praxis/test_three_entry_consistency.py` |
 | 工具权限与派发 | [工具管道](../praxis/core/pipeline.py)、[权限](../praxis/core/permission.py)、[沙箱编译](../praxis/adapters/sandbox/compile.py) | `tests/praxis/test_permission_pipeline.py` 与沙箱验收 |
 | 状态、恢复与证据 | [Session](../praxis/core/session.py)、[Turn](../praxis/core/turn.py)、[Store](../praxis/store/log.py) | `tests/praxis/test_session_resume.py` 与故障注入 |
-| 桌面工作台 | [Python bridge](../praxis-workbench-preview/runtime/bridge.py)、[Swift 宿主](../praxis-workbench-preview/App.swift) | `praxis-workbench-preview/runtime` 和 Web 测试 |
+| 桌面工作台 | [Python bridge](../praxis-workbench-preview/runtime/bridge.py)、[Swift 宿主](../praxis-workbench-preview/App.swift) | `praxis-workbench-preview/runtime` 和 [原生测试](../praxis-workbench-preview/README.md) |
 | 渠道与 CI | [channels_cli.py](../praxis/interfaces/cli/channels_cli.py)、[channel_delivery.py](../praxis/core/channel_delivery.py) | `tests/praxis/test_channel_ingress.py` 与 `test_channel_publication_ci.py` |
 
 完整的系统图和责任边界见 [系统架构](architecture.md)。
@@ -41,10 +41,9 @@ uv run python scripts/check_anti_patterns.py --praxis-only
 
 ```bash
 uv run pytest -q praxis-workbench-preview/runtime
-node --test praxis-workbench-preview/runtime/test_draft_ui.mjs \
-  praxis-workbench-preview/web/test_live_telemetry.mjs
-swiftc -typecheck -framework AppKit -framework WebKit \
-  praxis-workbench-preview/App.swift praxis-workbench-preview/RuntimeProcess.swift
+zsh praxis-workbench-preview/test-native.sh
+swiftc -typecheck -target "$(uname -m)-apple-macosx13.0" -framework AppKit -framework SwiftUI \
+  praxis-workbench-preview/App.swift praxis-workbench-preview/RuntimeProcess.swift praxis-workbench-preview/Native/*.swift
 ```
 
 脚本模型、回环模拟服务和真实模型分别用于不同层次的验证。用独立工作区、数据库和已授权模型做真实模型任务。安装检查和全量 CI 的入口见 [CI 配置](../.github/workflows/ci.yml) 与 [安装验收脚本](../scripts/agent_install_smoke.sh)。

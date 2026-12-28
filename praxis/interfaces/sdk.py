@@ -48,6 +48,7 @@ from praxis.adapters.mcp.config import (
     resolve_mcp_config_path,
     validate_http_mcp_url,
 )
+from praxis.adapters.mcp.http_transport import mcp_bearer_provider
 from praxis.adapters.mcp.manager import McpBundle, McpServerStatus
 from praxis.adapters.mcp.names import normalize_mcp_name
 from praxis.adapters.models.openai_compat import OpenAICompatAdapter
@@ -457,6 +458,7 @@ __all__ = [
     "load_web_limits",
     "load_web_search_config",
     "login_mcp_oauth",
+    "mcp_bearer_provider",
     "mcp_config_write_path",
     "model_adapter_for",
     "normalize_mcp_name",

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import os
 import tempfile
+import urllib.request
 from pathlib import Path
 
 import pytest
@@ -66,3 +67,16 @@ def test_default_model_config_store_stays_isolated() -> None:
         assert str(db).startswith(os.environ["PRAXIS_CONFIG_DIR"])
     finally:
         store.close()
+
+
+def test_loopback_model_does_not_inherit_operator_proxies() -> None:
+    """A global proxy could receive a request intended for the local model fixture."""
+    inherited = {"all_proxy", "http_proxy", "https_proxy"}.intersection(key.lower() for key in os.environ)
+    assert not inherited
+
+
+def test_local_model_requests_bypass_system_proxies() -> None:
+    """An empty environment causes urllib to fall back to the macOS system proxy."""
+    proxies = urllib.request.getproxies()
+    for host in ("127.0.0.1", "localhost", "::1"):
+        assert urllib.request.proxy_bypass_environment(host, proxies)

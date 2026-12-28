@@ -12,6 +12,7 @@ trap '/bin/rm -rf "$work"' EXIT
 mkdir "$work/image"
 /usr/bin/ditto "$app" "$work/image/Praxis Workbench.app"
 /bin/ln -s /Applications "$work/image/Applications"
+/bin/cp "$here/Install.zh-Hans.txt" "$work/image/安装与快速开始.txt"
 /usr/bin/hdiutil create -srcfolder "$work/image" -volname "Praxis Workbench" \
   -fs HFS+ -format UDZO "$work/$name"
 /usr/bin/hdiutil verify "$work/$name"

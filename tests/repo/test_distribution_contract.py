@@ -98,8 +98,11 @@ def test_macos_ci_runs_real_sandbox_command_file_and_terminal_regressions() -> N
     assert "--all-extras" not in commands, "native regressions must not duplicate the heavy RAG/MLX install"
     assert "uv run pytest -q" in commands
     assert "uv run pytest -q tests/praxis praxis-workbench-preview/runtime" in commands
-    assert "node --test praxis-workbench-preview/runtime/test_draft_ui.mjs" in commands
+    assert "zsh praxis-workbench-preview/test-native.sh" in commands
     assert "swiftc -typecheck" in commands
+    assert "-framework SwiftUI" in commands and "-framework AppKit" in commands
+    assert "praxis-workbench-preview/Native/*.swift" in commands
+    assert "-framework WebKit" not in commands
 
 
 def test_linux_ci_runs_full_gates_then_smokes_installed_distributions() -> None:
@@ -160,3 +163,18 @@ def test_distribution_has_no_langgraph_runtime_dependency() -> None:
     assert all("langgraph" not in dependency.lower() for dependency in dependencies)
     assert 'name = "langgraph"' not in lock
     assert 'name = "langgraph-checkpoint"' not in lock
+
+
+def test_workbench_native_app_sources_and_runtime_packaging() -> None:
+    app = ROOT / "praxis-workbench-preview"
+    project = (app / "PraxisWorkbench.xcodeproj/project.pbxproj").read_text(encoding="utf-8")
+    sources = [app / "App.swift", app / "RuntimeProcess.swift", *(app / "Native").glob("*.swift")]
+    assert "com.apple.product-type.application" in project
+    assert len(sources) > 2
+    for source in sources:
+        assert source.name in project
+        assert "import WebKit" not in source.read_text(encoding="utf-8")
+    build = (app / "build.sh").read_text(encoding="utf-8")
+    assert "stage-runtime.sh" in project and "stage-runtime.sh" in build
+    assert "Native/*.swift" in build and "Tests/" not in build
+    assert not (app / "web").exists()
