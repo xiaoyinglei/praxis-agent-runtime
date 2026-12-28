@@ -71,6 +71,9 @@ def _isolate_host_state(
     # (fixture 先执行,per-test monkeypatch 仍可覆盖)。
     for name in _HOST_ENV_NAMES:
         monkeypatch.delenv(name, raising=False)
+    # Without any proxy variables, urllib falls back to system proxies on macOS.
+    # Keep the local HTTP model fixtures and their CLI subprocesses on loopback.
+    monkeypatch.setenv("NO_PROXY", "localhost,127.0.0.1,::1")
     monkeypatch.setenv("TIKTOKEN_CACHE_DIR", str(_HOST_TIKTOKEN_CACHE))
     # 不在此删除 per-test host 目录:``child_env.scratch_dir_for`` 会把无沙箱
     # 单测路径的 fallback scratch 缓存在进程级;删掉旧 test 的目录会让后续
@@ -93,6 +96,8 @@ _HOST_ENV_NAMES: tuple[str, ...] = (
     "BRAVE_SEARCH_KEY",
     "TAVILY_SEARCH_KEY",
     "PRAXIS_WEB_PROXY",
+    "all_proxy",
+    "ALL_PROXY",
     "https_proxy",
     "HTTPS_PROXY",
     "http_proxy",
