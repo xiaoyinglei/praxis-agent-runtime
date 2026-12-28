@@ -29,10 +29,10 @@ from praxis.interfaces.sdk import (
     HostJobs,
     Limits,
     ModelResponse,
-    ModelToolCall,
     PermissionPolicy,
     ScriptedAdapter,
     Session,
+    ToolCall,
     ToolRule,
     Usage,
     channel_resume_ceiling,
@@ -138,7 +138,7 @@ def _post(client: httpx.Client, kind: str, event: tuple[bytes, dict[str, str]]) 
 
 
 
-def _response(text: str, *calls: ModelToolCall) -> ModelResponse:
+def _response(text: str, *calls: ToolCall) -> ModelResponse:
     return ModelResponse(text, calls, Usage(0, 0), "tool_calls" if calls else "stop")
 
 
@@ -287,10 +287,12 @@ def test_steer_is_exact_and_revocation_precedes_next_projection(tmp_path: Path, 
                         yield event
 
             # A declaration advances the loop even when the tool is unavailable.
-            adapter = BarrierAdapter([
-                _response("", ModelToolCall(call_id="continue", name="unavailable", arguments={})),
-                _response("done"),
-            ])
+            adapter = BarrierAdapter(
+                [
+                    _response("", ToolCall(call_id="continue", name="unavailable", input={})),
+                    _response("done"),
+                ]
+            )
             session = open_session(tmp_path, adapter, thread_id="channel-root", tools=())
             ledger = HostJobs(session)
             running = asyncio.create_task(ledger.run(received["job_id"]))
@@ -331,7 +333,7 @@ def test_local_cancel_releases_paused_revoked_channel_queue(tmp_path: Path) -> N
     _register(tmp_path, "github")
     with _serve(tmp_path) as client:
         accepted = _post(client, "github", _github()).json()
-    frame = _response("", ModelToolCall("denied-write", "write", {"path": "blocked.txt", "content": "blocked"}))
+    frame = _response("", ToolCall("denied-write", "write", {"path": "blocked.txt", "content": "blocked"}))
 
     async def run() -> None:
         first = open_session(tmp_path, ScriptedAdapter([frame]), thread_id="channel-root", budget=Limits(steps=1))
@@ -377,7 +379,7 @@ def test_registered_ceiling_survives_direct_resume_and_revocation(tmp_path: Path
     (tmp_path / ".praxis" / "permissions.json").write_text(
         PermissionPolicy(tools=(ToolRule(pattern="write", decision="allow"),)).model_dump_json(),
     )
-    attempt = _response("", ModelToolCall("try-write", "write", {"path": "forbidden.txt", "content": "do not write"}))
+    attempt = _response("", ToolCall("try-write", "write", {"path": "forbidden.txt", "content": "do not write"}))
     db_path = tmp_path / ".praxis" / "praxis.sqlite"
 
     async def run() -> None:
@@ -551,7 +553,7 @@ def test_revoked_source_cannot_commit_tool_dispatch(tmp_path: Path, monkeypatch:
 
     monkeypatch.setattr(pipeline, "_cancel_refusal", revoke_at_dispatch_check)
     observed_tool = replace(tool, definition=replace(tool.definition, name=name), run=observe_read)
-    frame = _response("", ModelToolCall("pending-read", name, {"path": "private.txt"}))
+    frame = _response("", ToolCall("pending-read", name, {"path": "private.txt"}))
     limits = Limits(steps=2, web_requests=1)
 
     async def run() -> None:
@@ -564,7 +566,7 @@ def test_revoked_source_cannot_commit_tool_dispatch(tmp_path: Path, monkeypatch:
             assert session.turns()[0].status == "failed"
             assert checks == (2 if web else 1)
             assert actual_returns == []
-            assert not any(item.kind == "tool_call" for item in session.items())
+            assert not any(item.kind == "tool_dispatch" for item in session.items())
             tracker = BudgetTracker(
                 store=session.store, thread_id="channel-root", turn_id=job.turn_id, root_limits=limits, unit_costs=None,
             )

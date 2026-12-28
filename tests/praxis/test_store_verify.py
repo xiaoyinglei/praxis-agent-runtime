@@ -10,6 +10,7 @@ import pytest
 from praxis.protocol.items import ItemKind
 from praxis.store.log import ItemEntry, Store
 from praxis.store.verify import verify_store
+from tests.praxis.tool_facts import append_history
 
 # ---------------------------------------------------------------------------
 # Step 2 brief test 1: seq gap detection
@@ -22,8 +23,8 @@ def test_verify_detects_seq_gap(store: Store) -> None:
     store.transact(
         lambda c: c.execute(
             "INSERT INTO items VALUES ("
-            "'manual', 't', NULL, 3, 'tool_call', "
-            "'{\"call_id\":\"c1\",\"name\":\"x\",\"input\":{}}', 0.0)",
+            "'manual', 't', NULL, 3, 'tool_dispatch', "
+            '\'{"call_id":"c1","name":"x","input":{}}\', 0.0)',
         )
     )
     report = verify_store(store)
@@ -125,11 +126,16 @@ def test_verify_detects_unknown_turn_status(store: Store) -> None:
 def test_verify_orphan_tool_call(store: Store) -> None:
     """tool_call without a matching tool_result is informational."""
     call_id = "call-001"
-    store.append_items(
+    append_history(
+        store,
         "t",
         "turn-1",
         [
-            ItemEntry(ItemKind.TOOL_CALL, {"call_id": call_id, "name": "echo", "input": {"msg": "hi"}}),
+            ItemEntry(
+                ItemKind.MODEL_RESPONSE,
+                {"tool_calls": [{"type": "tool_call", "call_id": call_id, "name": "echo", "input": {"msg": "hi"}}]},
+            ),
+            ItemEntry(ItemKind.TOOL_DISPATCH, {"call_id": call_id}),
             ItemEntry(ItemKind.USER_MESSAGE, {"text": "other"}),
         ],
     )
@@ -141,11 +147,16 @@ def test_verify_orphan_tool_call(store: Store) -> None:
 def test_verify_tool_call_with_matching_result(store: Store) -> None:
     """tool_call paired with tool_result (same call_id, same turn) → clean."""
     call_id = "call-002"
-    store.append_items(
+    append_history(
+        store,
         "t",
         "turn-1",
         [
-            ItemEntry(ItemKind.TOOL_CALL, {"call_id": call_id, "name": "greet", "input": {}}),
+            ItemEntry(
+                ItemKind.MODEL_RESPONSE,
+                {"tool_calls": [{"type": "tool_call", "call_id": call_id, "name": "greet", "input": {}}]},
+            ),
+            ItemEntry(ItemKind.TOOL_DISPATCH, {"call_id": call_id}),
             ItemEntry(ItemKind.TOOL_RESULT, {"call_id": call_id, "output": {"value": "hello"}}),
         ],
     )
@@ -169,9 +180,7 @@ def test_verify_non_dict_payload_no_crash(store: Store) -> None:
     store.append_items("t", "turn-1", [ItemEntry(ItemKind.USER_MESSAGE, {"text": "ok"})])
     store.transact(
         lambda c: c.execute(
-            "INSERT INTO items VALUES ("
-            "'bad', 't', 'turn-1', 3, 'tool_call', "
-            "'[1, 2]', 0.0)",
+            "INSERT INTO items VALUES ('bad', 't', 'turn-1', 3, 'tool_dispatch', '[1, 2]', 0.0)",
         ),
     )
     report = verify_store(store)
@@ -191,8 +200,8 @@ def test_verify_null_turn_orphan_tool_call(store: Store) -> None:
     store.transact(
         lambda c: c.execute(
             "INSERT INTO items VALUES ("
-            "'orphan-n', 't', NULL, 1, 'tool_call', "
-            "'{\"call_id\":\"naked\",\"name\":\"x\",\"input\":{}}', 0.0)",
+            "'orphan-n', 't', NULL, 1, 'tool_dispatch', "
+            '\'{"call_id":"naked","name":"x","input":{}}\', 0.0)',
         ),
     )
     report = verify_store(store)

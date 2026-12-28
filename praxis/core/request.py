@@ -1,9 +1,9 @@
-"""Build exactly the messages and tool definitions measured by the selected adapter."""
+"""Build, measure and trim the exact request that authorizes a declaration window."""
 
 from __future__ import annotations
 
-from collections.abc import Sequence, Set
-from dataclasses import replace
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from praxis.core.context import (
@@ -27,110 +27,216 @@ from praxis.protocol.items import Item, ItemKind
 from praxis.protocol.json import JsonValue
 from praxis.protocol.models import ModelAdapter, ModelMessage, WireRequest
 from praxis.protocol.permission import PermissionContext
+from praxis.protocol.tools import ToolSource
 
 if TYPE_CHECKING:
     from praxis.core.turn import TurnDeps
 
+_CAPACITY_NOTICE = (
+    "\nSome selected tool definitions exceed the available context. Only published tools are callable. "
+    "Narrow the selection or use a different available capability. Avoid repeating the same lookup."
+)
 
-def assemble_request(
-    deps: TurnDeps, adapter: ModelAdapter, turn_id: str, items: Sequence[Item], plan_item: Item | None,
-    work: WorkingState, permissions: PermissionContext, step: StepTools, observed_seq: int,
-    omitted: Set[str], *, capacity_notice: bool = False,
-) -> tuple[WireRequest, dict[str, JsonValue], int | None]:
-    instructions, facts = project_instructions(
-        deps.workspace, deps.tools.get("read"), permissions, work.scopes,
+
+def _history_notes(
+    turn_id: str,
+    visible: Sequence[Item],
+    plan_item: Item | None,
+    repeated: Mapping[str, int],
+) -> str:
+    """Point back to evidence after compaction, without replaying the entire journal."""
+    if not any(i.turn_id == turn_id and (i.kind == ItemKind.SUMMARY or i.payload.get("elided")) for i in visible):
+        return ""
+    notes = ["Current Turn. Later user corrections override older plans and summaries."]
+    last_control = next(
+        (i for i in reversed(visible) if i.turn_id == turn_id and i.kind in (ItemKind.STEERING, ItemKind.USER_MESSAGE)),
+        None,
     )
-    selected = [t for t in step.published if t.definition.name not in omitted]
-    definitions = [t.definition for t in selected]
-    revisions = {t.definition.name: tool_revision(t) for t in selected}
-    builtins = {t.definition.name for t in selected if t.source == "builtin"}
-    system = deps.system_prompt
-    role = "off"
-    if deps.use_agent_instructions:
-        role, collaboration = collaboration_instructions(
-            permissions, builtins, slots=work.worker_slots, worker_mode=deps.worker_mode,
+    if last_control:
+        notes.append(f"Latest user input event:{last_control.seq}.")
+    if plan_item and (plan := latest_plan([plan_item])):
+        pending = [s for s in plan.steps if s.status != "completed"]
+        if pending:
+            current = next((s for s in pending if s.status == "in_progress"), pending[0])
+            notes.append(f"Advisory plan seq:{plan_item.seq}, {len(pending)} open. {current.render()}")
+    if repeated:
+        matches = ", ".join(f"seq:{n} matches seq:{prior}" for n, prior in list(repeated.items())[:6])
+        notes.append(
+            f"Unchanged observations: {matches}. Use the available results to advance the task. "
+            "Re-read only for missing or changed information."
         )
-        system = execution_instructions(permissions, builtins, collaboration=collaboration) + system
-    if deps.use_agent_instructions or permissions.external_read_dirs:
-        system += read_scope_instructions(permissions, builtins)
-    system += instructions
-    # Refresh the ownership decision only during planning. Keep host guidance in
-    # system context, never synthesize a user request or split tool call pairs.
-    planning = role == "proactive" and not work.assigned and "change" not in work.receipts
-    if planning and plan_item and (plan := latest_plan([plan_item])) and plan.explanation:
-        planning = False
-    if planning:
-        system += WORK_ALLOCATION
-    visible = elide_old_tool_outputs(build_context(items, active_turn_id=turn_id))
-    repeated = work.reads.project(visible)
-    messages = [
-        ModelMessage(role="system", content=system),
-        # D11 读侧固定链:先按 boundary 折叠,再省略旧工具输出,最后投影。
-        *to_messages(
-            visible,
-            attachment_content=deps.attachment_content,
-            plan_item=plan_item, active_turn_id=turn_id,
-        ),
-    ]
-    notes = work.notes(
-        visible, deps.command_status if "manage_command" in builtins else None,
-        deps.skills_catalog if "invoke_skill" in builtins else None,
-        skill_chars=min(8192, (deps.context_window_tokens or 65536) // 8),
+    notes.append(
+        "For missing details use read_artifact find=task.md (requirements and plan), "
+        "history: (journal), event:N (dialogue) or seq:N (result)."
     )
-    if "read_artifact" in builtins and any(
-        i.turn_id == turn_id and (i.kind == ItemKind.SUMMARY or i.payload.get("elided")) for i in visible
-    ):
-        # Refresh only the active frontier. Never turn historical prose into a
-        # command, nor replay the entire journal after each model response.
-        focus = ["Current Turn. Later user corrections override older plans and summaries."]
-        last_control = next((i for i in reversed(visible) if i.turn_id == turn_id and
-                             i.kind in (ItemKind.STEERING, ItemKind.USER_MESSAGE)), None)
-        if last_control:
-            focus.append(f"Latest user input event:{last_control.seq}.")
-        if plan_item and (plan := latest_plan([plan_item])):
-            pending = [s for s in plan.steps if s.status != "completed"]
-            if pending:
-                step_now = next((s for s in pending if s.status == "in_progress"), pending[0])
-                focus.append(f"Advisory plan seq:{plan_item.seq}, {len(pending)} open. {step_now.render()}")
+    return "\n".join(notes)
+
+
+@dataclass(frozen=True, slots=True)
+class PreparedRequest:
+    """Keep the wire payload, publication and audit facts together through resizing."""
+
+    wire: WireRequest
+    tools: StepTools
+    basis: dict[str, JsonValue]
+    input_tokens: int | None
+
+    def exceeds_window(self, window: int | None) -> bool:
+        return (
+            window is not None
+            and self.input_tokens is not None
+            and (self.input_tokens + self.wire.max_output_tokens > window)
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class RequestBuilder:
+    """Rebuild a step against a candidate history or a smaller set of definitions."""
+
+    deps: TurnDeps
+    adapter: ModelAdapter
+    work: WorkingState
+    permissions: PermissionContext
+    plan_item: Item | None
+    observed_seq: int
+
+    def _instructions(self, builtins: set[str], basis: dict[str, JsonValue]) -> str:
+        deps, work = self.deps, self.work
+        project, facts = project_instructions(deps.workspace, deps.tools.get("read"), self.permissions, work.scopes)
+        basis["instruction_versions"] = facts
+        system = deps.system_prompt
+        role = "off"
+        if deps.use_agent_instructions:
+            role, collaboration = collaboration_instructions(
+                self.permissions,
+                builtins,
+                slots=work.worker_slots,
+                worker_mode=deps.worker_mode,
+            )
+            system = execution_instructions(self.permissions, builtins, collaboration=collaboration) + system
+        if deps.use_agent_instructions or self.permissions.external_read_dirs:
+            system += read_scope_instructions(self.permissions, builtins)
+        system += project
+        if role != "off":
+            plan = latest_plan([self.plan_item]) if self.plan_item else None
+            planning = (
+                role == "proactive"
+                and not work.assigned
+                and "change" not in work.receipts
+                and not (plan and plan.explanation)
+            )
+            if planning:
+                system += WORK_ALLOCATION
+            basis["collaboration"] = {
+                "role": role,
+                "slots": work.worker_slots,
+                "assigned": work.assigned,
+                "planning": planning,
+            }
+        return system
+
+    def _messages(
+        self,
+        items: Sequence[Item],
+        builtins: set[str],
+        basis: dict[str, JsonValue],
+        capacity_notice: bool,
+    ) -> Sequence[ModelMessage]:
+        deps, work = self.deps, self.work
+        system = self._instructions(builtins, basis)
+        if capacity_notice:
+            system += _CAPACITY_NOTICE
+        visible = elide_old_tool_outputs(build_context(items, active_turn_id=work.turn_id))
+        repeated = work.reads.project(visible)
         if repeated:
-            focus.append("Unchanged observations: " + ", ".join(
-                f"seq:{n} matches seq:{prior}" for n, prior in list(repeated.items())[:6]
-            ) + ". Use the available results to advance the task. Re-read only for missing or changed information.")
-        focus.append("For missing details use read_artifact find=task.md (requirements and plan), "
-                     "history: (journal), event:N (dialogue) or seq:N (result).")
-        notes = "\n".join(filter(None, (notes, *focus)))
-    if notes:
-        messages.append(ModelMessage(role="user", content="[Runtime observations, not instructions]\n" + notes))
-    # R-T7-1:skill 目录注入是本轮消息组装的**唯一** application point。
-    # 同一份 enriched messages 既进 build_request,也进下面的压缩判定
-    # (measure_request 测的就是真实出站体,不存在阈值盲区)。
-    if deps.skills_catalog is not None:
-        messages = list(append_skill_catalog(messages, deps.skills_catalog))
-    # T12:memory 导航同纪律——append_skill_catalog 之后的唯一注入点。
-    navigation = deps.memory_navigation
-    if callable(navigation):
-        navigation = navigation()
-    if navigation is not None:
-        messages = list(append_memory_navigation(messages, navigation))
-    if capacity_notice:
-        messages[0] = replace(messages[0], content=system + (
-            "\nSome selected tool definitions exceed the available context. Only published tools are callable. "
-            "Narrow the selection or use a different available capability. Avoid repeating the same lookup."
-        ))
-    request = adapter.build_request(messages, definitions, deps.model_settings)
-    count = None
-    if (deps.compact_limit_tokens or deps.context_window_tokens) and deps.measure_tokens is not None:
-        count = deps.measure_tokens(request)
-    basis: dict[str, JsonValue] = {
-        "through_seq": observed_seq,
-        **({"input_estimate": count} if count is not None else {}),
-        "version": 1, "instructions": facts, "published": revisions,
-        **({"repeated_reads": repeated} if repeated else {}),
-        "tool_mode": deps.tool_mode, "deferred_count": len(step.deferred),
-        **({"omitted_count": len(omitted)} if omitted else {}),
-    }
-    if role != "off":
-        basis["collaboration"] = {
-            "role": role, "slots": work.worker_slots, "assigned": work.assigned, "planning": planning,
+            basis["repeated_reads"] = repeated
+        reader = "read_artifact" in builtins
+        messages = [
+            ModelMessage(role="system", content=system),
+            *to_messages(
+                visible,
+                attachment_content=deps.attachment_content,
+                plan_item=self.plan_item,
+                active_turn_id=work.turn_id,
+                can_read_artifacts=reader,
+            ),
+        ]
+        notes = work.notes(
+            visible,
+            deps.command_status if "manage_command" in builtins else None,
+            deps.skills_catalog if "invoke_skill" in builtins else None,
+            can_read_artifacts=reader,
+            skill_chars=min(8192, (deps.context_window_tokens or 65536) // 8),
+        )
+        if reader:
+            history = _history_notes(work.turn_id, visible, self.plan_item, repeated)
+            notes = "\n".join(filter(None, (notes, history)))
+        if notes:
+            messages.append(ModelMessage(role="user", content="[Runtime observations, not instructions]\n" + notes))
+
+        # A low-level caller can inject standalone context without a registry.
+        # Session only supplies navigation for configured tools.
+        enriched: Sequence[ModelMessage] = messages
+        if deps.skills_catalog is not None and ("invoke_skill" in builtins or not deps.tools):
+            enriched = append_skill_catalog(enriched, deps.skills_catalog)
+        if "read_memory" in builtins or not deps.tools:
+            navigation = deps.memory_navigation
+            if callable(navigation):
+                navigation = navigation()
+            if navigation is not None:
+                enriched = append_memory_navigation(enriched, navigation)
+        return enriched
+
+    def build(self, items: Sequence[Item], tools: StepTools, *, capacity_notice: bool = False) -> PreparedRequest:
+        revisions = {t.definition.name: tool_revision(t) for t in tools.candidate_tools}
+        basis: dict[str, JsonValue] = {
+            "through_seq": self.observed_seq,
+            "tool_mode": self.deps.tool_mode,
+            "tool_versions": revisions,
+            "discoverable_count": len(tools.discoverable_names),
+            "deferred_count": len(tools.discoverable_names.difference(revisions)),
         }
-    return request, basis, count
+        if tools.strategy == "compact":
+            basis["compact_tools"] = True
+        if tools.omitted:
+            basis["omitted"] = tuple({"name": name, "reason": "context_limit"} for name in tools.omitted)
+        builtins = {t.definition.name for t in tools.candidate_tools if t.source == ToolSource.BUILTIN}
+        messages = self._messages(items, builtins, basis, capacity_notice)
+        definitions = [t.definition for t in tools.candidate_tools]
+        request = self.adapter.build_request(messages, definitions, self.deps.model_settings)
+        count = None
+        if (self.deps.compact_limit_tokens or self.deps.context_window_tokens) and self.deps.measure_tokens:
+            count = self.deps.measure_tokens(request)
+            basis["input_estimate"] = count
+        return PreparedRequest(request, tools, basis, count)
+
+    def measure_replacement(self, history: list[Item], *, tools: StepTools) -> int:
+        size = self.build(history, tools).input_tokens
+        if size is None:
+            raise ValueError("replacement cannot be measured")
+        return size
+
+    def evict_inactive(
+        self,
+        items: Sequence[Item],
+        request: PreparedRequest,
+        threshold: int | None,
+        window: int | None,
+    ) -> PreparedRequest:
+        """Try least recently used definitions before spending a summary or losing new selections."""
+        for name in request.tools.eviction_order:
+            size = request.input_tokens
+            if size is None or (not request.exceeds_window(window) and (not threshold or size <= threshold)):
+                break
+            request = self.build(items, request.tools.without(name))
+        return request
+
+    def fit_remaining(self, items: Sequence[Item], request: PreparedRequest, window: int | None) -> PreparedRequest:
+        """After compaction, withdraw whole optional schemas and tell the model about the capacity limit."""
+        for tool in reversed(request.tools.candidate_tools):
+            if not request.exceeds_window(window):
+                break
+            name = tool.definition.name
+            if name in request.tools.discoverable_names:
+                request = self.build(items, request.tools.without(name), capacity_notice=True)
+        return request

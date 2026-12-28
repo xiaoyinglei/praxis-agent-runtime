@@ -37,8 +37,9 @@ from typing import Any
 import pytest
 
 from praxis.core.events import EventBus
-from praxis.core.pipeline import ExecCtx, execute
+from praxis.core.pipeline import ExecCtx
 from praxis.protocol.items import ItemKind
+from praxis.protocol.messages import ToolCall
 from praxis.protocol.permission import PermissionContext
 from praxis.protocol.policy import PermissionPolicy
 from praxis.protocol.sandbox import ToolExecContext
@@ -53,13 +54,13 @@ from praxis.protocol.tools import (
     InterruptBehavior,
     ResultStatus,
     Tool,
-    ToolCall,
     ToolSource,
     ToolTarget,
 )
 from praxis.store.log import Store
 from praxis.store.turns import create_turn
 from praxis.tools.builtins.skills import create_invoke_skill_tool, load_skill_catalog
+from tests.praxis.tool_facts import dispatch
 
 _HEADER = "skill activated: "
 
@@ -179,16 +180,16 @@ def test_success_metadata_exact_keys_and_header(workspace: Path) -> None:
 
     result = _invoke(create_invoke_skill_tool(catalog), {"name": "hello"})
 
-    assert result.status is ResultStatus.OK and result.is_error is False
-    assert result.text == f"{_HEADER}hello\n\n# Hello\n\nDo the thing.\n"
+    assert result.status is ResultStatus.OK and (result.error is not None) is False
+    assert result.output == f"{_HEADER}hello\n\n# Hello\n\nDo the thing.\n"
     # 恰好这四个键(JSON-safe 字符串/布尔);T9 从 skill_id 投影激活态。
-    assert dict(result.metadata) == {
+    assert dict(result.evidence) == {
         "skill_id": "hello",
         "source": manifest.source.value,
         "fingerprint": manifest.fingerprint,
         "truncated": False,
     }
-    assert result.truncated is False
+    assert result.evidence["truncated"] is False
 
 
 def test_metadata_lands_in_tool_result_item_payload(workspace: Path, store: Store) -> None:
@@ -197,21 +198,21 @@ def test_metadata_lands_in_tool_result_item_payload(workspace: Path, store: Stor
     tool = create_invoke_skill_tool(catalog)
     ctx = _exec_ctx(store, workspace, tool)
 
-    result = asyncio.run(execute(ToolCall("c1", "invoke_skill", {"name": "piped"}), ctx))
+    result = asyncio.run(dispatch(ToolCall("c1", "invoke_skill", {"name": "piped"}), ctx))
 
     assert result.status is ResultStatus.OK
-    assert dict(result.metadata) == {
+    assert dict(result.evidence) == {
         "skill_id": "piped",
         "source": "project",
         "fingerprint": catalog.get("piped").fingerprint,  # type: ignore[union-attr]
         "truncated": False,
     }
     items = store.read_turn_items(ctx.turn_id)
-    assert [item.kind for item in items] == [ItemKind.TOOL_CALL, ItemKind.TOOL_RESULT]
+    assert [item.kind for item in items] == [ItemKind.OPERATOR_REQUEST, ItemKind.TOOL_DISPATCH, ItemKind.TOOL_RESULT]
     payload = items[-1].payload
     assert payload["status"] == "ok"
-    assert payload["metadata"]["skill_id"] == "piped"
-    assert payload["metadata"]["fingerprint"] == result.metadata["fingerprint"]
+    assert payload["evidence"]["skill_id"] == "piped"
+    assert payload["evidence"]["fingerprint"] == result.evidence["fingerprint"]
 
 
 # ---------------------------------------------------------------------------
@@ -231,9 +232,9 @@ def test_substitutes_both_skill_dir_forms_and_arguments(workspace: Path) -> None
     expected_body = (
         f"\nDir literal {manifest.root_dir}; dir regex {manifest.root_dir}; args: alpha beta\n"
     )
-    assert result.text == f"{_HEADER}subst\n{expected_body}"
+    assert result.output == f"{_HEADER}subst\n{expected_body}"
     # 两种写法各替换一次,绝无二次解释(根目录只出现两次)。
-    assert result.text.count(manifest.root_dir) == 2
+    assert result.output.count(manifest.root_dir) == 2
 
 
 def test_arguments_regex_special_chars_are_literal(workspace: Path) -> None:
@@ -244,7 +245,7 @@ def test_arguments_regex_special_chars_are_literal(workspace: Path) -> None:
 
     result = _invoke(create_invoke_skill_tool(catalog), {"name": "dots", "args": args})
 
-    assert result.text == f"{_HEADER}dots\n\nargs=[{args}]\n"
+    assert result.output == f"{_HEADER}dots\n\nargs=[{args}]\n"
 
 
 def test_arguments_placeholder_untouched_when_args_absent(workspace: Path) -> None:
@@ -254,7 +255,7 @@ def test_arguments_placeholder_untouched_when_args_absent(workspace: Path) -> No
 
     result = _invoke(create_invoke_skill_tool(catalog), {"name": "noargs"})
 
-    assert result.text == f"{_HEADER}noargs\n\nargs=[$ARGUMENTS]\n"
+    assert result.output == f"{_HEADER}noargs\n\nargs=[$ARGUMENTS]\n"
 
 
 # ---------------------------------------------------------------------------
@@ -270,11 +271,11 @@ def test_long_body_is_truncated_at_40k(workspace: Path) -> None:
     result = _invoke(create_invoke_skill_tool(catalog), {"name": "long"})
 
     assert result.status is ResultStatus.OK
-    assert result.truncated is True
-    assert result.metadata["truncated"] is True
+    assert result.evidence["truncated"] is True
+    assert result.evidence["truncated"] is True
     prefix = f"{_HEADER}long\n"
-    assert result.text.startswith(prefix)
-    instructions = result.text[len(prefix):]
+    assert result.output.startswith(prefix)
+    instructions = result.output[len(prefix) :]
     assert len(instructions) == MAX_SKILL_INSTRUCTIONS_CHARS  # 40_000
     assert instructions == body[:MAX_SKILL_INSTRUCTIONS_CHARS]
 
@@ -289,9 +290,9 @@ def test_unknown_name_is_skill_not_found(workspace: Path) -> None:
     result = _invoke(create_invoke_skill_tool(_catalog(workspace)), {"name": "nope"})
 
     assert result.status is ResultStatus.ERROR
-    assert result.is_error is True
-    assert result.error_code == "skill_not_found"
-    assert "nope" not in (result.error_message or "")  # 固定有界消息,不回显任意名字
+    assert (result.error is not None) is True
+    assert result.error.code == "skill_not_found"
+    assert "nope" not in (result.error.message or "")  # 固定有界消息,不回显任意名字
 
 
 def test_disabled_skill_is_skill_disabled(workspace: Path) -> None:
@@ -306,7 +307,7 @@ def test_disabled_skill_is_skill_disabled(workspace: Path) -> None:
 
     result = _invoke(create_invoke_skill_tool(catalog), {"name": "manual"})
 
-    assert result.error_code == "skill_disabled"
+    assert result.error.code == "skill_disabled"
     assert result.status is ResultStatus.ERROR
 
 
@@ -320,7 +321,7 @@ def test_fingerprint_drift_is_skill_content_changed(workspace: Path) -> None:
 
     result = _invoke(tool, {"name": "drift"})
 
-    assert result.error_code == "skill_content_changed"
+    assert result.error.code == "skill_content_changed"
     assert result.status is ResultStatus.ERROR
 
 
@@ -336,7 +337,7 @@ def test_drift_to_constraints_is_unsupported(workspace: Path) -> None:
 
     result = _invoke(tool, {"name": "constrain"})
 
-    assert result.error_code == "unsupported_skill_constraints"
+    assert result.error.code == "unsupported_skill_constraints"
     assert result.status is ResultStatus.ERROR
 
 
@@ -353,7 +354,7 @@ def test_constrained_skill_is_invisible_in_catalog(workspace: Path) -> None:
 
     result = _invoke(create_invoke_skill_tool(catalog), {"name": "hidden"})
 
-    assert result.error_code == "skill_not_found"
+    assert result.error.code == "skill_not_found"
 
 
 def test_missing_file_at_activation_is_skill_not_found(workspace: Path) -> None:
@@ -363,7 +364,7 @@ def test_missing_file_at_activation_is_skill_not_found(workspace: Path) -> None:
 
     result = _invoke(tool, {"name": "gone"})
 
-    assert result.error_code == "skill_not_found"
+    assert result.error.code == "skill_not_found"
     assert result.status is ResultStatus.ERROR
 
 
@@ -374,7 +375,7 @@ def test_malformed_rewrite_is_skill_content_changed(workspace: Path) -> None:
 
     result = _invoke(tool, {"name": "syntax"})
 
-    assert result.error_code == "skill_content_changed"
+    assert result.error.code == "skill_content_changed"
 
 
 def test_oversized_name_via_pipeline_is_invalid_input(workspace: Path, store: Store) -> None:
@@ -382,11 +383,11 @@ def test_oversized_name_via_pipeline_is_invalid_input(workspace: Path, store: St
     tool = create_invoke_skill_tool(_catalog(workspace))
     ctx = _exec_ctx(store, workspace, tool)
 
-    result = asyncio.run(execute(ToolCall("c1", "invoke_skill", {"name": "x" * 2000}), ctx))
+    result = asyncio.run(dispatch(ToolCall("c1", "invoke_skill", {"name": "x" * 2000}), ctx))
 
     assert result.status is ResultStatus.ERROR
-    assert result.error_code == "invalid_input"
-    assert result.is_error is True
+    assert result.error.code == "invalid_input"
+    assert (result.error is not None) is True
 
 
 # ---------------------------------------------------------------------------
@@ -405,6 +406,6 @@ def test_namespaced_skill_recompute_roundtrips(workspace: Path) -> None:
     result = _invoke(create_invoke_skill_tool(catalog), {"name": "team:nested"})
 
     assert result.status is ResultStatus.OK
-    assert result.text == f"{_HEADER}team:nested\n\nbranch workflow\n"
-    assert result.metadata["skill_id"] == "team:nested"
-    assert result.metadata["fingerprint"] == manifest.fingerprint
+    assert result.output == f"{_HEADER}team:nested\n\nbranch workflow\n"
+    assert result.evidence["skill_id"] == "team:nested"
+    assert result.evidence["fingerprint"] == manifest.fingerprint

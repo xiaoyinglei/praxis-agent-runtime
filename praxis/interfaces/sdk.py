@@ -1,61 +1,9 @@
-"""Praxis SDK 公开面(设计 §5.12;findings R2:CLI/TUI/host 只经此模块触达内核)。
+"""Shared runtime entry points for CLI, TUI, host, and the public Python SDK.
 
-本模块是 praxis 对外唯一 import 面:会话与结果类型(Session/TurnResult/
-TurnStatus/ApprovalSummary)、事件订阅(Subscription)、并发与守卫异常
-(ThreadBusy/ConversationBusy/ResumeNotConfirmed)、装配入口
-(``open_session = build_session``),以及 CLI 构造模型所需的适配器与协议类型
-(OpenAICompatAdapter/ScriptedAdapter/ModelSpec/ModelResponse/ModelToolCall/
-Usage/PermissionPolicy)——providers 细节对 CLI 只经 sdk 暴露(R2)。
-R14 扩展:只读面 ``Session.items/turns/verify`` 配套 re-export
-Item/ItemKind/Turn/VerifyReport——CLI 的 log/status/verify 命令仍不直依 core/store。
-Task 8(R6-7)扩展:权限更新面 re-export PermissionUpdate/PathRule/ToolRule/
-NetworkRule/PermissionMode/apply_update——宿主/UI 构造与合并更新只经此出口。
-Task 11 扩展:权限更新披露 PermissionNotice / TurnResult.notices 同经 sdk 暴露。
-Task 6 扩展:全局模型注册表与凭据面 re-export——ModelConfigStore/ModelEntry/
-ConnectionEntry/CostMicros/ConfigVersionConflict、resolve/save_model_credential、
-model_adapter_for/validate_model_spec/probe_model/ProbeOutcome。CLI 的
-``praxis models`` 因此不直依 adapters(provider 分派仍只有 composition 一处)。
-Task 17 扩展:artifact/计划/流式事件面 re-export——ArtifactStore/PlanSnapshot/
-latest_plan、ModelEvent 与三个 delta 型、assemble_model_events;宿主/UI 读取
-这些结构仍只经 sdk,不直依 core/store/protocol 内部模块。
-Task 19 扩展:MCP 接线面 re-export——connect_mcp_servers/McpBundle/
-McpServerStatus、resolve_declared_policy(声明快照唯一加载实现),以及
-``praxis mcp`` 只读管理所需的配置面(load_mcp_configs/resolve_mcp_config_path/
-decide_mcp_config_trust/mcp_config_write_path/normalize_mcp_name)与
-save_mcp_bearer。宿主构造 typed ``extra_tools``/hooks/skills 面所需的
-``ToolSource``/``SkillCatalog``/``load_host_hooks`` 一并出口(修复轮 #1;
-无豁免)。CLI 因此不直依 adapters(契约 praxis_cli_via_sdk)。
-Task 20 扩展:web 宿主配置面 ``WebLimits``/``load_web_limits`` 与 provider
-覆盖 env 名 ``WEB_SEARCH_PROVIDER_ENV`` 经 sdk 出口(宿主配置限度、CLI
-归因展示都不直依 adapters)。
-阶段4 T3 扩展:预算限额面 ``Limits``/``UNLIMITED`` re-export——CLI 的
-``run --max-*`` 构造 root limits、宿主装配 ``open_session(budget=...)``
-都只经 sdk,不直依 protocol 内部模块。
-阶段4 T6 扩展:子代理工具面 re-export——ChildHandle/ChildStatus/ChildSummary/
-ChildGrantError/ChildLimitError/SubagentSurface(protocol.agents 形状)、
-SubagentManager(core 编排面)与 create_agent_tools(五件套工厂,provider
-延迟绑定)。标准根会话默认挂载五工具，显式替换工具表时可用
-``enable_subagents=True`` 加入，子会话不递归挂载。
-阶段4 T4 扩展:唯一清算协议面 ``UnresolvedCall``/``unclosed_windows``/
-``close_unresolved`` re-export——宿主读取未决调用判据只经 sdk;cancel 面
-本身是 ``Session.request_cancel``(Session 已导出),CLI ``praxis cancel``
-跨进程只 append cancel_request item。
-阶段4 T16 收口:预算树读面(``BudgetTracker``/``BudgetNode``/``UsageFacts``/
-``Admission``/``build_tree``/``fold_turn_facts``/``remaining``/``exposure``)与
-份额公式面(``limits_merge_grant``/``limits_payload``/``limits_from_payload``/
-``MAX_CHILD_FRACTION``/``SUBAGENT_LIMITS_DEFAULT``)、子代理形状补全
-(``ChildActiveError``/``ChildStateLabel``/``AGENT_TOOL_NAMES``)经 sdk 出口——
-宿主装配/展示预算与子代理状态不直依 core/protocol 内部模块。memory 助手面
-T13 已全量出口(remember/edit/delete/explain/read_memory_status + 视图型)。
-
-``ConversationBusy``/``ResumeNotConfirmed`` 定义在 core.session 并由这里
-re-export:core 不得 import interfaces(import-linter praxis_core_purity),
-异常类必须定义在使用它们的最低层;sdk 仍是用户可见的唯一出口。
-
-H-5:``OpenAICompatAdapter`` 保留导出(CLI/host 显式装配需要它),但它绕过
-注册库装配路径(``composition._adapter_for``)。嵌入方直接构造时**须自行
-负责** ``base_url`` 与凭据校验——``model_adapter_for``/``validate_model_spec``
-才是带这些边界检查的唯一装配入口。
+Use preview_tools for an offline view, open_connected_session for managed
+model and MCP lifetimes, and open_session_controls for durable operations.
+open_session is the lower-level builder for callers supplying their own adapters.
+Direct adapter constructors leave endpoint and credential validation to the caller.
 """
 
 from __future__ import annotations
@@ -124,6 +72,7 @@ from praxis.composition import (
     model_adapter_for,
     open_channels,
     open_session_controls,
+    preview_tools,
     resolve_declared_policy,
     resolve_resume_location,
     validate_model_spec,
@@ -208,6 +157,7 @@ from praxis.protocol.delivery import DeliveryConflictError, DeliveryError, Deliv
 from praxis.protocol.events import ModelOutputDelta, ModelOutputPreview
 from praxis.protocol.host import HostJob, HostJobConflictError, HostJobInvalidError, HostJobState, HostOperation
 from praxis.protocol.items import Item, ItemKind
+from praxis.protocol.messages import ToolCall
 from praxis.protocol.models import (
     CostMicros,
     ModelAdapter,
@@ -216,7 +166,6 @@ from praxis.protocol.models import (
     ModelResponse,
     ModelSpec,
     ModelTextDelta,
-    ModelToolCall,
     ModelToolCallDelta,
     Usage,
     assemble_model_events,
@@ -234,6 +183,7 @@ from praxis.protocol.plan import PlanSnapshot
 from praxis.protocol.policy import NetworkRule, PathRule, PermissionPolicy, ToolRule
 from praxis.protocol.session import SessionOptions
 from praxis.protocol.skills import SkillCatalog, SkillManifest
+from praxis.protocol.tool_preview import ToolPreview
 from praxis.protocol.tools import ToolSource
 from praxis.protocol.workspaces import CheckpointConflictError, CheckpointError, CheckpointPreview, WorkspaceCheckpoint
 from praxis.store.artifacts import ArtifactStore
@@ -280,11 +230,24 @@ async def open_connected_session(
         if bundle is not None and report is not None:
             report(bundle)
         session = open_session(
-            workspace, adapter, thread_id=thread_id, model=model, db_path=db_path, policy=policy, mode=mode,
-            resume_turn_id=resume_turn_id, run_sweep=job_ceiling is None, consume_memory=job_ceiling is None,
-            extra_tools=bundle.tools if bundle else (), integrations=(bundle,) if bundle else (),
-            budget=options.budget, enable_memory=options.enable_memory, enable_delivery=options.enable_delivery,
-            completion_policy=options.completion_policy, tool_mode=options.tool_mode,
+            workspace,
+            adapter,
+            thread_id=thread_id,
+            model=model,
+            db_path=db_path,
+            policy=policy,
+            mode=mode,
+            resume_turn_id=resume_turn_id,
+            run_sweep=job_ceiling is None,
+            consume_memory=job_ceiling is None,
+            extra_tools=bundle.tools if bundle else (),
+            integrations=(bundle,) if bundle else (),
+            budget=options.budget,
+            enable_memory=options.enable_memory,
+            enable_delivery=options.enable_delivery,
+            completion_policy=options.completion_policy,
+            tool_mode=options.tool_mode,
+            enable_program=options.enable_program,
         )
         return session, bundle
     except BaseException:
@@ -410,7 +373,6 @@ __all__ = [
     "ModelResponse",
     "ModelSpec",
     "ModelTextDelta",
-    "ModelToolCall",
     "ModelToolCallDelta",
     "NetworkRule",
     "OpenAICompatAdapter",
@@ -445,6 +407,8 @@ __all__ = [
     "SubagentSurface",
     "Subscription",
     "ThreadBusy",
+    "ToolCall",
+    "ToolPreview",
     "ToolRule",
     "ToolSource",
     "Turn",
@@ -502,6 +466,7 @@ __all__ = [
     "open_session",
     "open_session_controls",
     "operator_tool_result",
+    "preview_tools",
     "probe_model",
     "read_channel_configuration",
     "read_memory_status",

@@ -38,12 +38,12 @@ from praxis.adapters.models.scripted import ScriptedAdapter  # noqa: E402
 from praxis.adapters.workspaces.git import GitWorktreeProvisioner  # noqa: E402
 from praxis.interfaces.sdk import open_session  # noqa: E402
 from praxis.protocol.items import ItemKind  # noqa: E402
+from praxis.protocol.messages import ToolCall
 from praxis.protocol.models import (  # noqa: E402
     ModelEvent,
     ModelMessage,
     ModelResponse,
     ModelSettings,
-    ModelToolCall,
     ModelToolCallDelta,
     Usage,
     WireRequest,
@@ -57,8 +57,7 @@ _MARKER = "[kill-child]"
 
 def _to_response(spec: Mapping[str, Any]) -> ModelResponse:
     calls = tuple(
-        ModelToolCall(call_id=c["call_id"], name=c["name"], arguments=dict(c["arguments"]))
-        for c in spec.get("tool_calls", [])
+        ToolCall(call_id=c["call_id"], name=c["name"], input=dict(c["input"])) for c in spec.get("tool_calls", [])
     )
     usage = spec.get("usage", {"input_tokens": 1, "output_tokens": 1})
     return ModelResponse(
@@ -112,10 +111,10 @@ class _Router:
                 args["child_thread_id"] = self._latest_child_id()
                 if args.get("bundle_id") == "INSPECTED":
                     args["bundle_id"] = next(
-                        item.payload["metadata"]["bundle_id"]
+                        item.payload["evidence"]["bundle_id"]
                         for item in reversed(self._holder[0].store.read_items(self._thread))
                         if item.kind == ItemKind.TOOL_RESULT
-                        and item.payload.get("metadata", {}).get("action") == "inspect"
+                        and item.payload.get("evidence", {}).get("action") == "inspect"
                     )
                 event = replace(event, arguments_fragment=json.dumps(args))
             yield event

@@ -110,9 +110,9 @@ class BridgeTest(unittest.TestCase):
                         "reasoning": "fixture-hidden-reasoning-marker",
                         "tool_calls": [
                             {
-                                "call_id": "plan",
+                                "type": "tool_call", "call_id": "plan",
                                 "name": "update_plan",
-                                "arguments": {"plan": [{"step": "写报告", "status": "in_progress"}]},
+                                "input": {"plan": [{"step": "写报告", "status": "in_progress"}]},
                             }
                         ],
                     },
@@ -120,9 +120,9 @@ class BridgeTest(unittest.TestCase):
                         "content": "等待写入审批。",
                         "tool_calls": [
                             {
-                                "call_id": "write",
+                                "type": "tool_call", "call_id": "write",
                                 "name": "write",
-                                "arguments": {"path": "report.txt", "content": "accepted\n"},
+                                "input": {"path": "report.txt", "content": "accepted\n"},
                             }
                         ],
                         "usage": {"input_tokens": 97, "output_tokens": 22, "cached_input_tokens": 12},
@@ -214,9 +214,9 @@ class BridgeTest(unittest.TestCase):
             (self.workspace / "report.txt").exists(),
             [
                 (
-                    item["payload"].get("tool_name"),
+                    item["payload"].get("name"),
                     item["payload"].get("status"),
-                    item["payload"].get("error_code"),
+                    item["payload"].get("error", {}).get("code"),
                 )
                 for item in completed["items"]
                 if item["kind"] == "tool_result"
@@ -247,10 +247,10 @@ class BridgeTest(unittest.TestCase):
             self.assertFalse(failed["turn"]["pending"])
             denied, = (
                 item["payload"] for item in failed["review"]
-                if item["kind"] == "tool_result" and item["payload"]["tool_name"] == "verify_changes"
+                if item["kind"] == "tool_result" and item["payload"]["name"] == "verify_changes"
             )
             self.assertEqual(
-                (denied["status"], denied["error_code"], denied["error_message"]),
+                (denied["status"], denied["error"]["code"], denied["error"]["message"]),
                 ("denied", "permission_denied", "sandbox_unavailable"),
             )
             return
@@ -269,18 +269,18 @@ class BridgeTest(unittest.TestCase):
         check = next(
             item["payload"]
             for item in result["review"]
-            if item["kind"] == "tool_result" and item["payload"]["tool_name"] == "verify_changes"
+            if item["kind"] == "tool_result" and item["payload"]["name"] == "verify_changes"
         )
-        self.assertEqual(check["metadata"]["exit_code"], 0)
-        self.assertEqual(check["metadata"]["source_turn_id"], turn)
+        self.assertEqual(check["evidence"]["exit_code"], 0)
+        self.assertEqual(check["evidence"]["source_turn_id"], turn)
 
     def test_turn_review_excludes_existing_edits_and_verifies_the_pinned_snapshot(self):
         thread = "test-thread"
         script = json.loads(self.script.read_text())
         script[0]["tool_calls"].append({
-            "call_id": "read-report", "name": "read", "arguments": {"path": "report.txt"},
+            "type": "tool_call", "call_id": "read-report", "name": "read", "input": {"path": "report.txt"},
         })
-        script[1]["tool_calls"][0]["arguments"]["content"] = "my existing edit\naccepted\n"
+        script[1]["tool_calls"][0]["input"]["content"] = "my existing edit\naccepted\n"
         script[-1]["content"] = "## Changes\n\n- Report updated\n\n<script>alert(1)</script>"
         self.script.write_text(json.dumps(script))
         self.close()
@@ -353,11 +353,11 @@ class BridgeTest(unittest.TestCase):
         if probe_backend().available:
             self.assertEqual(check["verification"], "passed")
             self.assertIs(checked_review["workspace_matches_verification"], False)
-            self.assertEqual(check["payload"]["metadata"]["version"], review["snapshot"])
-            self.assertEqual(check["payload"]["metadata"]["exit_code"], 0)
+            self.assertEqual(check["payload"]["evidence"]["version"], review["snapshot"])
+            self.assertEqual(check["payload"]["evidence"]["exit_code"], 0)
             self.assertIn("accepted", self.ok("artifact", thread=thread, seq=check["seq"])["text"])
         else:
-            self.assertEqual(check["payload"]["error_message"], "sandbox_unavailable")
+            self.assertEqual(check["payload"]["error"]["message"], "sandbox_unavailable")
         self.assertEqual(report.read_text(), "later edit\n")
 
     def test_model_stream_exposes_progress_and_usage_without_private_text(self):
@@ -490,16 +490,31 @@ class BridgeTest(unittest.TestCase):
             ("read", {"path": str(denied)}),
             ("write", {"path": str(source), "content": "不能写入"}),
         ]
-        self.script.write_text(json.dumps([
-            {"content": "", "tool_calls": [
-                {"call_id": "discover", "name": "discover_tools", "arguments": {"query": "inspect_data_file"}}
-            ]},
-            {"content": "", "tool_calls": [
-                {"call_id": f"directory-{index}", "name": name, "arguments": arguments}
-                for index, (name, arguments) in enumerate(calls)
-            ]},
-            {"content": "已核对。"},
-        ]))
+        self.script.write_text(
+            json.dumps(
+                [
+                    {
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "type": "tool_call",
+                                "call_id": "discover",
+                                "name": "discover_tools",
+                                "input": {"query": "inspect_data_file"},
+                            }
+                        ],
+                    },
+                    {
+                        "content": "",
+                        "tool_calls": [
+                            {"type": "tool_call", "call_id": f"directory-{index}", "name": name, "input": arguments}
+                            for index, (name, arguments) in enumerate(calls)
+                        ],
+                    },
+                    {"content": "已核对。"},
+                ]
+            )
+        )
         self.launch()
         self.ok("submit", thread="granted", revision=0, text="读取资料", mode="on-request",
                 external_read_dirs=[str(directory)])
@@ -507,12 +522,12 @@ class BridgeTest(unittest.TestCase):
         results = [item["payload"] for item in allowed["items"] if item["kind"] == "tool_result"]
         for tool, fragment in (("read", "项目外的测试内容"), ("list_files", "原文件.txt"),
                                ("inspect_data_file", "销量")):
-            result = next(item for item in results if item["tool_name"] == tool and item["status"] == "ok")
+            result = next(item for item in results if item["name"] == tool and item["status"] == "ok")
             self.assertIn(fragment, json.dumps(result, ensure_ascii=False))
-        self.assertEqual((results[0]["tool_name"], results[0]["status"]), ("discover_tools", "ok"))
+        self.assertEqual((results[0]["name"], results[0]["status"]), ("discover_tools", "ok"))
         self.assertEqual(sum(item["status"] == "ok" for item in results[1:]), 3)
         self.assertEqual(source.read_text(), "项目外的测试内容")
-        listing = next(item for item in results if item["tool_name"] == "list_files")
+        listing = next(item for item in results if item["name"] == "list_files")
         self.assertNotIn(denied.name, json.dumps(listing, ensure_ascii=False))
 
         for thread, revision in (("ungranted", 0), ("granted", allowed["draft_revision"])):
@@ -524,7 +539,7 @@ class BridgeTest(unittest.TestCase):
                         and view["turn"]["id"] != allowed["turn"]["id"]):
                     results = [item["payload"] for item in view["items"]
                                if item["kind"] == "tool_result" and item["turn"] == view["turn"]["id"]]
-                    self.assertEqual((results[0]["tool_name"], results[0]["status"]), ("discover_tools", "ok"))
+                    self.assertEqual((results[0]["name"], results[0]["status"]), ("discover_tools", "ok"))
                     self.assertEqual(len(results[1:]), len(calls))
                     self.assertTrue(all(item["status"] != "ok" for item in results[1:]))
                     break
@@ -535,13 +550,30 @@ class BridgeTest(unittest.TestCase):
     def test_desktop_modes_edit_external_files_only_after_approval_or_full_access(self):
         target = self.base.resolve() / "桌面说明.txt"
         self.close()
-        self.script.write_text(json.dumps([
-            {"content": "", "tool_calls": [
-                {"call_id": "inside", "name": "write", "arguments": {"path": "local.txt", "content": "inside"}},
-                {"call_id": "outside", "name": "write", "arguments": {"path": str(target), "content": "outside"}},
-            ]},
-            {"content": "本轮结束。"},
-        ]))
+        self.script.write_text(
+            json.dumps(
+                [
+                    {
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "type": "tool_call",
+                                "call_id": "inside",
+                                "name": "write",
+                                "input": {"path": "local.txt", "content": "inside"},
+                            },
+                            {
+                                "type": "tool_call",
+                                "call_id": "outside",
+                                "name": "write",
+                                "input": {"path": str(target), "content": "outside"},
+                            },
+                        ],
+                    },
+                    {"content": "本轮结束。"},
+                ]
+            )
+        )
         self.launch()
         for mode in ("ask", "on-request", "bypass"):
             with self.subTest(mode=mode):
@@ -669,16 +701,25 @@ class BridgeTest(unittest.TestCase):
         script.write_text(
             json.dumps(
                 [
-                    {"content": "", "tool_calls": [
-                        {"call_id": "discover", "name": "discover_tools", "arguments": {"query": "web_fetch"}}
-                    ]},
+                    {
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "type": "tool_call",
+                                "call_id": "discover",
+                                "name": "discover_tools",
+                                "input": {"query": "web_fetch"},
+                            }
+                        ],
+                    },
                     {
                         "content": "准备读取文档。",
                         "tool_calls": [
                             {
+                                "type": "tool_call",
                                 "call_id": "docs",
                                 "name": "web_fetch",
-                                "arguments": {"url": "https://docs.example.org/schema", "render": False},
+                                "input": {"url": "https://docs.example.org/schema", "render": False},
                             }
                         ],
                     },
@@ -736,7 +777,7 @@ class BridgeTest(unittest.TestCase):
                     self.assertTrue(final["turn"]["pending"])
                 else:
                     facts = [i["payload"] for i in final["review"] if i["kind"] == "approval_decision"]
-                    self.assertEqual([(p["source"], p["verdict"]) for p in facts], [("human", "deny")])
+                    self.assertEqual([(p["source"], p["decision"]) for p in facts], [("user", "deny")])
                     self.assertEqual(final["turn"]["status"], "completed")
             finally:
                 for task in bridge.tasks.values():

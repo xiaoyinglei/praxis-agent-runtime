@@ -17,13 +17,13 @@ from praxis.protocol.events import (
     ToolStarted,
     TurnStatusChanged,
 )
+from praxis.protocol.messages import ToolCall, ToolResult
 from praxis.protocol.models import (
     ModelAdapter,
     ModelMessage,
     ModelResponse,
     ModelSettings,
     ModelSpec,
-    ModelToolCall,
     Usage,
     WireRequest,
 )
@@ -48,8 +48,10 @@ def test_model_spec_new_fields_have_inert_defaults() -> None:
 
 
 def test_model_dataclasses_are_frozen() -> None:
-    call = ModelToolCall(call_id="c1", name="read_file", arguments={"path": "a"})
-    message = ModelMessage(role="user", content="hi", tool_calls=(call,))
+    call = ToolCall(call_id="c1", name="read_file", input={"path": "a"})
+    message = ModelMessage(role="assistant", content="hi", tool_calls=(call,))
+    with pytest.raises(ValueError, match="assistant"):
+        ModelMessage(role="user", content="hi", tool_calls=(call,))
     response = ModelResponse(
         content="done", tool_calls=(), usage=Usage(1, 2), finish_reason="stop"
     )
@@ -65,9 +67,11 @@ def test_model_dataclasses_are_frozen() -> None:
 
 
 def test_model_message_optional_fields() -> None:
-    tool_reply = ModelMessage(role="tool", content="ok", tool_call_id="c1")
+    tool_reply = ModelMessage(role="tool", result=ToolResult("c1", "ok"))
     assert tool_reply.tool_calls == ()
-    assert ModelMessage(role="system", content="sys").tool_call_id is None
+    assert ModelMessage(role="system", content="sys").result is None
+    with pytest.raises(ValueError, match="ToolResult"):
+        ModelMessage(role="tool", content="unbound")
 
 
 def test_wire_request_shape() -> None:

@@ -37,7 +37,7 @@ from praxis.adapters.web.tools import create_web_fetch_tools
 from praxis.adapters.web.urls import PublicWebError
 from praxis.core.budget import Admission, BudgetTracker, fold_turn_facts
 from praxis.core.events import EventBus
-from praxis.core.pipeline import ExecCtx, execute
+from praxis.core.pipeline import ExecCtx
 from praxis.core.statemachine import TurnStatus
 from praxis.interfaces.cli import app
 from praxis.interfaces.cli import main as cli_main
@@ -46,7 +46,8 @@ from praxis.protocol.budget import Limits
 from praxis.protocol.floor import host_config_dir
 from praxis.protocol.items import ItemKind
 from praxis.protocol.json import JsonValue
-from praxis.protocol.models import ModelResponse, ModelToolCall, Usage
+from praxis.protocol.messages import ToolCall
+from praxis.protocol.models import ModelResponse, Usage
 from praxis.protocol.permission import PermissionContext, SandboxAvailability
 from praxis.protocol.policy import NetworkPolicy, PermissionPolicy, ToolRule
 from praxis.protocol.sandbox import SandboxRefusal, SandboxSpec, ToolExecContext
@@ -56,15 +57,14 @@ from praxis.protocol.tools import (
     ResolvedUse,
     ResultStatus,
     Tool,
-    ToolCall,
-    ToolContentBlock,
     ToolDefinition,
     ToolEffect,
-    ToolResult,
+    ToolReturn,
     json_schema_input,
 )
 from praxis.store.log import ItemEntry, Store
 from praxis.store.turns import create_turn
+from tests.praxis.tool_facts import dispatch
 
 THREAD = "thread-1"
 TURN = "turn-1"
@@ -79,7 +79,7 @@ _EMPTY_SCHEMA: dict[str, Any] = {"type": "object", "properties": {}, "additional
 def _resp(content: str, calls: tuple[tuple[str, str], ...] = ()) -> ModelResponse:
     return ModelResponse(
         content=content,
-        tool_calls=tuple(ModelToolCall(call_id=c, name=n, arguments={}) for c, n in calls),
+        tool_calls=tuple(ToolCall(call_id=c, name=n, input={}) for c, n in calls),
         usage=Usage(0, 0),
         finish_reason="tool_calls" if calls else "stop",
     )
@@ -96,14 +96,8 @@ def _web_toy(
     ``metadata`` 模拟真实 web 工具的结果旗标(如 render 面的 browser_render)。
     """
 
-    async def run(arguments: Mapping[str, JsonValue], exec_ctx: ToolExecContext) -> ToolResult:
-        return ToolResult(
-            tool_call_id="pending",
-            tool_name=name,
-            content=(ToolContentBlock(type="text", data={"text": "fetched"}),),
-            status=ResultStatus.OK,
-            metadata=metadata or {},
-        )
+    async def run(arguments: Mapping[str, JsonValue], exec_ctx: ToolExecContext) -> ToolReturn:
+        return ToolReturn(output="fetched", evidence=metadata or {})
 
     return Tool(
         definition=ToolDefinition(name=name, description=f"{name} toy", input_schema=_EMPTY_SCHEMA),
@@ -138,25 +132,22 @@ def _result_item(
     tool_name: str = "web_fetch",
     metadata: dict[str, JsonValue] | None = None,
     error_code: str | None = None,
+    dispatch_id: str | None = None,
 ) -> ItemEntry:
     payload: dict[str, JsonValue] = {
         "call_id": call_id,
-        "tool_name": tool_name,
+        "name": tool_name,
         "status": status,
-        "content": (),
-        "is_error": status in ("error", "timeout", "cancelled"),
-        "error_code": error_code,
-        "error_message": None,
-        "truncated": False,
-        "metadata": metadata or {},
+        **({"output": "done"} if status == "ok" else {"error": {"code": error_code or status, "message": "rejected"}}),
+        **({"dispatch_id": dispatch_id, "evidence": metadata or {}} if dispatch_id else {}),
     }
     return ItemEntry(kind=ItemKind.TOOL_RESULT, payload=payload)
 
 
 def _call_item(call_id: str, *, tool_name: str = "web_fetch") -> ItemEntry:
     return ItemEntry(
-        kind=ItemKind.TOOL_CALL,
-        payload={"call_id": call_id, "tool_name": tool_name, "arguments": {}},
+        kind=ItemKind.TOOL_DISPATCH,
+        payload={"call_id": call_id, "name": tool_name, "input": {}},
     )
 
 
@@ -192,10 +183,10 @@ def test_web_33rd_fetch_exceeded_tool_error_not_turn_failure(workspace: Path) ->
         for i in range(1, 33):
             assert results[f"c{i}"]["status"] == "ok"
         assert results["c33"]["status"] == "error"
-        assert results["c33"]["error_code"] == "web_request_budget_exceeded"
-        assert results["c33"]["is_error"] is True
+        assert results["c33"]["error"]["code"] == "web_request_budget_exceeded"
+        assert "dispatch_id" not in results["c33"] and "output" not in results["c33"]
         # 拒绝发生在 dispatch 之前:不写 tool_call(未执行语义同 invalid_input)。
-        calls_items = [i for i in session.items() if i.kind == ItemKind.TOOL_CALL]
+        calls_items = [i for i in session.items() if i.kind == ItemKind.TOOL_DISPATCH]
         assert len(calls_items) == 32
         # 拒绝结果不占配额(fold 例外):used 恰 32,不是 33。
         facts = fold_turn_facts(session.items(), unit_costs=None)
@@ -214,7 +205,6 @@ def test_budget_exceeded_result_not_billable_in_fold(store: Store) -> None:
         THREAD,
         TURN,
         [
-            _call_item("z1"),
             _result_item("z1", status="error", error_code="web_request_budget_exceeded"),
         ],
     )
@@ -240,8 +230,8 @@ def test_web_deny_does_not_count(workspace: Path) -> None:
         # 两条都是权限 deny(不是预算拒绝):deny 不计数,第二条仍有机会执行。
         assert results["c1"]["status"] == "denied"
         assert results["c2"]["status"] == "denied"
-        assert results["c1"]["error_code"] == "permission_denied"
-        assert results["c2"]["error_code"] == "permission_denied"
+        assert results["c1"]["error"]["code"] == "permission_denied"
+        assert results["c2"]["error"]["code"] == "permission_denied"
         assert fold_turn_facts(session.items(), unit_costs=None).web_requests == 0
     finally:
         session.close()
@@ -266,20 +256,22 @@ def test_started_web_call_without_result_counts_one(store: Store) -> None:
 def test_browser_dimension_independent_and_dual_consumption(store: Store) -> None:
     _turn(store)
     tracker = _tracker(store, Limits(web_requests=10, browser_requests=1))
-    assert _dispatch(tracker, "b1", browser=True).allowed
+    b1 = _dispatch(tracker, "b1", browser=True)
+    assert b1.allowed
     assert tracker.refresh().used.browser_requests == 1
     # 实际浏览器用量替换在途占用。
     store.append_items(
-        THREAD, TURN, [_result_item("b1", metadata={"browser_render": True})]
+        THREAD, TURN, [_result_item("b1", metadata={"browser_render": True}, dispatch_id=b1.dispatch_item_id)]
     )
     facts = tracker.refresh().used
     assert (facts.web_requests, facts.browser_requests) == (1, 1)
     # browser 维耗尽:browser 请求拒,纯 web 请求仍放行(web 维有余量)。
     denied = _dispatch(tracker, "b2", browser=True)
     assert not denied.allowed and denied.dimension == "browser_requests"
-    assert _dispatch(tracker, "w1").allowed
+    w1 = _dispatch(tracker, "w1")
+    assert w1.allowed
     # 无 browser_render 旗标的结果只计 web 维。
-    store.append_items(THREAD, TURN, [_result_item("w1")])
+    store.append_items(THREAD, TURN, [_result_item("w1", dispatch_id=w1.dispatch_item_id)])
     facts = tracker.refresh().used
     assert (facts.web_requests, facts.browser_requests) == (2, 1)
 
@@ -287,7 +279,7 @@ def test_browser_dimension_independent_and_dual_consumption(store: Store) -> Non
 def test_non_web_tool_name_unconstrained(store: Store, workspace: Path) -> None:
     tracker = _tracker(store, Limits(web_requests=0, browser_requests=0))
     ctx = _ctx(store, workspace, {"read": _web_toy("read")}, budget=tracker)
-    result = asyncio.run(execute(ToolCall(tool_call_id="read", tool_name="read", arguments={}), ctx))
+    result = asyncio.run(dispatch(ToolCall(call_id="read", name="read", input={}), ctx))
     assert result.status is ResultStatus.OK
     assert tracker.refresh().used.web_requests == 0
 
@@ -335,12 +327,12 @@ def test_pipeline_commits_each_web_request_once(store: Store, workspace: Path) -
     tracker = _tracker(store, Limits(web_requests=2))
     ctx = _ctx(store, workspace, {"web_fetch": _web_toy()}, budget=tracker)
     for call_id in ("c1", "c2"):
-        result = asyncio.run(execute(ToolCall(tool_call_id=call_id, tool_name="web_fetch", arguments={}), ctx))
+        result = asyncio.run(dispatch(ToolCall(call_id=call_id, name="web_fetch", input={}), ctx))
         assert result.status is ResultStatus.OK
-    third = asyncio.run(execute(ToolCall(tool_call_id="c3", tool_name="web_fetch", arguments={}), ctx))
+    third = asyncio.run(dispatch(ToolCall(call_id="c3", name="web_fetch", input={}), ctx))
     assert third.status is ResultStatus.ERROR
-    assert third.error_code == "web_request_budget_exceeded"
-    assert "web_requests" in (third.error_message or "")
+    assert third.error.code == "web_request_budget_exceeded"
+    assert "web_requests" in (third.error.message or "")
 
 
 def test_pipeline_browser_flag_from_execute_process_effect(store: Store, workspace: Path) -> None:
@@ -350,12 +342,12 @@ def test_pipeline_browser_flag_from_execute_process_effect(store: Store, workspa
     # 结果带 browser_render 旗标(真实 render 工具的形状):fold 才计 browser 维。
     render_toy = _web_toy(effects=render_effects, metadata={"browser_render": True})
     ctx = _ctx(store, workspace, {"web_fetch": render_toy}, budget=tracker)
-    first = asyncio.run(execute(ToolCall(tool_call_id="c1", tool_name="web_fetch", arguments={}), ctx))
+    first = asyncio.run(dispatch(ToolCall(call_id="c1", name="web_fetch", input={}), ctx))
     assert first.status is ResultStatus.OK
-    second = asyncio.run(execute(ToolCall(tool_call_id="c2", tool_name="web_fetch", arguments={}), ctx))
+    second = asyncio.run(dispatch(ToolCall(call_id="c2", name="web_fetch", input={}), ctx))
     assert second.status is ResultStatus.ERROR
-    assert second.error_code == "web_request_budget_exceeded"
-    assert "browser_requests" in (second.error_message or "")
+    assert second.error.code == "web_request_budget_exceeded"
+    assert "browser_requests" in (second.error.message or "")
     assert tracker.refresh().used.browser_requests == 1  # 拒绝不占 browser 配额
 
 
@@ -380,17 +372,24 @@ def test_pre_dispatch_errors_do_not_consume_web_capacity(store: Store, workspace
         budget=tracker, compiler=compiler,
     )
 
-    def call(call_id: str, arguments: Mapping[str, JsonValue] | None = None) -> ToolResult:
-        return asyncio.run(execute(ToolCall(
-            tool_call_id=call_id, tool_name="web_fetch", arguments=arguments or {},
-        ), ctx))
+    def call(call_id: str, arguments: Mapping[str, JsonValue] | None = None) -> ToolReturn:
+        return asyncio.run(
+            dispatch(
+                ToolCall(
+                    call_id=call_id,
+                    name="web_fetch",
+                    input=arguments or {},
+                ),
+                ctx,
+            )
+        )
 
     assert call("c1").status is ResultStatus.OK
     refused = call("c2")
-    assert refused.status is ResultStatus.ERROR and refused.error_code == "sandbox_refused"
-    assert call("malformed", {"unknown": "value"}).error_code == "invalid_input"
+    assert refused.status is ResultStatus.ERROR and refused.error.code == "sandbox_refused"
+    assert call("malformed", {"unknown": "value"}).error.code == "invalid_input"
     assert not any(
-        item.kind == ItemKind.TOOL_CALL and item.payload["call_id"] in ("c2", "malformed")
+        item.kind == ItemKind.TOOL_DISPATCH and item.payload["call_id"] in ("c2", "malformed")
         for item in store.read_turn_items(TURN)
     )
     assert (tracker.refresh().used.web_requests, tracker.node.used.browser_requests) == (1, 0)
@@ -398,13 +397,13 @@ def test_pre_dispatch_errors_do_not_consume_web_capacity(store: Store, workspace
     assert call("c4").status is ResultStatus.OK
     assert tracker.refresh().used.web_requests == 3
     refused = call("c5")
-    assert refused.status is ResultStatus.ERROR and refused.error_code == "web_request_budget_exceeded"
+    assert refused.status is ResultStatus.ERROR and refused.error.code == "web_request_budget_exceeded"
 
 
 def test_pipeline_budget_none_zero_disturbance(store: Store, workspace: Path) -> None:
     ctx = _ctx(store, workspace, {"web_fetch": _web_toy()}, budget=None)
     for call_id in ("c1", "c2", "c3"):
-        result = asyncio.run(execute(ToolCall(tool_call_id=call_id, tool_name="web_fetch", arguments={}), ctx))
+        result = asyncio.run(dispatch(ToolCall(call_id=call_id, name="web_fetch", input={}), ctx))
         assert result.status is ResultStatus.OK
 
 
@@ -435,7 +434,7 @@ def test_web_counts_accumulate_across_resume(workspace: Path) -> None:
         results = _results(session)
         assert results["c1"]["status"] == "ok"
         assert results["c3"]["status"] == "error"
-        assert results["c3"]["error_code"] == "web_request_budget_exceeded"
+        assert results["c3"]["error"]["code"] == "web_request_budget_exceeded"
         assert fold_turn_facts(session.items(), unit_costs=None).web_requests == 1
     finally:
         session.close()
@@ -474,7 +473,7 @@ def test_q8_host_config_overrides_default_and_enforced(workspace: Path) -> None:
         assert session.status(result.turn_id).binding["budget"]["web_requests"] == 4
         results = _results(session)
         assert results["c4"]["status"] == "ok"
-        assert results["c5"]["error_code"] == "web_request_budget_exceeded"
+        assert results["c5"]["error"]["code"] == "web_request_budget_exceeded"
     finally:
         session.close()
 
@@ -537,11 +536,12 @@ def test_render_result_carries_browser_render_flag(store: Store) -> None:
         tool.run({"url": "https://example.com/", "render": True}, ToolExecContext())
     )
     assert result.status is ResultStatus.OK
-    assert result.metadata["rendered"] is True
-    assert result.metadata["browser_render"] is True  # T2 fold browser 维判据
+    assert result.evidence["rendered"] is True
+    assert result.evidence["browser_render"] is True  # T2 fold browser 维判据
     # 旗标进 fold 即 browser 维计 1(纯文本结果无旗标只计 web,见 tracker 级测试)。
     _turn(store)
-    store.append_items(THREAD, TURN, [_result_item("r1", metadata=dict(result.metadata))])
+    (attempt,) = store.append_items(THREAD, TURN, [_call_item("r1")])
+    store.append_items(THREAD, TURN, [_result_item("r1", metadata=dict(result.evidence), dispatch_id=attempt.item_id)])
     facts = fold_turn_facts(store.read_turn_items(TURN), unit_costs=None)
     assert (facts.web_requests, facts.browser_requests) == (1, 1)
 
@@ -570,26 +570,42 @@ def test_browser_budget_settles_without_losing_renderer_evidence(
     tracker = _tracker(store, Limits(web_requests=3, browser_requests=1))
     ctx = _ctx(store, workspace, {"web_fetch": tool}, budget=tracker)
 
-    async def run() -> tuple[ToolResult, int, ToolResult]:
-        first = await execute(ToolCall(tool_call_id="first", tool_name="web_fetch", arguments={
-            "url": url, "render": "auto" if first_outcome == "http_auto" else True,
-            "start_line": 3 if first_outcome == "line_out_of_range" else 1,
-        }), ctx)
+    async def run() -> tuple[ToolReturn, int, ToolReturn]:
+        first = await dispatch(
+            ToolCall(
+                call_id="first",
+                name="web_fetch",
+                input={
+                    "url": url,
+                    "render": "auto" if first_outcome == "http_auto" else True,
+                    "start_line": 3 if first_outcome == "line_out_of_range" else 1,
+                },
+            ),
+            ctx,
+        )
         used = tracker.refresh().used.browser_requests
-        second = await execute(ToolCall(tool_call_id="second", tool_name="web_fetch", arguments={
-            "url": url, "render": True,
-        }), ctx)
+        second = await dispatch(
+            ToolCall(
+                call_id="second",
+                name="web_fetch",
+                input={
+                    "url": url,
+                    "render": True,
+                },
+            ),
+            ctx,
+        )
         return first, used, second
 
     first, used, second = asyncio.run(run())
     if first_outcome == "http_auto":
-        assert first.status is ResultStatus.OK and first.metadata["browser_render"] is False
+        assert first.status is ResultStatus.OK and first.evidence["browser_render"] is False
         assert used == 0 and second.status is ResultStatus.OK
     else:
         assert first.status is ResultStatus.ERROR
-        assert used == 1 and second.error_code == "web_request_budget_exceeded"
+        assert used == 1 and second.error.code == "web_request_budget_exceeded"
         if first_outcome == "line_out_of_range":
-            assert first.metadata["browser_render"] is True
+            assert first.evidence["browser_render"] is True
     assert rendered == [url]
     assert tracker.refresh().used.browser_requests == 1
 
@@ -639,8 +655,14 @@ def test_cli_resume_extend_web_flags_write_extension(workspace: Path, tmp_path: 
     script.write_text(
         json.dumps(
             [
-                {"content": "", "tool_calls": [{"call_id": "c1", "name": "list_files", "arguments": {}}]},
-                {"content": "", "tool_calls": [{"call_id": "c2", "name": "list_files", "arguments": {}}]},
+                {
+                    "content": "",
+                    "tool_calls": [{"type": "tool_call", "call_id": "c1", "name": "list_files", "input": {}}],
+                },
+                {
+                    "content": "",
+                    "tool_calls": [{"type": "tool_call", "call_id": "c2", "name": "list_files", "input": {}}],
+                },
                 {"content": "done"},
             ]
         ),

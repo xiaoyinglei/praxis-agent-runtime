@@ -29,7 +29,6 @@ from praxis.protocol.budget import (
 )
 from praxis.protocol.items import Item, ItemKind
 
-
 # ---------------------------------------------------------------------------
 # kind 注册与读端 fail-open
 # ---------------------------------------------------------------------------

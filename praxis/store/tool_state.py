@@ -16,16 +16,23 @@ from praxis.protocol.delivery import APPLY_BUNDLE_TOOL, file_changes, file_image
 from praxis.protocol.hooks import HookOutcome, fold_hook_items
 from praxis.protocol.items import Item, ItemKind
 from praxis.protocol.models import declared_tool_calls
-from praxis.protocol.tools import ToolCall
+from praxis.protocol.tools import BoundCall
+from praxis.store.tool_records import DETAIL_SQL, RESULT_NAME_SQL
 
 TOOL_STATE_KINDS = (
-    ItemKind.CANCEL_REQUEST, ItemKind.MODEL_RESPONSE, ItemKind.OPERATOR_REQUEST,
-    ItemKind.TOOL_CALL, ItemKind.TOOL_RESULT, ItemKind.APPROVAL_REQUEST,
-    ItemKind.APPROVAL_DECISION, ItemKind.APPROVAL_CONSUMED, ItemKind.HOOK_INVOCATION,
+    ItemKind.CANCEL_REQUEST,
+    ItemKind.PROGRAM_REQUEST,
+    ItemKind.MODEL_RESPONSE,
+    ItemKind.OPERATOR_REQUEST,
+    ItemKind.TOOL_DISPATCH,
+    ItemKind.TOOL_RESULT,
+    ItemKind.APPROVAL_REQUEST,
+    ItemKind.APPROVAL_DECISION,
+    ItemKind.APPROVAL_CONSUMED,
+    ItemKind.HOOK_INVOCATION,
 )
 _STATE_KEY = "tool_state_projection"
 _FILE_MUTATORS = ("write", "apply_patch", APPLY_BUNDLE_TOOL, "integrate_child_workspace")
-_DIRECT_WINDOW = -1
 
 
 @dataclass(frozen=True, slots=True)
@@ -46,20 +53,21 @@ class ToolState:
 
 
 def initialize_tool_state(conn: Connection, decode: Callable[[Row], Item]) -> None:
-    """Backfill old databases once, atomically and before serving execution."""
+    """Rebuild the derived windows from the event log when the projection is absent."""
     conn.execute("BEGIN IMMEDIATE")
     try:
         version = conn.execute("SELECT value FROM store_metadata WHERE key = ?", (_STATE_KEY,)).fetchone()
-        if version is not None and version[0] not in ("1", "2"):
+        if version is not None and version[0] != "2":
             raise ValueError("unsupported tool state projection version")
-        if version is None or version[0] == "1":
+        if version is None:
             # Rebuild derived rows only. The source log remains immutable.
             for table in ("tool_windows", "tool_cancellations", "tool_approval_bindings", "tool_pending_requests",
                           "tool_skill_activations", "tool_hooks", "tool_preimages"):
                 conn.execute(f"DELETE FROM {table}")
             placeholders = ",".join("?" for _ in TOOL_STATE_KINDS)
             rows = conn.execute(
-                f"SELECT * FROM items WHERE turn_id IS NOT NULL AND json_valid(payload)"
+                f"SELECT *, {RESULT_NAME_SQL} AS declared_name, {DETAIL_SQL} FROM items"
+                " WHERE turn_id IS NOT NULL AND json_valid(payload)"
                 f" AND kind IN ({placeholders}) ORDER BY thread_id, seq",
                 TOOL_STATE_KINDS,
             )
@@ -73,9 +81,7 @@ def initialize_tool_state(conn: Connection, decode: Callable[[Row], Item]) -> No
 
 
 def _window_key(window: object) -> int | None:
-    if window is None:
-        return _DIRECT_WINDOW
-    return window if type(window) is int and 0 <= window < (1 << 63) else None
+    return window if type(window) is int and 0 < window < (1 << 63) else None
 
 
 def apply_tool_fact(conn: Connection, item: Item) -> None:
@@ -91,24 +97,31 @@ def apply_tool_fact(conn: Connection, item: Item) -> None:
         )
     elif not isinstance(payload, Mapping):
         return
-    elif item.kind in (ItemKind.MODEL_RESPONSE, ItemKind.OPERATOR_REQUEST):
+    elif item.kind in (ItemKind.MODEL_RESPONSE, ItemKind.OPERATOR_REQUEST, ItemKind.PROGRAM_REQUEST):
         calls = declared_tool_calls(item)
         if calls is not None:
             conn.executemany(
                 "INSERT OR IGNORE INTO tool_windows(turn_id, call_id, window_seq, tool_name) VALUES (?, ?, ?, ?)",
                 ((turn_id, call.call_id, item.seq, call.name) for call in calls),
             )
-    elif item.kind in (ItemKind.TOOL_CALL, ItemKind.TOOL_RESULT):
-        call_id, window = payload.get("call_id"), payload.get("window_seq")
-        if not isinstance(call_id, str) or (window is not None and _window_key(window) is None):
+    elif item.kind in (ItemKind.TOOL_DISPATCH, ItemKind.TOOL_RESULT):
+        call_id, window = payload.get("call_id"), payload.get("declaration_seq")
+        if not isinstance(call_id, str) or type(window) is not int or _window_key(window) is None:
             return
-        prior = read_declared_call_tx(conn, turn_id, call_id, window if type(window) is int else None)
-        if prior is None:
-            if window is not None:
-                return
-        elif prior.window_seq >= item.seq or not matches_window_fact(item, prior.tool_name, prior.dispatch_item_id):
+        prior = read_declared_call_tx(conn, turn_id, call_id, window)
+        if prior is None or prior.window_seq >= item.seq:
             return
-        elif item.kind == ItemKind.TOOL_CALL:
+        unknown = (
+            prior.result_seq is not None
+            and conn.execute(
+                "SELECT 1 FROM items WHERE thread_id=? AND seq=? AND payload ->> '$.status'='outcome_unknown'",
+                (item.thread_id, prior.result_seq),
+            ).fetchone()
+            is not None
+        )
+        if not matches_window_fact(item, prior.tool_name, prior.dispatch_item_id, prior.result_seq, unknown=unknown):
+            return
+        elif item.kind == ItemKind.TOOL_DISPATCH:
             conn.execute(
                 """UPDATE tool_windows SET dispatch_item_id = ?, result_seq = NULL
                    WHERE turn_id = ? AND call_id = ? AND window_seq = ?""",
@@ -120,7 +133,7 @@ def apply_tool_fact(conn: Connection, item: Item) -> None:
                 (item.seq, turn_id, call_id, prior.window_seq),
             )
         if item.kind == ItemKind.TOOL_RESULT:
-            _apply_tool_result(conn, item)
+            _apply_tool_result(conn, item, prior.tool_name)
     elif item.kind == ItemKind.HOOK_INVOCATION:
         invocation_id = payload.get("invocation_id")
         if isinstance(invocation_id, str) and payload.get("event") != "Stop":
@@ -146,14 +159,14 @@ def _apply_approval_fact(conn: Connection, item: Item) -> None:
             "DELETE FROM tool_pending_requests WHERE turn_id = ? AND request_seq = ?",
             (item.turn_id, request_seq),
         )
-    if "window_seq" not in payload or not isinstance(call_id := payload.get("call_id"), str):
+    if "declaration_seq" not in payload or not isinstance(call_id := payload.get("call_id"), str):
         return
-    window = _window_key(payload["window_seq"])
+    window = _window_key(payload["declaration_seq"])
     if window is None:
         return
     key = (item.turn_id, call_id, window)
     if item.kind == ItemKind.APPROVAL_REQUEST:
-        digest = payload.get("args_digest")
+        digest = payload.get("input_hash")
         revision = payload.get("policy_revision")
         if isinstance(digest, str) and isinstance(revision, str):
             conn.execute(
@@ -176,34 +189,33 @@ def _apply_approval_fact(conn: Connection, item: Item) -> None:
         )
 
 
-def _apply_tool_result(conn: Connection, item: Item) -> None:
+def _apply_tool_result(conn: Connection, item: Item, tool_name: str) -> None:
     payload = item.payload
-    tool_name = payload.get("tool_name")
-    metadata = payload.get("metadata")
+    metadata = payload.get("evidence")
     if not isinstance(metadata, Mapping):
         return
     if tool_name not in ("invoke_skill", "read", *_FILE_MUTATORS):
         return
-    dispatch = payload.get("dispatch_item_id")
+    dispatch = payload.get("dispatch_id")
     if not isinstance(dispatch, str):
         return
     # Only receipts attributable to an earlier builtin dispatch may activate skills or affect write preconditions.
     call_id = payload.get("call_id")
-    window = payload.get("window_seq")
+    window = payload.get("declaration_seq")
     if not isinstance(call_id, str) or (window is not None and _window_key(window) is None):
         return
     verified = conn.execute(
-        """SELECT json_extract(payload, '$.recovery.path') FROM items
+        """SELECT (SELECT json_extract(body,'$.recovery.path') FROM tool_runtime WHERE item_id=items.item_id) FROM items
            WHERE item_id = ? AND turn_id = ? AND thread_id = ? AND seq < ?
-           AND kind = 'tool_call' AND json_valid(payload)
-           AND json_extract(payload, '$.source') = 'builtin'
-           AND json_extract(payload, '$.call_id') IS ? AND json_extract(payload, '$.tool_name') IS ?
-           AND json_extract(payload, '$.window_seq') IS ?""",
+           AND kind = 'tool_dispatch' AND json_valid(payload)
+           AND (SELECT json_extract(body,'$.source') FROM tool_runtime WHERE item_id=items.item_id) = 'builtin'
+           AND payload ->> '$.call_id' IS ? AND payload ->> '$.name' IS ?
+           AND payload ->> '$.declaration_seq' IS ?""",
         (dispatch, item.turn_id, item.thread_id, item.seq, call_id, tool_name, window),
     ).fetchone()
     if verified is None:
         return
-    if tool_name == "invoke_skill" and payload.get("status") == "ok" and payload.get("is_error") is not True:
+    if tool_name == "invoke_skill" and payload.get("status") == "ok":
         if isinstance(skill_id := metadata.get("skill_id"), str) and skill_id:
             fingerprint = metadata.get("fingerprint")
             conn.execute(
@@ -244,12 +256,9 @@ def read_declared_call_tx(
     """
     if open_only:
         query += " AND result_seq IS NULL"
-    if window_seq is None:
-        row = conn.execute(query + " ORDER BY window_seq DESC LIMIT 1", (turn_id, call_id)).fetchone()
-    elif _window_key(window_seq) is not None:
-        row = conn.execute(query + " AND window_seq = ?", (turn_id, call_id, window_seq)).fetchone()
-    else:
+    if _window_key(window_seq) is None:
         return None
+    row = conn.execute(query + " AND window_seq = ?", (turn_id, call_id, window_seq)).fetchone()
     return DeclaredCall(*row) if row is not None else None
 
 
@@ -259,14 +268,18 @@ def read_tool_cancel_seq_tx(conn: Connection, turn_id: str) -> int:
 
 
 def read_tool_state_tx(
-    conn: Connection, turn_id: str, thread_id: str, call: ToolCall, decode: Callable[[Row], Item],
+    conn: Connection,
+    turn_id: str,
+    thread_id: str,
+    call: BoundCall,
+    decode: Callable[[Row], Item],
 ) -> ToolState:
     cancel_seq = read_tool_cancel_seq_tx(conn, turn_id)
-    declaration = read_declared_call_tx(conn, turn_id, call.tool_call_id, call.window_seq, open_only=True)
+    declaration = read_declared_call_tx(conn, turn_id, call.call_id, call.declaration_seq, open_only=True)
     binding = conn.execute(
         """SELECT decision_seq, stale FROM tool_approval_bindings
            WHERE turn_id = ? AND call_id = ? AND window_seq = ?""",
-        (turn_id, call.tool_call_id, _window_key(call.window_seq)),
+        (turn_id, call.call_id, _window_key(call.declaration_seq)),
     ).fetchone()
     approval = request = None
     if binding is not None:
@@ -281,23 +294,32 @@ def _read_fact(
 ) -> Item | None:
     if seq is None or _window_key(seq) is None:
         return None
-    row = conn.execute("SELECT * FROM items WHERE thread_id = ? AND seq = ? AND turn_id = ?",
-                       (thread_id, seq, turn_id)).fetchone()
+    row = conn.execute(
+        f"SELECT *,{DETAIL_SQL} FROM items WHERE thread_id = ? AND seq = ? AND turn_id = ?", (thread_id, seq, turn_id)
+    ).fetchone()
     return decode(row) if row is not None else None
 
 
 def read_tool_pending_requests_tx(
-    conn: Connection, turn_id: str, thread_id: str, call: ToolCall, digest: str, revision: str,
+    conn: Connection,
+    turn_id: str,
+    thread_id: str,
+    call: BoundCall,
+    digest: str,
+    revision: str,
     decode: Callable[[Row], Item],
 ) -> tuple[Item, ...]:
-    return tuple(decode(row) for row in conn.execute(
-        """SELECT fact.* FROM tool_pending_requests AS request
+    return tuple(
+        decode(row)
+        for row in conn.execute(
+            """SELECT fact.*, (SELECT body FROM tool_runtime WHERE item_id=fact.item_id) AS runtime
+           FROM tool_pending_requests AS request
            JOIN items AS fact ON fact.thread_id = ? AND fact.seq = request.request_seq
            WHERE request.turn_id = ? AND request.call_id = ? AND request.window_seq = ?
              AND request.args_digest = ? AND request.policy_revision = ? ORDER BY request.request_seq DESC""",
-        (thread_id, turn_id, call.tool_call_id, _window_key(call.window_seq),
-         digest, revision),
-    ))
+            (thread_id, turn_id, call.call_id, _window_key(call.declaration_seq), digest, revision),
+        )
+    )
 
 
 def read_active_skills_tx(conn: Connection, turn_id: str) -> dict[str, str | None]:

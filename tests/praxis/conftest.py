@@ -190,19 +190,15 @@ def make_minimal_tool(**overrides: object) -> Any:
         Tool,
         ToolDefinition,
         ToolEffect,
-        ToolResult,
+        ToolReturn,
     )
 
     kwargs: dict[str, object] = dict(
-        definition=ToolDefinition(
-            name="minimal", description="minimal test tool", input_schema={"type": "object"}
-        ),
+        definition=ToolDefinition(name="minimal", description="minimal test tool", input_schema={"type": "object"}),
         validate_input=lambda arguments: arguments,
-        run=lambda arguments, exec_ctx: ToolResult(tool_call_id="pending", tool_name="minimal"),
+        run=lambda arguments, exec_ctx: ToolReturn(output=""),
         static_effects=frozenset({ToolEffect.READ_WORKSPACE}),
-        resolve_use=lambda arguments: ResolvedUse(
-            effects=frozenset({ToolEffect.READ_WORKSPACE}), targets=()
-        ),
+        resolve_use=lambda arguments: ResolvedUse(effects=frozenset({ToolEffect.READ_WORKSPACE}), targets=()),
         idempotent=True,
         concurrency_safe=True,
         cancellation_mode=CancellationMode.COOPERATIVE,

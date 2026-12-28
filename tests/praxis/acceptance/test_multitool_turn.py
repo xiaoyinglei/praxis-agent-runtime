@@ -22,7 +22,8 @@ from praxis.core.events import EventBus
 from praxis.core.statemachine import TurnStatus
 from praxis.core.turn import TurnDeps, TurnState, run_turn
 from praxis.protocol.items import ItemKind
-from praxis.protocol.models import ModelResponse, ModelToolCall, Usage
+from praxis.protocol.messages import ToolCall
+from praxis.protocol.models import ModelResponse, Usage
 from praxis.protocol.permission import PermissionContext
 from praxis.protocol.policy import NetworkPolicy, PermissionPolicy
 from praxis.protocol.tools import Tool
@@ -44,7 +45,7 @@ pytestmark = pytest.mark.skipif(not probe_backend().available, reason="no sandbo
 def _resp(content: str, calls: tuple[tuple[str, str, dict[str, Any]], ...] = ()) -> ModelResponse:
     return ModelResponse(
         content=content,
-        tool_calls=tuple(ModelToolCall(call_id=c, name=n, arguments=a) for c, n, a in calls),
+        tool_calls=tuple(ToolCall(call_id=c, name=n, input=a) for c, n, a in calls),
         usage=Usage(input_tokens=3, output_tokens=5),
         finish_reason="tool_calls" if calls else "stop",
     )
@@ -115,7 +116,7 @@ def test_multitool_turn_end_to_end(tmp_path: Path) -> None:
         assert (workspace / NOTE).read_text() == CONTENT
 
         items = store.read_items(THREAD_ID)
-        calls = {i.payload["call_id"]: i for i in items if i.kind == ItemKind.TOOL_CALL}
+        calls = {i.payload["call_id"]: i for i in items if i.kind == ItemKind.TOOL_DISPATCH}
         assert tuple(calls) == ("c1", "c2", "s1", "s2", "c3")
         assert sum(i.kind == ItemKind.TOOL_RESULT for i in items) == len(calls)
         assert sum(i.kind == ItemKind.MODEL_RESPONSE for i in items) == 4
@@ -125,12 +126,12 @@ def test_multitool_turn_end_to_end(tmp_path: Path) -> None:
         assert results_by_call["c1"].seq < calls["c2"].seq
         assert results_by_call["c2"].seq < calls["s1"].seq
         assert calls["s2"].seq < min(results_by_call["s1"].seq, results_by_call["s2"].seq)
-        bash_text: str = results_by_call["c2"].payload["content"][0]["data"]["text"]  # type: ignore[index]
-        read_text: str = results_by_call["c3"].payload["content"][0]["data"]["text"]  # type: ignore[index]
+        bash_text: str = results_by_call["c2"].payload["output"]["text"]  # type: ignore[index]
+        read_text: str = results_by_call["c3"].payload["output"]["text"]  # type: ignore[index]
         assert CONTENT in bash_text
         assert read_text == CONTENT
-        assert f"{NOTE}:1: {CONTENT.strip()}" in results_by_call["s1"].payload["content"][0]["data"]["text"]
-        assert "reference.txt:1: independent evidence" in results_by_call["s2"].payload["content"][0]["data"]["text"]
+        assert f"{NOTE}:1: {CONTENT.strip()}" in results_by_call["s1"].payload["output"]["text"]
+        assert "reference.txt:1: independent evidence" in results_by_call["s2"].payload["output"]["text"]
     finally:
         store.close()
 

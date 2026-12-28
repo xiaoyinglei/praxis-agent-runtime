@@ -1047,10 +1047,10 @@ class SubagentManager:
         if inspection.bundle_id != bundle_id:
             raise ValueError("child workspace bundle changed; inspect the selected paths again")
         previous = (
-            item.payload.get("metadata")
+            item.payload.get("evidence")
             for item in self._store.read_items(self.parent.thread_id)
             if item.kind == ItemKind.TOOL_RESULT
-            and item.payload.get("tool_name") == "integrate_child_workspace"
+            and item.payload.get("name") == "integrate_child_workspace"
             and item.payload.get("status") == "ok"
         )
         if not any(

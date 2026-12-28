@@ -22,19 +22,17 @@ from collections.abc import Callable, Mapping
 from typing import Final, cast
 
 from praxis.protocol.json import JsonValue, freeze_json
+from praxis.protocol.messages import ToolError
 from praxis.protocol.sandbox import ToolExecContext
 from praxis.protocol.tools import (
     CancellationMode,
     InterruptBehavior,
     ResolvedUse,
-    ResultStatus,
     Tool,
-    ToolContentBlock,
     ToolDefinition,
-    ToolResult,
+    ToolReturn,
     json_schema_input,
 )
-from praxis.tools.builtins.results import PENDING_TOOL_CALL_ID
 
 _DEFAULT_LIMIT: Final = 4
 _MAX_LIMIT: Final = 8
@@ -108,26 +106,13 @@ def _entries(state: Mapping[str, JsonValue]) -> list[dict[str, JsonValue]]:
     return [entry for entry in projected if entry is not None]
 
 
-def _result(payload: Mapping[str, JsonValue]) -> ToolResult:
+def _result(payload: Mapping[str, JsonValue]) -> ToolReturn:
     text = json.dumps(payload, ensure_ascii=False)
-    return ToolResult(
-        tool_call_id=PENDING_TOOL_CALL_ID,
-        tool_name="read_memory",
-        content=(ToolContentBlock(type="text", data={"text": text}),),
-        status=ResultStatus.OK,
-    )
+    return ToolReturn(output=text)
 
 
-def _error(code: str, message: str) -> ToolResult:
-    return ToolResult(
-        tool_call_id=PENDING_TOOL_CALL_ID,
-        tool_name="read_memory",
-        content=(ToolContentBlock(type="text", data={"text": f"{code}: {message}"}),),
-        status=ResultStatus.ERROR,
-        is_error=True,
-        error_code=code,
-        error_message=message,
-    )
+def _error(code: str, message: str) -> ToolReturn:
+    return ToolReturn(error=ToolError(code, message))
 
 
 def create_read_memory_tool(
@@ -141,9 +126,7 @@ def create_read_memory_tool(
     """
     validate_input = json_schema_input(_SCHEMA)
 
-    async def run(
-        arguments: Mapping[str, JsonValue], exec_ctx: ToolExecContext
-    ) -> ToolResult:
+    async def run(arguments: Mapping[str, JsonValue], exec_ctx: ToolExecContext) -> ToolReturn:
         args = validate_input(arguments)
         try:
             state = state_provider()

@@ -41,17 +41,17 @@ def dispatch_results(items: Sequence[Item]) -> Iterator[tuple[Item, Item, Mappin
     effective = {seq for seq, _ in history.results.values()}
     dispatched: dict[str, Item] = {}
     for item in items:
-        if item.kind == ItemKind.TOOL_CALL and item.payload.get("source") == ToolSource.BUILTIN.value:
+        if item.kind == ItemKind.TOOL_DISPATCH and item.payload.get("source") == ToolSource.BUILTIN.value:
             dispatched[item.item_id] = item
         elif item.kind == ItemKind.TOOL_RESULT:
-            if (item.seq in history.owners or item.payload.get("window_seq") is not None) and item.seq not in effective:
+            if item.seq not in effective:
                 continue
-            dispatch_id = item.payload.get("dispatch_item_id")
+            dispatch_id = item.payload.get("dispatch_id")
             dispatch = dispatched.get(dispatch_id) if isinstance(dispatch_id, str) else None
-            metadata = item.payload.get("metadata")
+            metadata = item.payload.get("evidence")
             if dispatch is None or not isinstance(metadata, Mapping) or item.turn_id != dispatch.turn_id:
                 continue
-            keys = ("call_id", "tool_name", "window_seq")
+            keys = ("call_id", "name", "declaration_seq")
             if any(item.payload.get(key) != dispatch.payload.get(key) for key in keys):
                 continue
             yield dispatch, item, metadata
@@ -88,20 +88,23 @@ def review_coverage(items: Sequence[Item]) -> Literal["exact", "partial", "unkno
         session: item for item in items if item.kind == ItemKind.WORKSPACE_BUNDLE
         and isinstance(session := item.payload.get("session_id"), str)
     }
-    started = {i.payload.get("dispatch_item_id") for i in items if i.kind == ItemKind.WRITE_STARTED
-               and isinstance(i.payload.get("dispatch_item_id"), str)}
+    started = {
+        i.payload.get("dispatch_id")
+        for i in items
+        if i.kind == ItemKind.WRITE_STARTED and isinstance(i.payload.get("dispatch_id"), str)
+    }
     has_evidence = False
     for dispatch, result, metadata in dispatch_results(items):
-        if dispatch.payload.get("tool_name") == "bash":
+        if dispatch.payload.get("name") == "bash":
             if _empty_command_bundle(dispatch, result, metadata, receipts.get("cmd_" + dispatch.item_id)):
                 covered.add(dispatch.item_id)
             continue
-        if dispatch.payload.get("tool_name") not in _FILE_MUTATORS:
+        if dispatch.payload.get("name") not in _FILE_MUTATORS:
             continue
         raw = metadata.get("file_changes")
         edits = tuple(file_changes(metadata))
         has_evidence |= bool(edits)
-        if dispatch.payload.get("tool_name") in (APPLY_BUNDLE_TOOL, "integrate_child_workspace"):
+        if dispatch.payload.get("name") in (APPLY_BUNDLE_TOOL, "integrate_child_workspace"):
             # Links have no regular-file evidence. Never silently drop a
             # member of a mixed selection from the proposed Git tree.
             applied = metadata.get("applied", ())
@@ -114,15 +117,15 @@ def review_coverage(items: Sequence[Item]) -> Literal["exact", "partial", "unkno
         ):
             covered.add(dispatch.item_id)
     for item in reversed(items):
-        if item.kind == ItemKind.TOOL_CALL and item.item_id in covered:
+        if item.kind == ItemKind.TOOL_DISPATCH and item.item_id in covered:
             # Conditional retries supersede only dispatches that never began writing.
-            prior = item.payload.get("retry_of") if item.payload.get("tool_name") in _FILE_MUTATORS else None
+            prior = item.payload.get("retry_of") if item.payload.get("name") in _FILE_MUTATORS else None
             if isinstance(prior, str) and prior not in started:
                 covered.add(prior)
             continue
-        if item.kind != ItemKind.TOOL_CALL:
+        if item.kind != ItemKind.TOOL_DISPATCH:
             continue
-        if item.payload.get("source") == ToolSource.BUILTIN and item.payload.get("tool_name") == COMMIT_CHANGES_TOOL:
+        if item.payload.get("source") == ToolSource.BUILTIN and item.payload.get("name") == COMMIT_CHANGES_TOOL:
             # The managed Git operation changes a ref, never the source files or index.
             continue
         effects = item.payload.get("effects")
@@ -140,12 +143,12 @@ def workspace_preimages(items: Sequence[Item]) -> dict[str, FileImage]:
     """Fold observations from actual built-in dispatches in the active turn."""
     values: dict[str, FileImage] = {}
     for dispatch, result, metadata in dispatch_results(items):
-        if dispatch.payload.get("tool_name") == "read" and result.payload.get("status") == ResultStatus.OK:
+        if dispatch.payload.get("name") == "read" and result.payload.get("status") == ResultStatus.OK:
             evidence = metadata.get("file_preimage")
             if isinstance(evidence, Mapping) and isinstance(path := evidence.get("path"), str):
                 if (image := file_image(evidence)) is not None:
                     values[path] = image
-        if dispatch.payload.get("tool_name") in _FILE_MUTATORS:
+        if dispatch.payload.get("name") in _FILE_MUTATORS:
             for path, _before, after in file_changes(metadata):
                 if after is None:
                     values.pop(path, None)
@@ -165,7 +168,7 @@ def attributed_file_edits(
 ) -> dict[str, tuple[Item, FileImage | None, FileImage | None]]:
     changes: dict[str, tuple[Item, FileImage | None, FileImage | None]] = {}
     for dispatch, _result, metadata in dispatch_results(items):
-        if dispatch.payload.get("tool_name") not in _FILE_MUTATORS:
+        if dispatch.payload.get("name") not in _FILE_MUTATORS:
             continue
         for path, before, after in file_changes(metadata):
             try:
@@ -204,7 +207,7 @@ class DeliveryJournal:
         """Authorize a publication draft only for this thread's latest recorded delivery of the branch."""
         for dispatch, result, facts in reversed(tuple(dispatch_results(self.store.read_items(self.thread_id)))):
             if (
-                dispatch.payload.get("tool_name") == COMMIT_CHANGES_TOOL
+                dispatch.payload.get("name") == COMMIT_CHANGES_TOOL
                 and result.payload.get("status") == ResultStatus.OK
                 and facts.get("workspace") == str(self.workspace)
                 and facts.get("target_ref") == f"refs/heads/{branch}"
@@ -242,7 +245,7 @@ class DeliveryJournal:
         owned_tip = None
         for dispatch, result, facts in dispatch_results(self.store.read_items(self.thread_id)):
             if (
-                dispatch.payload.get("tool_name") == COMMIT_CHANGES_TOOL
+                dispatch.payload.get("name") == COMMIT_CHANGES_TOOL
                 and result.payload.get("status") == ResultStatus.OK
                 and facts.get("workspace") == str(self.workspace)
                 and facts.get("target_ref") == f"refs/heads/{branch}"
@@ -294,10 +297,20 @@ class DeliveryJournal:
         candidate = self._candidate(source, branch, message)
 
         def record(intent: DeliveryCommitIntent) -> None:
-            self.store.append_items(self.thread_id, turn_id, [ItemEntry(ItemKind.DELIVERY_COMMIT_INTENT, {
-                "workspace": str(self.workspace), "dispatch_item_id": dispatch_id,
-                "intent": cast("JsonValue", asdict(intent)),
-            })])
+            self.store.append_items(
+                self.thread_id,
+                turn_id,
+                [
+                    ItemEntry(
+                        ItemKind.DELIVERY_COMMIT_INTENT,
+                        {
+                            "workspace": str(self.workspace),
+                            "dispatch_id": dispatch_id,
+                            "intent": cast("JsonValue", asdict(intent)),
+                        },
+                    )
+                ],
+            )
 
         return self.adapter.commit(descriptor, candidate, preview_id, record_intent=record)
 
@@ -322,9 +335,10 @@ class DeliveryJournal:
         ref = f"refs/heads/{branch}"
         for dispatch, item, facts in reversed(tuple(dispatch_results(self.store.read_items(self.thread_id)))):
             if (
-                dispatch.payload.get("tool_name") != COMMIT_CHANGES_TOOL
+                dispatch.payload.get("name") != COMMIT_CHANGES_TOOL
                 or item.payload.get("status") != ResultStatus.OK
-                or facts.get("workspace") != str(self.workspace) or facts.get("target_ref") != ref
+                or facts.get("workspace") != str(self.workspace)
+                or facts.get("target_ref") != ref
             ):
                 continue
             try:
@@ -336,10 +350,14 @@ class DeliveryJournal:
                     return None
                 preview = result.intent.preview
                 if (
-                    preview.source_turn_id != source_turn_id or preview.target_ref != ref
+                    preview.source_turn_id != source_turn_id
+                    or preview.target_ref != ref
                     or facts.get("preview_id") != preview.preview_id
-                    or dispatch.payload.get("arguments") != {
-                        "preview_id": preview.preview_id, "branch_name": branch, "message": preview.message,
+                    or dispatch.payload.get("input")
+                    != {
+                        "preview_id": preview.preview_id,
+                        "branch_name": branch,
+                        "message": preview.message,
                     }
                 ):
                     return None
@@ -360,8 +378,9 @@ class DeliveryJournal:
     def recover(self, dispatch_id: str) -> DeliveryCommitResult | None:
         for item in reversed(self.store.read_items(self.thread_id)):
             if (
-                item.kind == ItemKind.DELIVERY_COMMIT_INTENT and item.payload.get("workspace") == str(self.workspace)
-                and item.payload.get("dispatch_item_id") == dispatch_id
+                item.kind == ItemKind.DELIVERY_COMMIT_INTENT
+                and item.payload.get("workspace") == str(self.workspace)
+                and item.payload.get("dispatch_id") == dispatch_id
             ):
                 intent = _read_intent(item.payload.get("intent"))
                 return self.adapter.reconcile(intent) if intent is not None else None

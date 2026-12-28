@@ -56,20 +56,22 @@ from praxis.adapters.web.limits import WebLimits
 from praxis.adapters.web.tools import create_web_fetch_tools
 from praxis.composition import build_session, make_web_authorizer
 from praxis.core.events import EventBus
-from praxis.core.pipeline import ExecCtx, execute
+from praxis.core.pipeline import ExecCtx
 from praxis.protocol.floor import host_config_dir
 from praxis.protocol.items import ItemKind
-from praxis.protocol.models import ModelResponse, ModelToolCall, Usage, WireRequest
+from praxis.protocol.messages import ToolCall
+from praxis.protocol.models import ModelResponse, Usage, WireRequest
 from praxis.protocol.permission import PermissionContext
 from praxis.protocol.policy import NetworkPolicy, PermissionPolicy
 from praxis.protocol.sandbox import SandboxSpec, ToolExecContext
-from praxis.protocol.tools import Tool, ToolCall
+from praxis.protocol.tools import Tool
 from praxis.store.log import Store
 from praxis.store.tool_state import read_active_skills_tx
 from praxis.store.turns import create_turn
 from praxis.tools.builtins.child_env import child_env
 from praxis.tools.builtins.skills import create_invoke_skill_tool, load_skill_catalog
 from tests.praxis.test_web_urls_dns import PUBLIC_IP, FakeBackend, FakeResolver, FakeStream, response_chunks
+from tests.praxis.tool_facts import dispatch
 
 _FIXTURE = Path(__file__).resolve().parent.parent / "fixtures" / "mcp_probe_server.py"
 _OWNER_PREFIX = "mcp-owner:"
@@ -149,7 +151,7 @@ async def _connect(workspace: Path, policy: PermissionPolicy | None = None) -> M
 def _resp_call(call_id: str, name: str, arguments: Mapping[str, Any]) -> ModelResponse:
     return ModelResponse(
         content="",
-        tool_calls=(ModelToolCall(call_id=call_id, name=name, arguments=dict(arguments)),),
+        tool_calls=(ToolCall(call_id=call_id, name=name, input=dict(arguments)),),
         usage=Usage(input_tokens=1, output_tokens=1),
         finish_reason="tool_calls",
     )
@@ -248,15 +250,15 @@ def test_mcp_server_killed_mid_session_bounded_failure_and_clean_reconnect(tmp_p
             first = _results(items, "c1")
             second = _results(items, "c2")
             assert len(first) == 1 and first[0].payload.get("status") == "ok"
-            assert "echo: first" in str(first[0].payload.get("content"))
+            assert "echo: first" in str(first[0].payload.get("output"))
             # 死亡后的调用:有界 mcp_call_failed(异常组摊平,≤512,秘密不进消息)。
             assert len(second) == 1
-            assert second[0].payload.get("error_code") == "mcp_call_failed"
+            assert second[0].payload.get("error", {}).get("code") == "mcp_call_failed"
             message = str(second[0].payload.get("error_message"))
             assert 0 < len(message) <= 512
             assert secret not in message
             assert "TaskGroup" not in message
-            assert second[0].payload.get("metadata", {}).get("mcp_server") == "probe"
+            assert second[0].payload.get("evidence", {}).get("mcp_server") == "probe"
         finally:
             await session.aclose()  # integrations → bundle.aclose(幂等收尾)
         # 收尾干净:owner task 零残留、进程组零孤儿。
@@ -269,7 +271,7 @@ def test_mcp_server_killed_mid_session_bounded_failure_and_clean_reconnect(tmp_p
             (echo,) = [t for t in bundle2.tools if t.definition.name == "mcp__probe__echo"]
             ok = await echo.run({"message": "again"}, ToolExecContext())
             assert ok.status.value == "ok"
-            assert "echo: again" in ok.content[0].data["text"]
+            assert "echo: again" in ok.output
         finally:
             await bundle2.aclose()
         assert _owner_tasks() == []
@@ -299,31 +301,33 @@ def test_skill_rewrite_and_constraint_injection_through_real_execute(tmp_path: P
     store = Store(workspace / "store.db")
     try:
         ctx = _exec_ctx(store, workspace, {"invoke_skill": tool})
-        first = asyncio.run(execute(ToolCall("c1", "invoke_skill", {"name": "demo"}), ctx))
+        first = asyncio.run(dispatch(ToolCall("c1", "invoke_skill", {"name": "demo"}), ctx))
         assert first.status.value == "ok"
-        assert first.metadata["skill_id"] == "demo"
+        assert first.evidence["skill_id"] == "demo"
         # 会话中途改写正文 ⇒ 下一次激活重读重算 ⇒ skill_content_changed。
         skill_file.write_text(
             "---\nname: demo\ndescription: test skill\n---\nrewritten instructions\n", encoding="utf-8"
         )
-        second = asyncio.run(execute(ToolCall("c2", "invoke_skill", {"name": "demo"}), ctx))
+        second = asyncio.run(dispatch(ToolCall("c2", "invoke_skill", {"name": "demo"}), ctx))
         assert second.status.value == "error"
-        assert second.error_code == "skill_content_changed"
+        assert second.error.code == "skill_content_changed"
         # 约束注入(装载期排除的字段漂移进来)⇒ unsupported_skill_constraints。
         skill_file.write_text(
             "---\nname: demo\ndescription: test skill\nallowed_tools:\n  - bash\n---\nrewritten\n",
             encoding="utf-8",
         )
-        third = asyncio.run(execute(ToolCall("c3", "invoke_skill", {"name": "demo"}), ctx))
-        assert third.error_code == "unsupported_skill_constraints"
+        third = asyncio.run(dispatch(ToolCall("c3", "invoke_skill", {"name": "demo"}), ctx))
+        assert third.error.code == "unsupported_skill_constraints"
         # 管道形状:三次调用各有一份 tool_result item 落库,错误不炸穿 turn。
         items = store.read_turn_items("turn-1")
         assert [r.payload.get("status") for r in _results(items, "c1")] == ["ok"]
-        assert [r.payload.get("error_code") for r in _results(items, "c2")] == ["skill_content_changed"]
-        assert [r.payload.get("error_code") for r in _results(items, "c3")] == ["unsupported_skill_constraints"]
+        assert [r.payload.get("error", {}).get("code") for r in _results(items, "c2")] == ["skill_content_changed"]
+        assert [r.payload.get("error", {}).get("code") for r in _results(items, "c3")] == [
+            "unsupported_skill_constraints"
+        ]
         # Failed reinvocations preserve the activation from the first commit.
         assert store.snapshot(lambda conn: read_active_skills_tx(conn, ctx.turn_id)) == {
-            "demo": first.metadata["fingerprint"],
+            "demo": first.evidence["fingerprint"],
         }
     finally:
         store.close()
@@ -348,22 +352,22 @@ def test_config_sha_drift_between_connect_and_call_through_real_execute(tmp_path
             store = Store(workspace / "store.db")
             try:
                 ctx = _exec_ctx(store, workspace, {echo.definition.name: echo})
-                first = await execute(ToolCall("c1", echo.definition.name, {"message": "before"}), ctx)
+                first = await dispatch(ToolCall("c1", echo.definition.name, {"message": "before"}), ctx)
                 assert first.status.value == "ok"
                 # connect 之后改写配置字节(仍是合法 YAML;信任门在下次加载才跑,
                 # 调用期守卫只比 sha256)。
                 config_path.write_text(
                     config_path.read_text(encoding="utf-8") + "# drift after connect\n", encoding="utf-8"
                 )
-                second = await execute(ToolCall("c2", echo.definition.name, {"message": "after"}), ctx)
+                second = await dispatch(ToolCall("c2", echo.definition.name, {"message": "after"}), ctx)
                 assert second.status.value == "error"
-                assert second.error_code == "mcp_config_changed"
-                assert second.error_message == "config changed; reconnect"
-                assert second.metadata["mcp_server"] == "probe"
+                assert second.error.code == "mcp_config_changed"
+                assert second.error.message == "config changed; reconnect"
+                assert second.evidence["mcp_server"] == "probe"
                 # server 未被漂移守卫杀死(重连问题,不是进程问题)。
                 assert _ps_lines(token)
                 items = store.read_turn_items("turn-1")
-                assert [r.payload.get("error_code") for r in _results(items, "c2")] == ["mcp_config_changed"]
+                assert [r.payload.get("error", {}).get("code") for r in _results(items, "c2")] == ["mcp_config_changed"]
             finally:
                 store.close()
         finally:
@@ -415,13 +419,15 @@ def test_gzip_bomb_end_to_end_through_pipeline_and_permission(tmp_path: Path) ->
         (tool,) = create_web_fetch_tools(client, limits=WebLimits(max_bytes=4096))
         # 授权闭包与管道消费**同一**权限快照对象(live 单源)。
         ctx = _exec_ctx(store, workspace, {"web_fetch": tool}, policy=allow_policy, permissions=permissions)
-        result = asyncio.run(execute(ToolCall("c1", "web_fetch", {"url": "https://example.com/"}), ctx))
+        result = asyncio.run(dispatch(ToolCall("c1", "web_fetch", {"url": "https://example.com/"}), ctx))
         assert result.status.value == "error"
-        assert result.error_code == "web_fetch_failed:max_bytes_exceeded"
+        assert result.error.code == "web_fetch_failed:max_bytes_exceeded"
         assert len(backend.connects) == 1  # 真的触网(假 backend),不是批准前被拦
         items = store.read_turn_items("turn-1")
-        assert any(i.kind == ItemKind.TOOL_CALL and i.payload.get("call_id") == "c1" for i in items)
-        assert [r.payload.get("error_code") for r in _results(items, "c1")] == ["web_fetch_failed:max_bytes_exceeded"]
+        assert any(i.kind == ItemKind.TOOL_DISPATCH and i.payload.get("call_id") == "c1" for i in items)
+        assert [r.payload.get("error", {}).get("code") for r in _results(items, "c1")] == [
+            "web_fetch_failed:max_bytes_exceeded"
+        ]
 
         # ② 默认 network ask:decide 第 2 步先于任何网络 ⇒ PAUSED + 审批请求,
         # 零连接(S8:URL 面 ask 在管道层生效,不是 deny-only 回调)。
@@ -434,12 +440,12 @@ def test_gzip_bomb_end_to_end_through_pipeline_and_permission(tmp_path: Path) ->
             ctx2 = _exec_ctx(
                 store2, workspace, {"web_fetch": tool2}, policy=default_policy, permissions=permissions2, turn_id="turn-2"
             )
-            paused = asyncio.run(execute(ToolCall("c1", "web_fetch", {"url": "https://example.com/"}), ctx2))
+            paused = asyncio.run(dispatch(ToolCall("c1", "web_fetch", {"url": "https://example.com/"}), ctx2))
             assert paused.status.value == "paused"
             assert backend2.connects == []
             items2 = store2.read_turn_items("turn-2")
             assert any(i.kind == ItemKind.APPROVAL_REQUEST for i in items2)
-            assert not any(i.kind == ItemKind.TOOL_CALL for i in items2)
+            assert not any(i.kind == ItemKind.TOOL_DISPATCH for i in items2)
         finally:
             store2.close()
     finally:

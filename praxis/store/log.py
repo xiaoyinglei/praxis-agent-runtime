@@ -35,9 +35,10 @@ from praxis.atomic_fs import rename_noreplace
 from praxis.protocol.agents import CHILD_ASSEMBLY_KEY, ROOT_WORKSPACE_KEY
 from praxis.protocol.items import Item, ItemKind
 from praxis.protocol.json import JsonValue, freeze_json, thaw_json
-from praxis.protocol.tools import ToolCall
+from praxis.protocol.tools import BoundCall
 from praxis.store.budget import BUDGET_INPUT_KINDS, BUDGET_INPUT_KINDS_SQL
 from praxis.store.budget_projection import advance_budget_tx
+from praxis.store.tool_records import DETAIL_SQL, RESULT_NAME_SQL, record_payload
 from praxis.store.tool_state import (
     TOOL_STATE_KINDS,
     ToolState,
@@ -68,6 +69,10 @@ CHILD_ALLOCATION_TURN_SQL = "CASE WHEN json_valid(payload) THEN json_extract(pay
 MODEL_BUDGET_CLAIM_SQL = "CASE WHEN json_valid(payload) THEN json_extract(payload, '$.claim_id') END"
 
 _SCHEMA_SQL = f"""
+CREATE TABLE IF NOT EXISTS tool_runtime(item_id TEXT PRIMARY KEY, body TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS tool_runtime_claim ON tool_runtime(json_extract(body,'$.claim_id'))
+  WHERE json_extract(body,'$.claim_id') IS NOT NULL;
+CREATE TABLE IF NOT EXISTS tool_snapshots(version TEXT PRIMARY KEY, body TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS threads(thread_id TEXT PRIMARY KEY, created_at REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS turns(turn_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL,
   status TEXT NOT NULL, created_at REAL NOT NULL, updated_at REAL NOT NULL, binding TEXT NOT NULL);
@@ -80,9 +85,6 @@ CREATE TABLE IF NOT EXISTS compacted_receipts(
 CREATE INDEX IF NOT EXISTS items_turn ON items(turn_id, seq);
 CREATE INDEX IF NOT EXISTS items_turn_kind ON items(turn_id, kind, seq);
 CREATE INDEX IF NOT EXISTS items_thread_kind ON items(thread_id, kind, seq);
-CREATE INDEX IF NOT EXISTS items_turn_plan ON items(turn_id, seq)
-  WHERE kind = 'tool_result' AND json_valid(payload) AND json_extract(payload, '$.tool_name') = 'update_plan'
-  AND json_extract(payload, '$.status') = 'ok' AND json_extract(payload, '$.is_error') IS NOT 1;
 CREATE INDEX IF NOT EXISTS turns_thread_status ON turns(thread_id, status);
 CREATE INDEX IF NOT EXISTS turns_running_order ON turns(created_at, turn_id) WHERE status = 'running';
 CREATE INDEX IF NOT EXISTS turns_thread_workspace ON turns(thread_id, {TURN_WORKSPACE_SQL});
@@ -220,7 +222,9 @@ CREATE INDEX IF NOT EXISTS budget_unclaimed_by_claim
   ON budget_projection_unclaimed_usage(thread_id, turn_id, claim_id) WHERE claim_id IS NOT NULL;
 """ + APPROVAL_STATE_SQL
 
-ITEM_COLUMNS = "item_id, thread_id, turn_id, seq, kind, payload, created_at"
+ITEM_COLUMNS = (
+    f"item_id, thread_id, turn_id, seq, kind, payload, created_at, {RESULT_NAME_SQL} AS declared_name, {DETAIL_SQL}"
+)
 
 _Work = tuple[Callable[[sqlite3.Connection], Any], Future[Any]]
 
@@ -242,24 +246,38 @@ class AppendedItem:
 
 
 def item_from_row(row: sqlite3.Row) -> Item:
-    payload = freeze_json(json.loads(row["payload"]), path="$")
+    raw = json.loads(row["payload"])
+    kind = row["kind"]
+    if isinstance(raw, dict):
+        if "runtime" in row.keys() and row["runtime"]:
+            raw = {**json.loads(row["runtime"]), **raw}
+        if "declared_name" in row.keys() and row["declared_name"]:
+            raw["name"] = row["declared_name"]
+        if "cache_reported" in raw and isinstance(raw.get("usage"), dict):
+            raw["usage"]["cache_reported"] = raw.pop("cache_reported")
+    payload = freeze_json(raw, path="$")
     return Item(
         item_id=row["item_id"],
         thread_id=row["thread_id"],
         turn_id=row["turn_id"],
         seq=row["seq"],
-        kind=row["kind"],
+        kind=kind,
         payload=cast("Mapping[str, JsonValue]", payload),
         created_at=row["created_at"],
     )
 
 
-def tool_state_tx(conn: sqlite3.Connection, turn_id: str, thread_id: str, call: ToolCall) -> ToolState:
+def tool_state_tx(conn: sqlite3.Connection, turn_id: str, thread_id: str, call: BoundCall) -> ToolState:
     return read_tool_state_tx(conn, turn_id, thread_id, call, item_from_row)
 
 
 def tool_pending_requests_tx(
-    conn: sqlite3.Connection, turn_id: str, thread_id: str, call: ToolCall, digest: str, revision: str,
+    conn: sqlite3.Connection,
+    turn_id: str,
+    thread_id: str,
+    call: BoundCall,
+    digest: str,
+    revision: str,
 ) -> tuple[Item, ...]:
     return read_tool_pending_requests_tx(conn, turn_id, thread_id, call, digest, revision, item_from_row)
 
@@ -275,9 +293,16 @@ def read_turn_items_tx(conn: sqlite3.Connection, turn_id: str) -> list[Item]:
 
 
 def read_thread_items_tx(
-    conn: sqlite3.Connection, thread_id: str, *, after_seq: int = 0, limit: int | None = None,
-    kinds: Sequence[ItemKind] = (), before_seq: int | None = None, turn_id: str | None = None,
+    conn: sqlite3.Connection,
+    thread_id: str,
+    *,
+    after_seq: int = 0,
+    limit: int | None = None,
+    kinds: Sequence[ItemKind] = (),
+    before_seq: int | None = None,
+    turn_id: str | None = None,
     newest_first: bool = False,
+    public_results_only: bool = False,
 ) -> list[Item]:
     sql = f"SELECT {ITEM_COLUMNS} FROM items WHERE thread_id = ? AND seq > ?"
     params: list[Any] = [thread_id, after_seq]
@@ -290,6 +315,13 @@ def read_thread_items_tx(
     if kinds:
         sql += " AND kind IN (" + ", ".join("?" for _ in kinds) + ")"
         params.extend(kinds)
+    if public_results_only:
+        # A page can start between a program request and its receipt. Resolve
+        # ownership before pagination so no child receipt crosses that boundary.
+        sql += """ AND (kind <> 'tool_result' OR EXISTS (
+            SELECT 1 FROM items d WHERE d.thread_id = items.thread_id
+              AND d.turn_id = items.turn_id AND d.seq = items.payload ->> '$.declaration_seq'
+              AND d.kind IN ('model_response', 'operator_request')))"""
     sql += " ORDER BY seq DESC" if newest_first else " ORDER BY seq"
     if limit is not None:
         sql += " LIMIT ?"
@@ -339,8 +371,9 @@ def turn_has_item_tx(conn: sqlite3.Connection, turn_id: str, kind: ItemKind) -> 
 def latest_turn_plan_item_tx(conn: sqlite3.Connection, turn_id: str) -> Item | None:
     row = conn.execute(
         f"SELECT {ITEM_COLUMNS} FROM items WHERE turn_id = ? AND kind = 'tool_result' AND json_valid(payload) "
-        "AND json_extract(payload, '$.tool_name') = 'update_plan' AND json_extract(payload, '$.status') = 'ok' "
-        "AND json_extract(payload, '$.is_error') IS NOT 1 ORDER BY seq DESC LIMIT 1", (turn_id,),
+        "AND declared_name = 'update_plan' AND json_extract(payload, '$.status') = 'ok' "
+        "ORDER BY seq DESC LIMIT 1",
+        (turn_id,),
     ).fetchone()
     return item_from_row(row) if row is not None else None
 
@@ -366,10 +399,20 @@ def read_model_settlement_tx(
     conn: sqlite3.Connection, turn_id: str, claim_id: str,
 ) -> list[AppendedItem]:
     rows = conn.execute(
-        "SELECT item_id, seq, kind FROM items WHERE turn_id = ? AND kind IN (?, ?, ?, ?)"
-        f" AND {MODEL_BUDGET_CLAIM_SQL} = ? ORDER BY seq",
-        (turn_id, ItemKind.MODEL_RESPONSE, ItemKind.SUMMARY, ItemKind.COMPACTION_BOUNDARY,
-         ItemKind.MODEL_BUDGET_SETTLED, claim_id),
+        "SELECT item_id, seq, kind FROM items WHERE turn_id = ? AND kind IN (?, ?, ?)"
+        f" AND {MODEL_BUDGET_CLAIM_SQL} = ?"
+        " UNION ALL SELECT i.item_id, i.seq, i.kind FROM tool_runtime r JOIN items i ON i.item_id=r.item_id"
+        " WHERE json_extract(r.body,'$.claim_id')=? AND i.turn_id=? AND i.kind=? ORDER BY seq",
+        (
+            turn_id,
+            ItemKind.SUMMARY,
+            ItemKind.COMPACTION_BOUNDARY,
+            ItemKind.MODEL_BUDGET_SETTLED,
+            claim_id,
+            claim_id,
+            turn_id,
+            ItemKind.MODEL_RESPONSE,
+        ),
     ).fetchall()
     if not any(row["kind"] == ItemKind.MODEL_BUDGET_SETTLED for row in rows):
         return []
@@ -420,10 +463,13 @@ def append_items_tx(
     budget_facts: list[Item] = []
     for i, entry in enumerate(entries, start=1):
         item_id = uuid.uuid4().hex
-        payload_text = json.dumps(thaw_json(entry.payload), sort_keys=True)
+        raw = cast("dict[str, Any]", thaw_json(entry.payload))
+        kind = entry.kind
+        raw = record_payload(conn, item_id, kind, raw)
+        payload_text = json.dumps(raw, sort_keys=True)
         conn.execute(
             "INSERT INTO items VALUES (?,?,?,?,?,?,?)",
-            (item_id, thread_id, turn_id, base + i, entry.kind, payload_text, now),
+            (item_id, thread_id, turn_id, base + i, kind, payload_text, now),
         )
         if entry.kind == ItemKind.SUMMARY:
             receipts = entry.payload.get("receipt_seqs")
@@ -462,18 +508,17 @@ def read_committed_command_result(
             conn.row_factory = sqlite3.Row
             row = conn.execute(
                 """
-                SELECT result.* FROM items AS dispatch
+                SELECT result.*, 'bash' AS declared_name FROM items AS dispatch
                 JOIN items AS result
                   ON result.thread_id = dispatch.thread_id
                   AND result.turn_id = dispatch.turn_id
                   AND result.seq > dispatch.seq
                   AND result.kind = 'tool_result'
-                WHERE dispatch.item_id = ? AND dispatch.kind = 'tool_call'
-                  AND json_extract(dispatch.payload, '$.tool_name') = 'bash'
-                  AND json_extract(result.payload, '$.tool_name') = 'bash'
-                  AND json_extract(result.payload, '$.dispatch_item_id') = dispatch.item_id
-                  AND json_extract(result.payload, '$.call_id') = json_extract(dispatch.payload, '$.call_id')
-                  AND json_extract(result.payload, '$.window_seq') IS json_extract(dispatch.payload, '$.window_seq')
+                WHERE dispatch.item_id = ? AND dispatch.kind = 'tool_dispatch'
+                  AND dispatch.payload ->> '$.name' = 'bash'
+                  AND result.payload ->> '$.dispatch_id' = dispatch.item_id
+                  AND result.payload ->> '$.call_id' = dispatch.payload ->> '$.call_id'
+                  AND result.payload ->> '$.declaration_seq' IS dispatch.payload ->> '$.declaration_seq'
                 ORDER BY result.seq DESC LIMIT 1
                 """,
                 (dispatch_item_id,),

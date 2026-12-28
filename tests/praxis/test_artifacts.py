@@ -18,9 +18,10 @@ from typing import Any, cast
 import pytest
 
 from praxis.core.events import EventBus
-from praxis.core.pipeline import ExecCtx, execute
+from praxis.core.pipeline import ExecCtx
 from praxis.protocol.items import Item
 from praxis.protocol.json import thaw_json
+from praxis.protocol.messages import ToolCall
 from praxis.protocol.permission import PermissionContext
 from praxis.protocol.policy import PermissionPolicy
 from praxis.protocol.sandbox import ToolExecContext
@@ -30,11 +31,9 @@ from praxis.protocol.tools import (
     ResolvedUse,
     ResultStatus,
     Tool,
-    ToolCall,
-    ToolContentBlock,
     ToolDefinition,
     ToolEffect,
-    ToolResult,
+    ToolReturn,
     json_schema_input,
 )
 from praxis.store.artifacts import ArtifactIntegrityError, ArtifactStore
@@ -42,6 +41,7 @@ from praxis.store.log import Store
 from praxis.store.turns import create_turn
 from praxis.tools.builtins.artifacts_tool import create_read_artifact_tool
 from praxis.tools.builtins.filesystem import create_read_tool
+from tests.praxis.tool_facts import dispatch
 
 DIGEST_A = "a" * 64
 
@@ -76,13 +76,8 @@ def _text_tool(text: str, max_bytes: int) -> Tool:
     schema: dict[str, Any] = {"type": "object", "properties": {}, "additionalProperties": False}
     validate = json_schema_input(schema)
 
-    async def run(arguments: dict, exec_ctx: ToolExecContext) -> ToolResult:
-        return ToolResult(
-            tool_call_id="pending",
-            tool_name="big",
-            content=(ToolContentBlock(type="text", data={"text": text}),),
-            status=ResultStatus.OK,
-        )
+    async def run(arguments: dict, exec_ctx: ToolExecContext) -> ToolReturn:
+        return ToolReturn(output=text)
 
     return Tool(
         definition=ToolDefinition(name="big", description="big output toy", input_schema=schema),
@@ -225,12 +220,12 @@ def test_symlinked_shard_and_file_are_ignored(tmp_path: Path) -> None:
 def test_referenced_by_fail_open() -> None:
     other = "b" * 64
     items = [
-        _result_item({"metadata": {"artifact_digest": DIGEST_A}}),
-        _result_item({"metadata": {"artifact_digest": other}}, kind="model_response"),  # 未知 kind
-        _result_item({"metadata": "not-a-mapping"}),
-        _result_item({"metadata": {"artifact_digest": 123}}),
+        _result_item({"evidence": {"artifact_digest": DIGEST_A}}),
+        _result_item({"evidence": {"artifact_digest": other}}, kind="model_response"),  # 未知 kind
+        _result_item({"evidence": "not-a-mapping"}),
+        _result_item({"evidence": {"artifact_digest": 123}}),
         _result_item({}),
-        _result_item({"metadata": None}),
+        _result_item({"evidence": None}),
     ]
     assert ArtifactStore.referenced_by(items) == {DIGEST_A}
 
@@ -241,7 +236,7 @@ def test_gc_preserves_compacted_evidence_and_original_receipt(tmp_path: Path) ->
     index = artifacts.put(f"artifact://{original}".encode())
     unused = artifacts.put(b"unused")
     items = [
-        _result_item({"metadata": {"artifact_digest": original}}),
+        _result_item({"evidence": {"artifact_digest": original}}),
         _result_item({"evidence_artifact": f"artifact://{index}"}, kind="summary"),
     ]
     assert artifacts.gc(ArtifactStore.referenced_by(items), now=time.time() + 7200) == 1
@@ -261,22 +256,22 @@ def test_pipeline_externalizes_oversized_result(store: Store, workspace: Path, t
     full = "z" * 100_000
     ctx = _ctx(store, workspace, {"big": _text_tool(full, 4096)}, artifacts=artifacts)
 
-    result = asyncio.run(execute(ToolCall("c1", "big", {}), ctx))
+    result = asyncio.run(dispatch(ToolCall("c1", "big", {}), ctx))
 
-    assert result.truncated and result.metadata["artifact_bytes"] == 100_000
-    digest = cast("str", result.metadata["artifact_digest"])
+    assert result.evidence["output_truncated"] and result.evidence["artifact_bytes"] == 100_000
+    digest = cast("str", result.evidence["artifact_digest"])
     assert len(digest) == 64
     stored = ctx.store.read_turn_items(ctx.turn_id)[-1]
     assert stored.kind == "tool_result"
     # 1) 摘要进 item;2) 全文在 artifact;3) 全文不进 item(B22 纪律)
-    assert stored.payload["metadata"]["artifact_digest"] == digest
+    assert stored.payload["evidence"]["artifact_digest"] == digest
     assert ArtifactStore(root).get(digest) == full.encode("utf-8")
     assert full not in json.dumps(thaw_json(stored.payload))
     # item 的 content 正是指针 + 头部片段,不是全文
-    assert stored.payload["content"][0]["data"]["text"] == result.text
-    assert len(result.text.encode("utf-8")) < 4096
-    assert f"artifact://{digest}" in result.text
-    assert result.text.startswith("z" * 2048)
+    assert stored.payload["output"] == result.output
+    assert len(result.output.encode("utf-8")) < 4096
+    assert f"artifact://{digest}" in result.output
+    assert result.output.startswith("z" * 2048)
 
 
 def test_externalized_head_never_splits_multibyte(store: Store, workspace: Path, tmp_path: Path) -> None:
@@ -284,11 +279,11 @@ def test_externalized_head_never_splits_multibyte(store: Store, workspace: Path,
     full = "汉字🙂" * 5000  # 每字符组 10 字节;limit=1001 会切在第 100 个字符之后
     ctx = _ctx(store, workspace, {"big": _text_tool(full, 1001)}, artifacts=artifacts)
 
-    result = asyncio.run(execute(ToolCall("c1", "big", {}), ctx))
+    result = asyncio.run(dispatch(ToolCall("c1", "big", {}), ctx))
 
-    digest = cast("str", result.metadata["artifact_digest"])
-    head = result.text.split("\n[full output stored:")[0]
-    assert "�" not in result.text  # 不产出替换字符
+    digest = cast("str", result.evidence["artifact_digest"])
+    head = result.output.split("\n[full output stored:")[0]
+    assert "�" not in result.output  # 不产出替换字符
     assert full.startswith(head)  # 头部是完整字符前缀
     assert artifacts.get(digest) == full.encode("utf-8")
 
@@ -305,14 +300,14 @@ def test_put_oserror_degrades_to_truncation(
     artifacts = ArtifactStore(tmp_path / "artifacts")
     ctx = _ctx(store, workspace, {"big": _text_tool("w" * 10_000, 256)}, artifacts=artifacts)
 
-    result = asyncio.run(execute(ToolCall("c1", "big", {}), ctx))
+    result = asyncio.run(dispatch(ToolCall("c1", "big", {}), ctx))
 
-    assert result.truncated
-    assert result.metadata["artifact_unavailable"] is True
-    assert "artifact_digest" not in result.metadata
-    assert len(result.text.encode("utf-8")) <= 256
+    assert result.evidence["output_truncated"]
+    assert result.evidence["artifact_unavailable"] is True
+    assert "artifact_digest" not in result.evidence
+    assert len(result.output.encode("utf-8")) <= 256
     stored = ctx.store.read_turn_items(ctx.turn_id)[-1]
-    assert stored.payload["metadata"]["artifact_unavailable"] is True
+    assert stored.payload["evidence"]["artifact_unavailable"] is True
 
 
 def test_pipeline_without_artifacts_keeps_byte_truncation(
@@ -321,13 +316,13 @@ def test_pipeline_without_artifacts_keeps_byte_truncation(
     """降级路径:未注入 artifacts(单测/裸管道)→ 旧字节截断语义原样保留。"""
     ctx = _ctx(store, workspace, {"big": _text_tool("x" * 100, 10)}, artifacts=None)
 
-    result = asyncio.run(execute(ToolCall("c1", "big", {}), ctx))
+    result = asyncio.run(dispatch(ToolCall("c1", "big", {}), ctx))
 
-    assert result.truncated and len(result.text.encode("utf-8")) <= 10
-    assert result.metadata.get("artifact_digest") is None
+    assert result.evidence["output_truncated"] and len(result.output.encode("utf-8")) <= 10
+    assert result.evidence.get("artifact_digest") is None
     assert not (tmp_path / "artifacts").exists()  # 没有任何落盘
     stored = ctx.store.read_turn_items(ctx.turn_id)[-1]
-    assert stored.payload["content"][0]["data"]["text"] == "x" * 10
+    assert stored.payload["output"] == "x" * 7 + "…"
 
 
 def test_write_path_does_not_run_gc_or_add_tables(
@@ -348,9 +343,9 @@ def test_write_path_does_not_run_gc_or_add_tables(
     before = tables()
     artifacts = ArtifactStore(tmp_path / "artifacts")
     ctx = _ctx(store, workspace, {"big": _text_tool("q" * 10_000, 128)}, artifacts=artifacts)
-    result = asyncio.run(execute(ToolCall("c1", "big", {}), ctx))
+    result = asyncio.run(dispatch(ToolCall("c1", "big", {}), ctx))
 
-    assert result.truncated
+    assert result.evidence["output_truncated"]
     assert tables() == before  # D10:artifact 不进 SQLite,写路径不新增表
     assert len(list(artifacts.iter_digests())) == 1  # 只有 put 落的那一个文件
 
@@ -367,13 +362,13 @@ def test_read_artifact_pages(tmp_path: Path) -> None:
 
     first = asyncio.run(tool.run({"digest": digest, "offset": 2, "max_bytes": 3}, ToolExecContext()))
     assert first.status is ResultStatus.OK
-    assert first.text == "234"
-    assert first.truncated and first.metadata["next_offset"] == 5
-    assert first.metadata["size_bytes"] == 10
+    assert first.output["text"] == "234"
+    assert first.output["truncated"] and first.evidence["next_offset"] == 5
+    assert first.evidence["size_bytes"] == 10
 
     tail = asyncio.run(tool.run({"digest": digest, "offset": 8}, ToolExecContext()))
-    assert tail.text == "89"
-    assert tail.truncated is False and tail.metadata["next_offset"] is None
+    assert tail.output["text"] == "89"
+    assert tail.output["truncated"] is False and tail.evidence["next_offset"] is None
 
 
 def test_read_artifact_full_page_is_body_not_pointer(
@@ -387,13 +382,11 @@ def test_read_artifact_full_page_is_body_not_pointer(
         store, workspace, {"read_artifact": create_read_artifact_tool(artifacts)}, artifacts=artifacts
     )
 
-    result = asyncio.run(
-        execute(ToolCall("c1", "read_artifact", {"digest": digest, "max_bytes": 196_608}), ctx)
-    )
+    result = asyncio.run(dispatch(ToolCall("c1", "read_artifact", {"digest": digest, "max_bytes": 196_608}), ctx))
 
-    assert result.truncated is False
-    assert "artifact_digest" not in result.metadata  # 未再外部化
-    assert result.text == payload  # 返回的是正文,不是又一张指针
+    assert result.output["truncated"] is False
+    assert "artifact_digest" not in result.evidence  # 未再外部化
+    assert result.output["text"] == payload  # 返回的是正文,不是又一张指针
 
 
 def test_read_artifact_resolve_use_has_artifact_target(tmp_path: Path) -> None:
@@ -409,8 +402,8 @@ def test_read_artifact_resolve_use_has_artifact_target(tmp_path: Path) -> None:
 def test_read_artifact_not_found(tmp_path: Path) -> None:
     tool = create_read_artifact_tool(ArtifactStore(tmp_path))
     r = asyncio.run(tool.run({"digest": DIGEST_A}, ToolExecContext()))
-    assert r.status is ResultStatus.ERROR and r.error_code == "artifact_not_found"
-    assert r.is_error
+    assert r.status is ResultStatus.ERROR and r.error.code == "artifact_not_found"
+    assert r.error is not None
 
 
 def test_read_artifact_integrity_error(tmp_path: Path) -> None:
@@ -419,7 +412,7 @@ def test_read_artifact_integrity_error(tmp_path: Path) -> None:
     (tmp_path / digest[:2] / digest).write_bytes(b"tampered")
     tool = create_read_artifact_tool(a)
     r = asyncio.run(tool.run({"digest": digest}, ToolExecContext()))
-    assert r.status is ResultStatus.ERROR and r.error_code == "artifact_integrity"
+    assert r.status is ResultStatus.ERROR and r.error.code == "artifact_integrity"
 
 
 @pytest.mark.parametrize("bad", ["../etc/passwd", "ABC", "a" * 63, "", "a" * 65, 123])
@@ -430,20 +423,20 @@ def test_read_artifact_rejects_malformed_digest(
     tool = create_read_artifact_tool(ArtifactStore(tmp_path / "artifacts"))
     ctx = _ctx(store, workspace, {"read_artifact": tool})
 
-    result = asyncio.run(execute(ToolCall("c1", "read_artifact", {"digest": cast("Any", bad)}), ctx))
+    result = asyncio.run(dispatch(ToolCall("c1", "read_artifact", {"digest": cast("Any", bad)}), ctx))
 
     assert result.status is ResultStatus.ERROR
-    assert result.error_code == "invalid_input"
-    assert result.is_error
+    assert result.error.code == "invalid_input"
+    assert result.error is not None
     # 直接调用 run(不经管道)同样是结果而不是异常
     direct = asyncio.run(tool.run({"digest": cast("Any", bad)}, ToolExecContext()))
-    assert direct.status is ResultStatus.ERROR and direct.error_code == "invalid_input"
+    assert direct.status is ResultStatus.ERROR and direct.error.code == "invalid_input"
 
 
 def test_read_artifact_missing_digest_is_result_not_exception(tmp_path: Path) -> None:
     tool = create_read_artifact_tool(ArtifactStore(tmp_path))
     r = asyncio.run(tool.run({}, ToolExecContext()))
-    assert r.status is ResultStatus.ERROR and r.error_code == "invalid_input"
+    assert r.status is ResultStatus.ERROR and r.error.code == "invalid_input"
 
 
 def test_composition_registers_read_artifact(workspace: Path) -> None:
@@ -473,8 +466,8 @@ def test_read_artifact_accepts_integral_float_pagination(tmp_path: Path) -> None
     tool = create_read_artifact_tool(artifacts)
     result = asyncio.run(tool.run({"digest": digest, "offset": 2.0, "max_bytes": 2.0}, ToolExecContext()))
     assert result.status is ResultStatus.OK
-    assert result.text == "23"
-    assert type(result.metadata["next_offset"]) is int
+    assert result.output["text"] == "23"
+    assert type(result.evidence["next_offset"]) is int
 
 
 def test_read_artifact_finds_archived_source_with_current_turn(tmp_path: Path) -> None:
@@ -492,8 +485,8 @@ def test_read_artifact_finds_archived_source_with_current_turn(tmp_path: Path) -
 
     assert requests == [("the-turn", "source.txt")]
     assert result.status is ResultStatus.OK
-    assert result.metadata["source_seq"] == 34
-    assert original.decode() == result.content[0].data["text"]
+    assert result.evidence["source_seq"] == 34
+    assert original.decode() == result.output["text"]
 
 
 def test_artifact_byte_cursor_advances_over_multibyte_code_points(tmp_path: Path) -> None:
@@ -504,8 +497,8 @@ def test_artifact_byte_cursor_advances_over_multibyte_code_points(tmp_path: Path
     parts = []
     while offset is not None:
         result = asyncio.run(tool.run({"digest": digest, "offset": offset, "max_bytes": 1}, ToolExecContext()))
-        parts.append(result.text)
-        following = result.metadata["next_offset"]
+        parts.append(result.output["text"])
+        following = result.evidence["next_offset"]
         assert following is None or following > offset
         offset = following
     assert "".join(parts) == "文件A"

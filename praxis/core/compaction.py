@@ -46,7 +46,7 @@ from praxis.protocol.call_history import DeclarationKey, call_history
 from praxis.protocol.channels import ChannelForbiddenError
 from praxis.protocol.delivery import file_changes
 from praxis.protocol.items import Item, ItemKind
-from praxis.protocol.json import JsonValue, thaw_json
+from praxis.protocol.json import JsonValue, canonical_json, thaw_json
 from praxis.protocol.models import (
     ModelAdapter,
     ModelMessage,
@@ -414,12 +414,20 @@ async def maybe_compact(
             # Independent steering remains in the suffix. A changed tool pair or a
             # newer replacement invalidates the source of the generated summary.
             changes = read_thread_items_tx(
-                conn, thread_id, after_seq=through,
-                kinds=(ItemKind.COMPACTION_BOUNDARY, ItemKind.TOOL_CALL, ItemKind.TOOL_RESULT, ItemKind.CANCEL_REQUEST),
+                conn,
+                thread_id,
+                after_seq=through,
+                kinds=(
+                    ItemKind.COMPACTION_BOUNDARY,
+                    ItemKind.TOOL_DISPATCH,
+                    ItemKind.TOOL_RESULT,
+                    ItemKind.CANCEL_REQUEST,
+                ),
             )
             return all(
                 item.kind not in (ItemKind.COMPACTION_BOUNDARY, ItemKind.CANCEL_REQUEST)
-                and type(owner := item.payload.get("window_seq")) is int and owner not in covered
+                and type(owner := item.payload.get("declaration_seq")) is int
+                and owner not in covered
                 for item in changes
             )
 
@@ -575,8 +583,9 @@ async def _summarize(
 def _evidence_records(items: Sequence[Item]) -> list[dict[str, JsonValue]]:
     history = call_history(items)
     declarations: dict[tuple[int, str], dict[str, JsonValue]] = {
-        (item.seq, call.call_id): {"name": call.name, "arguments": call.arguments}
+        (item.seq, call.call_id): {"name": call.name, "input": call.input}
         for item in items
+        if item.kind != ItemKind.PROGRAM_REQUEST
         for call in declared_tool_calls(item) or ()
     }
     records: list[dict[str, JsonValue]] = []
@@ -591,15 +600,21 @@ def _evidence_records(items: Sequence[Item]) -> list[dict[str, JsonValue]]:
         owner = history.owners.get(item.seq)
         if owner is not None:
             record["effective"] = history.results.get(owner, (-1, -1))[0] == item.seq
-            record["window_seq"] = owner[1]
-        window, call_id = record.get("window_seq", item.payload.get("window_seq")), item.payload.get("call_id")
+            record["declaration_seq"] = owner[1]
+        window, call_id = (
+            record.get("declaration_seq", item.payload.get("declaration_seq")),
+            item.payload.get("call_id"),
+        )
         if type(window) is int and isinstance(call_id, str):
             if call := declarations.get((window, call_id)):
                 record["call"] = call
         declaration = record.get("call")
+        if item.kind == ItemKind.TOOL_RESULT and (owner is None or declaration is None):
+            continue
         if item.kind == ItemKind.TOOL_RESULT and journal_result(
-            item, declaration.get("name") if isinstance(declaration, Mapping) else None,
-            declaration.get("arguments") if isinstance(declaration, Mapping) else None,
+            item,
+            declaration.get("name") if isinstance(declaration, Mapping) else None,
+            declaration.get("input") if isinstance(declaration, Mapping) else None,
         ):
             continue
         records.append(record)
@@ -607,7 +622,25 @@ def _evidence_records(items: Sequence[Item]) -> list[dict[str, JsonValue]]:
 
 
 def _archive_bytes(sources: Sequence[Mapping[str, JsonValue]]) -> bytes:
-    return "\n".join(json.dumps(thaw_json(source), ensure_ascii=False) for source in sources).encode()
+    lines = []
+    for source in sources:
+        payload = source.get("payload")
+        if not isinstance(payload, Mapping):
+            continue
+        fields = (
+            ("output", "error", "call_id", "status")
+            if source.get("kind") == ItemKind.TOOL_RESULT
+            else (
+                "evidence_artifact",
+                "receipt_notes",
+                "receipt_kinds",
+                "covered_from",
+                "covered_to",
+            )
+        )
+        public = {k: payload[k] for k in fields if k in payload}
+        lines.append(canonical_json({**source, "payload": public}))
+    return "\n".join(lines).encode()
 
 
 def _recover_archive(store: Store, summary: Item, digest: str) -> bytes | None:
@@ -655,7 +688,7 @@ def _receipt_notes(
         seq, call = source.get("seq"), source.get("call")
         if type(seq) is not int or source.get("effective") is not True or not isinstance(call, Mapping):
             continue
-        meta = payload.get("metadata")
+        meta = payload.get("evidence")
         if not isinstance(meta, Mapping):
             meta = {}
         name = call.get("name")
@@ -663,8 +696,7 @@ def _receipt_notes(
             continue
         details = []
         code = meta.get("exit_code")
-        if (payload.get("is_error") or payload.get("status") == "error" or payload.get("error_code")
-                or meta.get("timed_out") or type(code) is int and code != 0):
+        if "error" in payload or meta.get("timed_out") or type(code) is int and code != 0:
             priority[seq] = "failure"
         elif name == "verify_changes":
             priority[seq] = "verification"
@@ -676,7 +708,7 @@ def _receipt_notes(
             details.append(header)
         elif type(code) is int:
             details.append(f"exit_code={code}")
-        args = call.get("arguments")
+        args = call.get("input")
         if isinstance(args, Mapping) and name == "read" and isinstance(args.get("path"), str):
             details.append("path=" + json.dumps(args["path"], ensure_ascii=False))
         changes = meta.get("file_changes")
@@ -743,7 +775,13 @@ def find_compacted_evidence(
     if query == "receipts:":
         # Include live receipts as well. Use the canonical effective pairing,
         # never a model-supplied ID, stale receipt or previous evidence read.
-        history = call_history([i for i in store.read_turn_items(turn_id) if i.thread_id == thread_id])
+        history = call_history(
+            [
+                i
+                for i in store.read_turn_items(turn_id)
+                if i.thread_id == thread_id and i.kind != ItemKind.PROGRAM_REQUEST
+            ]
+        )
         page = sorted(((seq, history.declarations[key].name) for key, (seq, _) in history.results.items()
                        if history.declarations[key].name != "read_artifact" and (before is None or seq < before)),
                       reverse=True)
@@ -791,16 +829,25 @@ def find_compacted_evidence(
                 continue
             if before is not None and seq >= before:
                 continue
-            selected = query == f"seq:{seq}" if exact else _contains_argument(call.get("arguments"), argument)
+            selected = query == f"seq:{seq}" if exact else _contains_argument(call.get("input"), argument)
             if selected:
                 matches.setdefault(seq, (digest, seq, line))
     if include_live and not matches and source_seq is not None and 0 < source_seq < 2**63:
         # A still-live result can also have an elision marker. No archive
         # exists yet. Serve just the effective receipt from the same Turn.
-        live = store.snapshot(lambda conn: read_thread_items_tx(
-            conn, thread_id, turn_id=turn_id, kinds=(ItemKind.MODEL_RESPONSE, ItemKind.OPERATOR_REQUEST,
-                                                   ItemKind.TOOL_CALL, ItemKind.TOOL_RESULT),
-        ))
+        live = store.snapshot(
+            lambda conn: read_thread_items_tx(
+                conn,
+                thread_id,
+                turn_id=turn_id,
+                kinds=(
+                    ItemKind.MODEL_RESPONSE,
+                    ItemKind.OPERATOR_REQUEST,
+                    ItemKind.TOOL_DISPATCH,
+                    ItemKind.TOOL_RESULT,
+                ),
+            )
+        )
         for record in _evidence_records(live):
             call = record.get("call")
             if (record.get("seq") == source_seq and record.get("effective") is True
@@ -1015,7 +1062,7 @@ def _without_interleaved_windows(ordered: list[Item]) -> list[Item]:
 
 def _closed_segments(ordered: Sequence[Item], upper: int) -> list[list[tuple[int, int]]]:
     """Partition overlapping declarations and receipts into indivisible units."""
-    paired, _ = pair_tool_results(ordered)
+    paired = pair_tool_results(ordered)
     segments: list[list[tuple[int, int]]] = [[]]
     start = 0
     while start <= upper:
@@ -1085,16 +1132,7 @@ def _summary_groups(
     history = call_history(visible)
     groups: list[tuple[_Source, ...]] = []
     for item in visible:
-        if item.kind in (ItemKind.SUMMARY, ItemKind.STEERING, ItemKind.TOOL_CALL):
-            continue
-        if item.kind == ItemKind.TOOL_RESULT:
-            cid = item.payload.get("call_id")
-            if not isinstance(cid, str) or (item.turn_id, item.seq, cid) not in history.orphans:
-                continue
-            if journal_result(item):
-                continue
-            for orphan in to_messages([item]):
-                groups.append((_Source("[unpaired] ", checked_summary_text(orphan.content, set())),))
+        if item.kind in (ItemKind.SUMMARY, ItemKind.STEERING, ItemKind.TOOL_DISPATCH):
             continue
         if item.kind not in (ItemKind.MODEL_RESPONSE, ItemKind.OPERATOR_REQUEST, ItemKind.USER_MESSAGE,
                              ItemKind.COMPLETION_FEEDBACK):
@@ -1113,7 +1151,7 @@ def _summary_groups(
         for call in calls:
             key = item.turn_id, item.seq, call.call_id
             plan = call.name == "update_plan"
-            args = "[plan stored separately]" if plan else _bounded_arguments(call.arguments)
+            args = "[plan stored separately]" if plan else _bounded_arguments(call.input)
             dispatch = f"[dispatch] {call.name}[{call.call_id}]({args})\n"
             if not (ref := history.results.get(key)):
                 group.append(_Source("", dispatch))
@@ -1122,7 +1160,7 @@ def _summary_groups(
             in_scope = (turn_id is None or item.turn_id == turn_id) and call.name != "read_artifact"
             receipt = result.seq if in_scope else None
             body = render_tool_observation(result.payload, tool_result_text(result.payload))
-            if journal_result(result, call.name, call.arguments):
+            if journal_result(result, call.name, call.input):
                 body = "[Turn-local journal page omitted]"
             elif plan:
                 body = f"status={result.payload.get('status')} [plan stored separately]"

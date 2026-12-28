@@ -16,9 +16,9 @@ from praxis.interfaces.sdk import (
     HostJobs,
     ItemKind,
     ModelResponse,
-    ModelToolCall,
     ReviewRequest,
     ScriptedAdapter,
+    ToolCall,
     TurnStatus,
     Usage,
     open_channels,
@@ -44,9 +44,21 @@ from tests.praxis.test_channel_publication_ci import (
 
 async def _make_delivery(root: Path, thread: str, branch: str) -> str:
     frames = [
-        ModelResponse("", (ModelToolCall("create", "write", {
-            "path": "changed.txt", "content": "deliver this\n",
-        }),), Usage(1, 1), "tool_calls"),
+        ModelResponse(
+            "",
+            (
+                ToolCall(
+                    "create",
+                    "write",
+                    {
+                        "path": "changed.txt",
+                        "content": "deliver this\n",
+                    },
+                ),
+            ),
+            Usage(1, 1),
+            "tool_calls",
+        ),
         ModelResponse("ready", (), Usage(1, 1), "stop"),
     ]
     writer = open_session(root, ScriptedAdapter(frames), thread_id=thread, enable_delivery=True)
@@ -107,7 +119,7 @@ def test_delivery_ref_draft_requires_its_own_approval(
                         item for item in controls.store.read_turn_items(drafted.turn_id)
                         if item.kind == ItemKind.TOOL_RESULT
                     ]
-                    draft = result.payload["metadata"]
+                    draft = result.payload["evidence"]
                     operation = draft["operation_id"]
                     preview_id = draft["preview_id"]
                     assert draft["target"]["branch"] == branch
@@ -307,9 +319,22 @@ def test_a_channel_turn_cannot_prepare_a_different_registered_principal(
                 "comment": {"id": 51, "user": {"id": 10}, "body": "Prepare publication"},
             })
             frames = [
-                ModelResponse("", (ModelToolCall("draft", "preview_publication", {
-                    "branch": branch, "commit_sha": sha, "request": _publication().model_dump(mode="json"),
-                }),), Usage(1, 1), "tool_calls"),
+                ModelResponse(
+                    "",
+                    (
+                        ToolCall(
+                            "draft",
+                            "preview_publication",
+                            {
+                                "branch": branch,
+                                "commit_sha": sha,
+                                "request": _publication().model_dump(mode="json"),
+                            },
+                        ),
+                    ),
+                    Usage(1, 1),
+                    "tool_calls",
+                ),
                 ModelResponse("done", (), Usage(1, 1), "stop"),
             ]
             session = open_session(root, ScriptedAdapter(frames), thread_id=thread, enable_delivery=True)
@@ -319,7 +344,7 @@ def test_a_channel_turn_cannot_prepare_a_different_registered_principal(
                     item for item in session.store.read_turn_items(job.turn_id)
                     if item.kind == ItemKind.TOOL_RESULT
                 ]
-                assert result.payload["error_code"] == "publication_unavailable"
+                assert result.payload["error"]["code"] == "publication_unavailable"
                 assert "channel_authority_unavailable" in str(result.payload)
                 assert channels.publication.list() == [] and channels.outbox.list() == []
             finally:

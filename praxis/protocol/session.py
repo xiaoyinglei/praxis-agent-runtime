@@ -17,6 +17,7 @@ class SessionOptions:
     enable_delivery: bool = False
     completion_policy: CompletionPolicy | None = None
     tool_mode: str = "auto"
+    enable_program: bool = False
 
     def __post_init__(self) -> None:
         if not isinstance(self.budget, Limits):
@@ -27,6 +28,8 @@ class SessionOptions:
                 raise ValueError(f"{field.name} must be a non-negative integer or None")
         if type(self.enable_memory) is not bool or type(self.enable_delivery) is not bool:
             raise TypeError("enable_memory and enable_delivery must be booleans")
+        if type(self.enable_program) is not bool:
+            raise TypeError("enable_program must be boolean")
         if self.tool_mode not in ("auto", "full"):
             raise ValueError("tool_mode must be auto or full")
         if self.completion_policy is not None:

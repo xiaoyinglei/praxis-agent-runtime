@@ -15,12 +15,9 @@ from praxis.protocol.budget import Limits
 from praxis.protocol.budget_facts import (
     CLAIM_ID,
     WEB_BROWSER_CLAIM,
-    WEB_DISPATCH_ACCOUNTING,
     WEB_TOOL_NAMES,
     AllocationSpec,
     UsageFacts,
-    billable_web_result,
-    browser_adjustment,
     browser_render,
     declares_step,
     estimate_cost,
@@ -28,11 +25,10 @@ from praxis.protocol.budget_facts import (
     model_charge,
     nonneg_int,
     parse_allocation,
-    raw_model_call_ids,
     usage_component,
 )
 from praxis.protocol.items import Item, ItemKind
-from praxis.protocol.models import CostMicros, Usage, declared_tool_calls
+from praxis.protocol.models import CostMicros, Usage
 from praxis.store.budget import BudgetProjectionRows
 
 
@@ -125,99 +121,22 @@ def _model_fact(rows: BudgetProjectionRows, state: _Counters, item: Item) -> Non
     rows.put_entry("model_claim", claim_id, claim)
 
 
-def _web_window_charge(window: dict[str, Any]) -> UsageFacts:
-    result_seq = window.get("result_seq", 0)
-    rendered = window.get("rendered")
-    dispatch_seq = window.get("dispatch_seq", 0)
-    if dispatch_seq:
-        # The dispatch was already charged. The latest result can only adjust
-        # its browser component, and only if published after the dispatch.
-        browser_delta = (
-            browser_adjustment(window["browser"], rendered) if result_seq > dispatch_seq else 0
-        )
-        return UsageFacts(browser_requests=browser_delta)
-    if result_seq:
-        billable = window["billable"]
-        return UsageFacts(web_requests=int(billable), browser_requests=int(billable and rendered is True))
-    return UsageFacts(web_requests=int(window.get("web", False) and window.get("started", False)))
-
-
-def _change_web_window(
-    rows: BudgetProjectionRows, state: _Counters, call_id: str, seq: int, **updates: Any,
-) -> None:
-    window = rows.entry("web_window", call_id, seq)
-    before = _web_window_charge(window)
-    window.update(updates)
-    state.usage += _web_window_charge(window) - before
-    rows.put_entry("web_window", call_id, window, seq)
-
-
-def _legacy_call_charge(call: dict[str, Any]) -> int:
-    return int(call.get("legacy", False) and not call.get("model_declared") and not call.get("orphan_result"))
-
-
-def _change_web_call(
-    rows: BudgetProjectionRows, state: _Counters, call_id: str, call: dict[str, Any], **updates: Any,
-) -> None:
-    before = _legacy_call_charge(call)
-    call.update(updates)
-    state.usage += UsageFacts(web_requests=_legacy_call_charge(call) - before)
-    rows.put_entry("web_call", call_id, call)
-
-
-def _declarations(rows: BudgetProjectionRows, state: _Counters, item: Item) -> None:
-    for call_id in raw_model_call_ids(item):
-        call = rows.entry("web_call", call_id)
-        _change_web_call(rows, state, call_id, call, model_declared=True)
-    seen: set[str] = set()
-    for declaration in declared_tool_calls(item) or ():
-        call_id = declaration.call_id
-        if call_id in seen:
-            continue
-        seen.add(call_id)
-        call = rows.entry("web_call", call_id)
-        _change_web_call(rows, state, call_id, call, latest_declaration=item.seq)
-        _change_web_window(rows, state, call_id, item.seq, declared=True, web=declaration.name in WEB_TOOL_NAMES)
-
-
 def _web_fact(rows: BudgetProjectionRows, state: _Counters, item: Item) -> None:
-    payload = item.payload
-    call_id = payload.get("call_id")
-    name = payload.get("tool_name")
-    web = isinstance(name, str) and name in WEB_TOOL_NAMES
-    accounted = payload.get(WEB_DISPATCH_ACCOUNTING) is True
-    billable = not accounted and billable_web_result(item)
-    browser_claim = payload.get(WEB_BROWSER_CLAIM) is True
-    if not isinstance(call_id, str):
-        if item.kind == ItemKind.TOOL_CALL and web:
-            state.usage += UsageFacts(web_requests=1, browser_requests=int(accounted and browser_claim))
-        elif item.kind == ItemKind.TOOL_RESULT and billable:
-            state.usage += UsageFacts(web_requests=1, browser_requests=int(browser_render(item) is True))
+    """Only a committed dispatch can incur a charge. Settlement always references its ID."""
+    if item.kind == ItemKind.TOOL_DISPATCH:
+        if item.payload.get("name") not in WEB_TOOL_NAMES:
+            return
+        reserved = item.payload.get(WEB_BROWSER_CLAIM) is True
+        state.usage += UsageFacts(web_requests=1, browser_requests=int(reserved))
+        rows.put_entry("web_dispatch", item.item_id, {"reserved": reserved, "browser": reserved})
         return
-
-    call = rows.entry("web_call", call_id)
-    explicit = payload.get("window_seq")
-    window_seq = call.get("latest_declaration", 0) if explicit is None else 0
-    if (
-        type(explicit) is int and 0 < explicit < item.seq
-        and rows.entry("web_window", call_id, explicit).get("declared")
-    ):
-        window_seq = explicit
-    if item.kind == ItemKind.TOOL_RESULT:
-        if not window_seq:
-            _change_web_call(rows, state, call_id, call, orphan_result=True)
-        _change_web_window(rows, state, call_id, window_seq, result_seq=item.seq,
-                           billable=billable, rendered=browser_render(item))
+    ref = item.payload.get("dispatch_id")
+    if not isinstance(ref, str) or not (charge := rows.entry("web_dispatch", ref)):
         return
-
-    if window_seq:
-        _change_web_window(rows, state, call_id, window_seq, started=True)
-    if web and accounted:
-        state.usage += UsageFacts(web_requests=1, browser_requests=int(browser_claim))
-        if explicit is None or type(explicit) is int and 0 < explicit < (1 << 63):
-            _change_web_window(rows, state, call_id, explicit or 0, dispatch_seq=item.seq, browser=browser_claim)
-    elif web:
-        _change_web_call(rows, state, call_id, call, legacy=True)
+    rendered = browser_render(item)
+    current = charge["reserved"] if rendered is None else rendered
+    state.usage += UsageFacts(browser_requests=int(current) - int(charge["browser"]))
+    rows.put_entry("web_dispatch", ref, {**charge, "browser": current})
 
 
 _MODEL_FACTS = frozenset({
@@ -230,9 +149,7 @@ def _project(rows: BudgetProjectionRows, state: _Counters, item: Item) -> None:
     kind = item.kind
     if kind in _MODEL_FACTS:
         _model_fact(rows, state, item)
-    if kind in (ItemKind.MODEL_RESPONSE, ItemKind.OPERATOR_REQUEST):
-        _declarations(rows, state, item)
-    elif kind in (ItemKind.TOOL_CALL, ItemKind.TOOL_RESULT):
+    if kind in (ItemKind.TOOL_DISPATCH, ItemKind.TOOL_RESULT):
         _web_fact(rows, state, item)
     elif kind == ItemKind.TURN_STATUS:
         state.roll_epoch(item)

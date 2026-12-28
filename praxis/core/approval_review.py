@@ -111,16 +111,18 @@ class ModelApprovalReviewer:
         if not request.user_request.strip():
             return ApprovalReviewResult("human", "User authorization is unavailable for review.")
         try:
-            content = canonical_json({
-                "user_request": request.user_request,
-                "proposed_action": {
-                    "tool_name": request.tool_name,
-                    "arguments": request.arguments,
-                    "effects": request.effects,
-                    "targets": tuple({"kind": target.kind, "value": target.value} for target in request.targets),
-                },
-                "policy_reason": request.reason,
-            })
+            content = canonical_json(
+                {
+                    "user_request": request.user_request,
+                    "proposed_action": {
+                        "name": request.tool_name,
+                        "input": request.arguments,
+                        "effects": request.effects,
+                        "targets": tuple({"kind": target.kind, "value": target.value} for target in request.targets),
+                    },
+                    "policy_reason": request.reason,
+                }
+            )
             request_bytes = len(content.encode("utf-8"))
         except (TypeError, ValueError, RecursionError):
             return ApprovalReviewResult("human", "Approval details could not be encoded for review.")

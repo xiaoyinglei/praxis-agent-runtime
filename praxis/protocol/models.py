@@ -19,7 +19,8 @@ from dataclasses import dataclass, field
 from typing import Literal, Protocol, runtime_checkable
 
 from praxis.protocol.items import Item, ItemKind
-from praxis.protocol.json import JsonValue
+from praxis.protocol.json import JsonValue, canonical_json
+from praxis.protocol.messages import ToolCall, ToolResult
 from praxis.protocol.tools import ToolDefinition
 
 ModelProvider = Literal["openai-compatible", "ollama", "scripted"]
@@ -117,41 +118,32 @@ class ModelSpec:
         return self.remote_model_id or self.model_id
 
 
-@dataclass(frozen=True, slots=True)
-class ModelToolCall:
-    call_id: str
-    name: str
-    arguments: Mapping[str, JsonValue]
-
-
-def reconstruct_tool_calls(raw_calls: object) -> list[ModelToolCall] | None:
+def reconstruct_tool_calls(raw_calls: object) -> list[ToolCall] | None:
     """严格重建:非序列或任一条目非法返回 None(= 不可重建)。"""
     if not isinstance(raw_calls, (list, tuple)):
         return None
-    calls: list[ModelToolCall] = []
+    calls: list[ToolCall] = []
+    seen: set[str] = set()
     for entry in raw_calls:
-        if not isinstance(entry, Mapping):
+        try:
+            call = ToolCall.from_dict(entry)
+        except (ValueError, TypeError):
             return None
-        call_id = entry.get("call_id")
-        name = entry.get("name")
-        if not isinstance(call_id, str) or not isinstance(name, str):
+        if call.call_id in seen:
             return None
-        arguments = entry.get("arguments")
-        if arguments is None:
-            arguments = {}
-        if not isinstance(arguments, Mapping):
-            return None
-        calls.append(ModelToolCall(call_id=call_id, name=name, arguments=arguments))
+        calls.append(call)
+        seen.add(call.call_id)
     return calls
 
 
-def declared_tool_calls(item: Item) -> list[ModelToolCall] | None:
+def declared_tool_calls(item: Item) -> list[ToolCall] | None:
     """Parse the window shared by a model response and a typed operator request."""
-    if item.kind not in (ItemKind.MODEL_RESPONSE, ItemKind.OPERATOR_REQUEST):
+    if item.kind not in (ItemKind.MODEL_RESPONSE, ItemKind.OPERATOR_REQUEST, ItemKind.PROGRAM_REQUEST):
         return None
     calls = reconstruct_tool_calls(item.payload.get("tool_calls"))
-    expected = 2 if item.payload.get("source") == "selected_skill_and_browser" else 1
-    if item.kind == ItemKind.OPERATOR_REQUEST and (calls is None or len(calls) != expected):
+    if item.kind == ItemKind.OPERATOR_REQUEST and not calls:
+        return None
+    if item.kind == ItemKind.PROGRAM_REQUEST and (calls is None or len(calls) != 1):
         return None
     return calls
 
@@ -159,11 +151,35 @@ def declared_tool_calls(item: Item) -> list[ModelToolCall] | None:
 @dataclass(frozen=True, slots=True)
 class ModelMessage:
     role: Literal["system", "user", "assistant", "tool"]
-    content: str
-    tool_calls: tuple[ModelToolCall, ...] = ()
-    tool_call_id: str | None = None
+    content: str = ""
+    tool_calls: tuple[ToolCall, ...] = ()
     reasoning_content: str = field(default="", repr=False)
     reasoning_scope: str | None = None
+    result: ToolResult | None = None
+
+    def __post_init__(self) -> None:
+        if (self.role == "tool") != (self.result is not None):
+            raise ValueError("only tool messages carry a required ToolResult")
+        if self.tool_calls and self.role != "assistant":
+            raise ValueError("only assistant messages can declare tool calls")
+        if self.result is not None:
+            # The textual view used by context sizing and display comes from the same result.
+            result = self.result
+            text = (
+                result.output if isinstance(result.output, str) and not result.error else canonical_json(result.value())
+            )
+            object.__setattr__(self, "content", text)
+
+    def to_dict(self) -> dict[str, object]:
+        if self.result is not None:
+            return {"role": "tool", "content": [self.result.to_dict()]}
+        if self.tool_calls:
+            blocks: list[dict[str, object]] = []
+            if self.content:
+                blocks.append({"type": "text", "text": self.content})
+            blocks.extend(call.to_dict() for call in self.tool_calls)
+            return {"role": self.role, "content": blocks}
+        return {"role": self.role, "content": self.content}
 
 
 @dataclass(frozen=True, slots=True)
@@ -192,7 +208,7 @@ class ModelResponse:
     """
 
     content: str
-    tool_calls: tuple[ModelToolCall, ...]
+    tool_calls: tuple[ToolCall, ...]
     usage: Usage
     finish_reason: str
     reasoning: str = ""
@@ -204,7 +220,10 @@ class ModelResponse:
 
 
 def response_termination(
-    reason: str, content: str, calls: Sequence[ModelToolCall], invalid_calls: int = 0,
+    reason: str,
+    content: str,
+    calls: Sequence[ToolCall],
+    invalid_calls: int = 0,
 ) -> str:
     """Classify one complete window before either dispatch or answer promotion."""
     if reason == "length":
@@ -346,12 +365,12 @@ def assemble_model_events(events: Sequence[ModelEvent]) -> ModelResponse:
             usage = event.usage
             finish_reason = event.finish_reason
 
-    calls: list[ModelToolCall] = []
+    calls: list[ToolCall] = []
     dropped = 0
     dropped_without_id = 0
     for index in sorted(partials):
         partial = partials[index]
-        if partial.call_id is None:
+        if not partial.call_id or not "".join(partial.name_fragments):
             # 无 id 的调用无法与 tool 结果配对,不装配;K-3/R16-2:不能再静默
             # 跳过——留下与 invalid-arguments 同形态的有界计数提示。
             dropped_without_id += 1
@@ -361,10 +380,10 @@ def assemble_model_events(events: Sequence[ModelEvent]) -> ModelResponse:
             dropped += 1
             continue
         calls.append(
-            ModelToolCall(
+            ToolCall(
                 call_id=partial.call_id,
                 name="".join(partial.name_fragments),
-                arguments=arguments,
+                input=arguments,
             )
         )
 

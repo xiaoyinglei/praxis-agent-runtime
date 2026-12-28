@@ -82,14 +82,17 @@ def _operation_status(session: Session, result: TurnResult, json_output: bool) -
     approvals: list[dict[str, Any]] = []
     for approval in result.pending_approvals:
         payload = requests.get(approval.request_seq, {})
-        arguments = payload.get("arguments")
+        arguments = payload.get("input")
         targets = payload.get("targets")
-        approvals.append({
-            **asdict(approval),
-            "arguments": dict(arguments) if isinstance(arguments, Mapping) else {},
-            "targets": [dict(target) for target in targets if isinstance(target, Mapping)]
-            if isinstance(targets, tuple) else [],
-        })
+        approvals.append(
+            {
+                **asdict(approval),
+                "input": dict(arguments) if isinstance(arguments, Mapping) else {},
+                "targets": [dict(target) for target in targets if isinstance(target, Mapping)]
+                if isinstance(targets, tuple)
+                else [],
+            }
+        )
     if json_output:
         typer.echo(_json({
             "turn_id": result.turn_id, "status": result.status.value, "reason": result.reason,

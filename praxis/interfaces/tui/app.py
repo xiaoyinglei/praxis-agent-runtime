@@ -272,10 +272,10 @@ class TerminalChat:
             return f"You: {text}"
         if item.kind == ItemKind.COMPLETION_FEEDBACK and isinstance(feedback := item.payload.get("text"), str):
             return feedback
-        if self.classic is not None and item.kind in (ItemKind.TOOL_CALL, ItemKind.TOOL_RESULT):
-            name = item.payload.get("tool_name")
+        if self.classic is not None and item.kind in (ItemKind.TOOL_DISPATCH, ItemKind.TOOL_RESULT):
+            name = item.payload.get("name")
             if isinstance(name, str) and name:
-                if item.kind == ItemKind.TOOL_CALL:
+                if item.kind == ItemKind.TOOL_DISPATCH:
                     return f"{name} · 调用\n{self.format_item(item)}"
                 status = item.payload.get("status")
                 label = "已完成" if status == "ok" else f"结果 · {status}" if isinstance(status, str) else "工具结果"
@@ -658,7 +658,8 @@ class TerminalChat:
             self.session.turn_history, result.turn_id, before_seq=request.request_seq + 1, limit=1,
         )
         payload = dict(prefix[-1].payload) if prefix and prefix[-1].seq == request.request_seq else {}
-        arguments = payload.get("arguments", {})
+        permission = payload.get("permission")
+        arguments = payload.get("input", {})
         targets = payload.get("targets", ())
         target_labels: list[str] = []
         if self.classic is not None and isinstance(targets, (list, tuple)):
@@ -668,14 +669,20 @@ class TerminalChat:
                 if target.get("kind") == "path" and Path(value).is_relative_to(self.session.workspace):
                     value = str(Path(value).relative_to(self.session.workspace))
                 target_labels.append(f"目标 {value}")
-        summary = "\n".join((
-            f"{request.tool_name} · request {request.request_seq} · call {request.call_id}",
-            *target_labels,
-            *((f"Digest {request.args_digest}",) if self.classic is None else ()),
-            f"Effects {', '.join(request.effects)}",
-            *(("原因 " + reason,) if isinstance(reason := payload.get("permission_reason"), str) else ()),
-            json.dumps({"arguments": arguments, "targets": targets}, indent=2, ensure_ascii=False, default=dict),
-        ))
+        summary = "\n".join(
+            (
+                f"{request.tool_name} · request {request.request_seq} · call {request.call_id}",
+                *target_labels,
+                *((f"Digest {request.args_digest}",) if self.classic is None else ()),
+                f"Effects {', '.join(request.effects)}",
+                *(
+                    ("原因 " + reason,)
+                    if isinstance(permission, Mapping) and isinstance(reason := permission.get("reason"), str)
+                    else ()
+                ),
+                json.dumps({"input": arguments, "targets": targets}, indent=2, ensure_ascii=False, default=dict),
+            )
+        )
         self.approval = PendingApproval(result.turn_id, request, summary)
         self.details.text = classic.safe_terminal_text(summary)
         if (

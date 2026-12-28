@@ -84,13 +84,13 @@ def test_child_env_is_allowlist_only(tmp_path: Path, monkeypatch: pytest.MonkeyP
 def test_direct_path_has_no_host_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv(_SECRET_VAR, "leak-me")
     bash = run(create_bash_tool(tmp_path), {"command": f"printenv {_SECRET_VAR}"})
-    assert bash.metadata["exit_code"] != 0
-    assert "leak-me" not in bash.text
+    assert bash.evidence["exit_code"] != 0
+    assert "leak-me" not in bash.output["text"]
     python = run(
         create_bash_tool(tmp_path),
         {"command": f"python3 -c \"import os; print(os.environ.get({_SECRET_VAR!r}))\""},
     )
-    assert python.text.strip() == "None"
+    assert python.output["text"].strip() == "None"
 
 
 @pytest.mark.skipif(not _AVAILABLE.available, reason="no sandbox backend")
@@ -107,15 +107,15 @@ def test_sandboxed_commands_cannot_read_host_env(
             {"command": f"printenv {_SECRET_VAR}"},
             spec=spec,
         )
-        assert bash.metadata["exit_code"] != 0
-        assert "leak-me" not in bash.text
+        assert bash.evidence["exit_code"] != 0
+        assert "leak-me" not in bash.output["text"]
         python = run(
             create_bash_tool(workspace),
             {"command": f"python3 -c \"import os; print(os.environ.get({_SECRET_VAR!r}))\""},
             spec=spec,
         )
-        assert python.metadata["exit_code"] == 0
-        assert python.text.strip() == "None"
+        assert python.evidence["exit_code"] == 0
+        assert python.output["text"].strip() == "None"
     finally:
         finalize_sandbox(spec, workspace)
 
@@ -131,9 +131,9 @@ def test_sandboxed_minimal_path_keeps_toolchain(tmp_path: Path) -> None:
             {"command": "python3 --version && git --version"},
             spec=spec,
         )
-        assert result.metadata["exit_code"] == 0, result.text
-        assert "Python 3" in result.text
-        assert "git version" in result.text
+        assert result.evidence["exit_code"] == 0, result.output["text"]
+        assert "Python 3" in result.output["text"]
+        assert "git version" in result.output["text"]
     finally:
         finalize_sandbox(spec, workspace)
 
@@ -150,8 +150,8 @@ def test_script_uses_workspace_toolchain_under_real_sandbox(tmp_path: Path) -> N
     spec = sandbox_spec(workspace)
     try:
         result = run(create_bash_tool(workspace), {"command": "python3 show.py"}, spec=spec)
-        assert result.metadata["exit_code"] == 0, result.text
-        assert result.text.splitlines() == ["project-python", "script ran"]
+        assert result.evidence["exit_code"] == 0, result.output["text"]
+        assert result.output["text"].splitlines() == ["project-python", "script ran"]
     finally:
         finalize_sandbox(spec, workspace)
 
@@ -172,7 +172,7 @@ def test_sandboxed_git_cannot_read_host_global_config(tmp_path: Path) -> None:
             },
             spec=spec,
         )
-        text = result.text
+        text = result.output["text"]
         lines = [line for line in text.splitlines() if line]
         assert "GIT_CONFIG_GLOBAL=/dev/null" in lines
         # HOME=scratch already prevents reading the host ~/.gitconfig; the

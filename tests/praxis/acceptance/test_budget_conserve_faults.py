@@ -47,8 +47,8 @@ from praxis.interfaces.sdk import (
     Item,
     ItemKind,
     ModelResponse,
-    ModelToolCall,
     ScriptedAdapter,
+    ToolCall,
     Usage,
     open_session,
     open_session_controls,
@@ -79,7 +79,7 @@ def _spec(
 ) -> dict[str, Any]:
     return {
         "content": content,
-        "tool_calls": [{"call_id": c, "name": n, "arguments": a} for c, n, a in calls],
+        "tool_calls": [{"type": "tool_call", "call_id": c, "name": n, "input": a} for c, n, a in calls],
         "usage": {"input_tokens": usage[0], "output_tokens": usage[1]},
         "finish_reason": "tool_calls" if calls else "stop",
     }
@@ -291,7 +291,7 @@ def _assert_fully_settled(store: Store, thread_id: str, turn_id: str) -> None:
 
 
 def _calls(items: Sequence[Item], call_id: str) -> list[Item]:
-    return [i for i in items if i.kind == ItemKind.TOOL_CALL and i.payload.get("call_id") == call_id]
+    return [i for i in items if i.kind == ItemKind.TOOL_DISPATCH and i.payload.get("call_id") == call_id]
 
 
 def _results(items: Sequence[Item], call_id: str) -> list[Item]:
@@ -311,8 +311,7 @@ def _first_allocation(store: Store) -> Mapping[str, Any] | None:
 
 def _response(spec: Mapping[str, Any]) -> ModelResponse:
     calls = tuple(
-        ModelToolCall(call_id=c["call_id"], name=c["name"], arguments=dict(c["arguments"]))
-        for c in spec.get("tool_calls", ())
+        ToolCall(call_id=c["call_id"], name=c["name"], input=dict(c["input"])) for c in spec.get("tool_calls", ())
     )
     usage = spec.get("usage", {"input_tokens": 1, "output_tokens": 1})
     return ModelResponse(
@@ -354,8 +353,7 @@ def _resume(
             workspace,
             ScriptedAdapter([_response(s) for s in specs]),
             thread_id=thread_id,
-            # 父续跑必须挂 agent 五件:wait 的幂等重放判据来自工具表,
-            # 缺表则 unknown_tool fail-safe 按非幂等走 outcome_unknown(假阳性)。
+            # 父续跑挂载 agent 工具，以便重新查询已中断的子回合。
             # 子续跑不挂(生产子表 = 父表减 agent 五件,同形)。
             enable_subagents=subagents or thread_id == PARENT_THREAD,
             **kwargs,
@@ -411,11 +409,8 @@ def _window_pred(store: Store, variant: str, workspace: Path) -> Callable[[], bo
         def _pred() -> bool:
             items = _child_items()
             return (
-                any(
-                    i.kind == ItemKind.MODEL_RESPONSE and i.payload.get("tool_calls")
-                    for i in items
-                )
-                and not _of_kind(items, ItemKind.TOOL_CALL)
+                any(i.kind == ItemKind.MODEL_RESPONSE and i.payload.get("tool_calls") for i in items)
+                and not _of_kind(items, ItemKind.TOOL_DISPATCH)
                 and _parent_wait_inflight()
             )
         return _pred
@@ -580,7 +575,7 @@ def test_kill9_alloc_after_transaction_child_interrupted_settles(tmp_path: Path)
         )
         assert r2.status is TurnStatus.COMPLETED and r2.output == "parent done"
         w1 = _results(store.read_items(PARENT_THREAD), "w1")[-1]
-        assert w1.payload.get("metadata", {}).get("state") == "interrupted"  # wait 真观察到子状态
+        assert w1.payload.get("evidence", {}).get("state") == "interrupted"  # wait 真观察到子状态
 
         child_ws, db_path = _child_resume_workspace(alloc, workspace)
         rc = _resume(
@@ -600,7 +595,21 @@ def test_kill9_alloc_after_transaction_child_interrupted_settles(tmp_path: Path)
 # ---------------------------------------------------------------------------
 
 
-def test_kill9_child_before_first_dispatch_resumes_declared_call(tmp_path: Path) -> None:
+def _reconcile_wait(workspace, store, parent_turn, child_thread):
+    paused = _resume(workspace, PARENT_THREAD, parent_turn, [], confirm=True)
+    assert paused.status is TurnStatus.PAUSED and paused.unknown_calls == ("w1",)
+    wait = _spec("", (("w2", "wait_subagent", {"child_thread_id": child_thread, "timeout": 30}),))
+    result = _resume(workspace, PARENT_THREAD, parent_turn, [wait, _spec("parent done")], reconcile={"w1": "failed"})
+    assert result.status is TurnStatus.COMPLETED and result.output == "parent done"
+    items = store.read_items(PARENT_THREAD)
+    assert len(_calls(items, "w1")) == 1
+    unknown, resolved = _results(items, "w1")
+    assert resolved.payload["resolves_seq"] == unknown.seq
+    (fresh,) = _results(items, "w2")
+    assert fresh.payload["evidence"]["state"] == "interrupted"
+
+
+def test_kill9_child_before_first_dispatch_closes_unexecuted_declaration(tmp_path: Path) -> None:
     workspace, store, parent_turn, alloc = _matrix_kill(tmp_path, "dispatch-before")
     try:
         assert alloc is not None
@@ -611,18 +620,14 @@ def test_kill9_child_before_first_dispatch_resumes_declared_call(tmp_path: Path)
         _assert_interrupted_child(store, alloc)
         _assert_conservation(store, PARENT_THREAD, parent_turn)
 
-        # 父:wait started+幂等 → 自动重放(子 interrupted 如实返回)→ 收尾。
         scripts = _matrix_scripts("dispatch-before")
-        r = _resume(workspace, PARENT_THREAD, parent_turn, scripts["parent"][2:], confirm=True)
-        assert r.status is TurnStatus.COMPLETED and r.output == "parent done"
-        w1 = _results(store.read_items(PARENT_THREAD), "w1")[-1]
-        assert w1.payload.get("metadata", {}).get("state") == "interrupted"
-
+        _reconcile_wait(workspace, store, parent_turn, child_thread)
         rc = _resume(workspace, child_thread, child_root, scripts["child"][1:], confirm=True)
         assert rc.status is TurnStatus.COMPLETED
         child_items = store.read_items(child_thread)
-        assert len(_calls(child_items, "c1")) == 1
-        assert [i.payload.get("status") for i in _results(child_items, "c1")] == ["ok"]
+        assert not _calls(child_items, "c1")
+        (receipt,) = _results(child_items, "c1")
+        assert receipt.payload["status"] == "not_executed" and "dispatch_id" not in receipt.payload
         assert (workspace / "target.txt").read_text(encoding="utf-8") == "fault matrix target\n"
         _assert_fully_settled(store, PARENT_THREAD, parent_turn)
     finally:
@@ -630,7 +635,7 @@ def test_kill9_child_before_first_dispatch_resumes_declared_call(tmp_path: Path)
         _assert_no_workspace_processes(tmp_path)
 
 
-def test_kill9_child_after_first_dispatch_replays_idempotent_write(tmp_path: Path) -> None:
+def test_kill9_child_retries_conditional_write_only_before_write_started(tmp_path: Path) -> None:
     workspace, store, parent_turn, alloc = _matrix_kill(tmp_path, "dispatch-after")
     try:
         assert alloc is not None
@@ -645,18 +650,15 @@ def test_kill9_child_after_first_dispatch_replays_idempotent_write(tmp_path: Pat
         _assert_conservation(store, PARENT_THREAD, parent_turn)
 
         scripts = _matrix_scripts("dispatch-after")
-        r = _resume(workspace, PARENT_THREAD, parent_turn, scripts["parent"][2:], confirm=True)
-        assert r.status is TurnStatus.COMPLETED and r.output == "parent done"
-        w1 = _results(store.read_items(PARENT_THREAD), "w1")[-1]
-        assert w1.payload.get("metadata", {}).get("state") == "interrupted"
-
+        _reconcile_wait(workspace, store, parent_turn, child_thread)
         rc1 = _resume(
             child_ws, child_thread, child_root, scripts["child"][1:], confirm=True,
             db_path=workspace / ".praxis" / "praxis.sqlite",
         )
         assert rc1.status is TurnStatus.COMPLETED
         child_items = store.read_items(child_thread)
-        assert len(_calls(child_items, "c1")) == 2
+        first, second = _calls(child_items, "c1")
+        assert second.payload["retry_of"] == first.item_id
         assert [i.payload.get("status") for i in _results(child_items, "c1")] == ["ok"]
         assert side.is_file()
         _assert_fully_settled(store, PARENT_THREAD, parent_turn)
@@ -696,7 +698,7 @@ def test_kill9_child_settle_before_status_write_interrupted_holds_share(tmp_path
             r = _resume(workspace, PARENT_THREAD, parent_turn, tail, reconcile={"s1": "ok"})
         assert r.status is TurnStatus.COMPLETED and r.output == "parent done"
         w1 = _results(store.read_items(PARENT_THREAD), "w1")[-1]
-        assert w1.payload.get("metadata", {}).get("state") == "interrupted"
+        assert w1.payload.get("evidence", {}).get("state") == "interrupted"
         rc = _resume(workspace, child_thread, child_root, [], confirm=True)
         assert rc.status is TurnStatus.COMPLETED and rc.output == "child done"
         _assert_fully_settled(store, PARENT_THREAD, parent_turn)
@@ -732,7 +734,7 @@ def test_kill9_child_settle_after_status_write_derived_release(tmp_path: Path) -
             r = _resume(workspace, PARENT_THREAD, parent_turn, tail, reconcile={"s1": "ok"})
         assert r.status is TurnStatus.COMPLETED and r.output == "parent done"
         w1 = _results(store.read_items(PARENT_THREAD), "w1")[-1]
-        assert w1.payload.get("metadata", {}).get("state") == "done"
+        assert w1.payload.get("evidence", {}).get("state") == "done"
         marks = [
             i for i in store.read_items(str(alloc["child_thread_id"]))
             if i.kind == ItemKind.TURN_STATUS and i.payload.get("to") == "completed"
@@ -931,7 +933,7 @@ def test_cancel_race_cascade_first_blocks_child_dispatch(tmp_path: Path) -> None
     try:
         _poll(lambda: (barrier / "child-ready").exists(), "child ready before dispatch", procs=[a])
         child_items = store.read_items("race-child")
-        assert _of_kind(child_items, ItemKind.MODEL_RESPONSE) and not _of_kind(child_items, ItemKind.TOOL_CALL)
+        assert _of_kind(child_items, ItemKind.MODEL_RESPONSE) and not _of_kind(child_items, ItemKind.TOOL_DISPATCH)
         b = _start_race(tmp_path, workspace, {
             "role": "parent", "thread_id": PARENT_THREAD, "turn_id": parent_turn,
             "frames": parent_frames, "barrier": str(barrier), "mode": "parent-hold",
@@ -950,7 +952,7 @@ def test_cancel_race_cascade_first_blocks_child_dispatch(tmp_path: Path) -> None
         assert rb["status"] == "cancelled"
 
         child_items = store.read_items("race-child")
-        assert _of_kind(child_items, ItemKind.TOOL_CALL) == []  # 下一次 dispatch 必拒
+        assert _of_kind(child_items, ItemKind.TOOL_DISPATCH) == []  # 下一次 dispatch 必拒
         assert [i.payload.get("status") for i in _results(child_items, "c1")] == ["not_executed"]
         assert _of_kind(child_items, ItemKind.MODEL_ATTEMPT)  # 模型尝试痕迹可追
         cancels = _of_kind(child_items, ItemKind.CANCEL_REQUEST)

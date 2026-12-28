@@ -31,12 +31,12 @@ from praxis.protocol.events import Event, ModelResponseReceived, TurnStatusChang
 from praxis.protocol.hooks import HookOutcome, HookSetup, HookSpec
 from praxis.protocol.items import ItemKind
 from praxis.protocol.json import JsonValue
+from praxis.protocol.messages import ToolCall
 from praxis.protocol.models import (
     ModelEvent,
     ModelResponse,
     ModelSettings,
     ModelTextDelta,
-    ModelToolCall,
     Usage,
     WireRequest,
 )
@@ -44,22 +44,21 @@ from praxis.protocol.permission import Decision, PermissionContext
 from praxis.protocol.policy import PermissionPolicy
 from praxis.protocol.sandbox import ToolExecContext
 from praxis.protocol.tools import (
+    BoundCall,
     CancellationMode,
     InterruptBehavior,
     ResolvedUse,
-    ResultStatus,
     Tool,
-    ToolCall,
-    ToolContentBlock,
     ToolDefinition,
     ToolEffect,
-    ToolResult,
+    ToolReturn,
     args_digest,
     json_schema_input,
 )
 from praxis.store.log import ItemEntry, Store
 from praxis.store.turns import create_turn, get_turn
 from praxis.tools.builtins.filesystem import create_read_tool, create_write_tool
+from tests.praxis.tool_facts import allow_permission
 
 THREAD = "thread-1"
 TURN = "turn-1"
@@ -85,7 +84,7 @@ def _resp(
 ) -> ModelResponse:
     return ModelResponse(
         content=content,
-        tool_calls=tuple(ModelToolCall(call_id=c, name=n, arguments=a) for c, n, a in calls),
+        tool_calls=tuple(ToolCall(call_id=c, name=n, input=a) for c, n, a in calls),
         usage=Usage(input_tokens=3, output_tokens=5),
         finish_reason="tool_calls" if calls else "stop",
         reasoning=reasoning,
@@ -119,20 +118,13 @@ def _toy_tool(
 ) -> Tool:
     validate = json_schema_input(_EMPTY_SCHEMA)
 
-    async def run(
-        arguments: Mapping[str, JsonValue], exec_ctx: ToolExecContext
-    ) -> ToolResult:
+    async def run(arguments: Mapping[str, JsonValue], exec_ctx: ToolExecContext) -> ToolReturn:
         if on_run is not None:
             on_run()
         if hang is not None:
             hang.set()
             await asyncio.sleep(30)
-        return ToolResult(
-            tool_call_id="pending",
-            tool_name=name,
-            content=(ToolContentBlock(type="text", data={"text": f"{name}:ok"}),),
-            status=ResultStatus.OK,
-        )
+        return ToolReturn(output=f"{name}:ok")
 
     return Tool(
         definition=ToolDefinition(name=name, description=f"{name} toy", input_schema=_EMPTY_SCHEMA),
@@ -190,7 +182,7 @@ def test_multitool_turn_completes(store: Store, bus: Any, workspace: Path) -> No
     assert result.turn_id == TURN and result.reason == "model_finished"
     assert result.pending_approvals == () and result.unknown_calls == ()
     kinds = [i.kind for i in store.read_items(THREAD)]
-    assert kinds.count(ItemKind.TOOL_CALL) == 2 and kinds.count(ItemKind.TOOL_RESULT) == 2
+    assert kinds.count(ItemKind.TOOL_DISPATCH) == 2 and kinds.count(ItemKind.TOOL_RESULT) == 2
     assert kinds.count(ItemKind.MODEL_RESPONSE) == 2
     assert (workspace / "note.txt").read_text() == "hello multitool"
     turn = get_turn(store, TURN)
@@ -212,17 +204,17 @@ def test_shared_calls_overlap_and_keep_exclusive_barriers(
     ran_after: list[bool] = []
     after = _toy_tool("after", on_run=lambda: ran_after.append(exclusive_finished.is_set()))
 
-    async def run_first(args: Mapping[str, JsonValue], ctx: ToolExecContext) -> ToolResult:
+    async def run_first(args: Mapping[str, JsonValue], ctx: ToolExecContext) -> ToolReturn:
         await asyncio.wait_for(second_finished.wait(), 1)
         first_finished.set()
         return await first.run(args, ctx)
 
-    async def run_second(args: Mapping[str, JsonValue], ctx: ToolExecContext) -> ToolResult:
+    async def run_second(args: Mapping[str, JsonValue], ctx: ToolExecContext) -> ToolReturn:
         assert not first_finished.is_set()
         second_finished.set()
         return await second.run(args, ctx)
 
-    async def run_exclusive(args: Mapping[str, JsonValue], ctx: ToolExecContext) -> ToolResult:
+    async def run_exclusive(args: Mapping[str, JsonValue], ctx: ToolExecContext) -> ToolReturn:
         assert first_finished.is_set() and second_finished.is_set()
         await asyncio.sleep(0)
         exclusive_finished.set()
@@ -249,7 +241,7 @@ def test_shared_calls_overlap_and_keep_exclusive_barriers(
     ]
     assert all(i.payload["status"] == "ok" for i in items if i.kind == ItemKind.TOOL_RESULT)
     assert adapter.last_request is not None
-    assert tuple(m.tool_call_id for m in adapter.last_request.messages if m.role == "tool") == names
+    assert tuple(m.result.call_id for m in adapter.last_request.messages if m.role == "tool") == names
 
 
 @pytest.mark.parametrize("cancel", [False, True])
@@ -270,7 +262,7 @@ def test_shared_batch_drains_before_pause_or_cancel(
 
     monkeypatch.setattr(permission, "decide", decide)
 
-    async def hold_read(args: Mapping[str, JsonValue], ctx: ToolExecContext) -> ToolResult:
+    async def hold_read(args: Mapping[str, JsonValue], ctx: ToolExecContext) -> ToolReturn:
         nonlocal running_count, drained_count
         running_count += 1
         if running_count == 2:
@@ -397,13 +389,35 @@ def test_failure_settles_all_tool_windows_and_open_model_claims(store: Store, bu
     })])
     for started in (True, False):
         call_id = "same-id"
-        declaration, = store.append_items(THREAD, TURN, [ItemEntry(ItemKind.MODEL_RESPONSE, {
-            "content": "", "tool_calls": ({"call_id": call_id, "name": "noop", "arguments": {}},),
-        })])
+        (declaration,) = store.append_items(
+            THREAD,
+            TURN,
+            [
+                ItemEntry(
+                    ItemKind.MODEL_RESPONSE,
+                    {
+                        "content": "",
+                        "tool_calls": ({"type": "tool_call", "call_id": call_id, "name": "noop", "input": {}},),
+                    },
+                )
+            ],
+        )
         if started:
-            store.append_items(THREAD, TURN, [ItemEntry(ItemKind.TOOL_CALL, {
-                "call_id": call_id, "tool_name": "noop", "window_seq": declaration.seq,
-            })])
+            store.append_items(
+                THREAD,
+                TURN,
+                [
+                    ItemEntry(
+                        ItemKind.TOOL_DISPATCH,
+                        {
+                            "permission": allow_permission(),
+                            "call_id": call_id,
+                            "name": "noop",
+                            "declaration_seq": declaration.seq,
+                        },
+                    )
+                ],
+            )
     store.append_items(THREAD, TURN, [
         ItemEntry(ItemKind.MODEL_BUDGET_CLAIM, {"claim_id": "unstarted", "tokens": 100}),
         ItemEntry(ItemKind.MODEL_BUDGET_CLAIM, {"claim_id": "dispatched", "tokens": 100}),
@@ -515,10 +529,19 @@ def test_stop_continuation_preserves_shared_step_budget_after_child_spends_last_
         request = ScriptedAdapter([_resp("")]).build_request([], [], ModelSettings())
         claim = child.start_model(request)
         assert claim is not None
-        child.settle_model(claim, Usage(1, 1), [ItemEntry(ItemKind.MODEL_RESPONSE, {
-            "content": "",
-            "tool_calls": ({"call_id": "read-child", "name": "read", "arguments": {}},),
-        })])
+        child.settle_model(
+            claim,
+            Usage(1, 1),
+            [
+                ItemEntry(
+                    ItemKind.MODEL_RESPONSE,
+                    {
+                        "content": "",
+                        "tool_calls": ({"type": "tool_call", "call_id": "read-child", "name": "read", "input": {}},),
+                    },
+                )
+            ],
+        )
         return HookOutcome("blocked", "continue")
 
     hooks = HookSetup((HookSpec("final-check", "1", "Stop", ("/bin/true",), str(workspace)),), spend_child_step)
@@ -643,26 +666,28 @@ def test_resume_calls_execute_then_complete(
                 kind=ItemKind.APPROVAL_DECISION,
                 payload={
                     "call_id": "c1",
-                    "verdict": "allow",
-                    "args_digest": args_digest(args),
+                    "decision": "allow",
+                    "source": "user",
+                    "request_seq": next(
+                        i.seq for i in store.read_turn_items(TURN) if i.kind == ItemKind.APPROVAL_REQUEST
+                    ),
+                    "input_hash": args_digest(args),
                     "destination": "session",
                     "policy_revision": PermissionPolicy().revision,
-                    "window_seq": declaration_seq,
+                    "declaration_seq": declaration_seq,
                 },
             )
         ],
     )
     transition(store, bus, TURN, TurnStatus.RUNNING, reason="resumed")
 
-    resumed = asyncio.run(
-        run_turn(deps, state, resume_calls=[ToolCall("c1", "write", args, declaration_seq)])
-    )
+    resumed = asyncio.run(run_turn(deps, state, resume_calls=[BoundCall("c1", "write", args, declaration_seq)]))
 
     assert resumed.status is TurnStatus.COMPLETED and resumed.output == "完成"
     assert resumed.pending_approvals == ()  # 已有 decision 的 call 不再计入待批
     assert (workspace / "note.txt").read_text() == "hello resume"
     kinds = [i.kind for i in store.read_turn_items(TURN)]
-    assert kinds.count(ItemKind.TOOL_CALL) == 1  # 重放只执行一次
+    assert kinds.count(ItemKind.TOOL_DISPATCH) == 1  # 重放只执行一次
     assert kinds.count(ItemKind.TOOL_RESULT) == 1
     assert kinds.count(ItemKind.APPROVAL_REQUEST) == 1
     assert kinds.count(ItemKind.MODEL_RESPONSE) == 2
@@ -679,9 +704,9 @@ def test_unknown_tool_calls_surface_in_result(store: Store, bus: Any, workspace:
     assert result.status is TurnStatus.COMPLETED
     assert result.unknown_calls == ("c9",)
     items = store.read_turn_items(TURN)
-    assert [i.kind for i in items].count(ItemKind.TOOL_CALL) == 0  # 未知工具不落 tool_call
+    assert [i.kind for i in items].count(ItemKind.TOOL_DISPATCH) == 0  # 未知工具不落 tool_call
     err = [i for i in items if i.kind == ItemKind.TOOL_RESULT][0]
-    assert err.payload["error_code"] == "unknown_tool"
+    assert err.payload["error"]["code"] == "unknown_tool"
 
 
 def test_loop_keeps_the_newest_identical_read_without_skipping_dispatch(store, bus, workspace):
@@ -696,15 +721,15 @@ def test_loop_keeps_the_newest_identical_read_without_skipping_dispatch(store, b
 
     items = store.read_turn_items(TURN)
     receipts = [item for item in items if item.kind == ItemKind.TOOL_RESULT]
-    assert len([item for item in items if item.kind == ItemKind.TOOL_CALL]) == len(receipts) == 3
-    assert all(item.payload["content"][0]["data"]["text"] == body for item in receipts)
+    assert len([item for item in items if item.kind == ItemKind.TOOL_DISPATCH]) == len(receipts) == 3
+    assert all(item.payload["output"]["text"] == body for item in receipts)
     tools = [m for m in adapter.last_request.messages if m.role == "tool"]
-    assert [m.tool_call_id for m in tools] == ["r0", "r1", "r2"]
-    assert [body in m.content for m in tools] == [False, False, True]
-    assert all(f"seq:{receipts[-1].seq}" in m.content for m in tools)
-    assert "unchanged" in tools[-1].content
+    assert [m.result.call_id for m in tools] == ["r0", "r1", "r2"]
+    assert tools[-1].result.output["text"] == body
+    assert all(body not in m.content for m in tools[:-1])
+    assert all(f"seq:{receipts[-1].seq}" in m.content for m in tools[:-1])
     answer = next(item for item in reversed(items) if item.kind == ItemKind.MODEL_RESPONSE)
-    assert answer.payload["request_basis"]["repeated_reads"] == {str(receipts[-1].seq): receipts[-2].seq}
+    assert answer.payload["context"]["repeated_reads"] == {str(receipts[-1].seq): receipts[-2].seq}
 
 
 @pytest.mark.parametrize("change", ["path", "bytes", "offset"])
@@ -731,7 +756,9 @@ def test_loop_preserves_distinct_observations_even_with_matching_text(store, bus
         "read": create_read_tool(workspace), "intervene": _toy_tool("intervene", on_run=edit),
     })
     assert asyncio.run(run_turn(deps, TurnState(TURN, THREAD))).status is TurnStatus.COMPLETED
-    tools = {m.tool_call_id: m.content for m in adapter.last_request.messages if m.role == "tool"}
+    tools = {
+        m.result.call_id: m.result.output["text"] for m in adapter.last_request.messages if m.result and m.result.call_id in ("a", "c")
+    }
     assert tools["a"] == body and tools["c"] == (workspace / second["path"]).read_text()
 
 
@@ -742,9 +769,9 @@ def test_repeated_partial_reads_keep_both_pages_and_do_not_claim_files_unchanged
     adapter = ScriptedAdapter([_resp("", ((cid, "read", args),)) for cid in ("a", "b")] + [_resp("done")])
     deps = _deps(store, bus, workspace, adapter, {"read": create_read_tool(workspace)})
     assert asyncio.run(run_turn(deps, TurnState(TURN, THREAD))).status is TurnStatus.COMPLETED
-    tools = [m.content for m in adapter.last_request.messages if m.role == "tool"]
+    tools = [m.result.output for m in adapter.last_request.messages if m.role == "tool"]
     # A repeated partial observation must still carry both the cursor and the complete page.
-    assert tools == ["[truncated=true size_bytes=6000 next_offset=2048]\n" + "abcd" * 512] * 2
+    assert tools == [{"truncated": True, "size_bytes": 6000, "next_offset": 2048, "text": "abcd" * 512}] * 2
 
 
 def test_loop_restores_prior_observation_after_checkpoint_and_reopen(store, bus, workspace):
@@ -768,4 +795,6 @@ def test_loop_restores_prior_observation_after_checkpoint_and_reopen(store, bus,
     resumed = _deps(store, bus, workspace, adapter, {"read": read})
     assert asyncio.run(run_turn(resumed, TurnState(TURN, THREAD))).status is TurnStatus.COMPLETED
     tool, = [m for m in adapter.last_request.messages if m.role == "tool"]
-    assert body in tool.content and f"seq:{receipt.seq}" in tool.content and "unchanged" in tool.content
+    assert tool.result.output["text"] == body
+    latest = next(i for i in reversed(store.read_turn_items(TURN)) if i.kind == ItemKind.MODEL_RESPONSE)
+    assert list(latest.payload["context"]["repeated_reads"].values()) == [receipt.seq]

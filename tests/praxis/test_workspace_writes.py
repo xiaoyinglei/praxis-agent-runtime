@@ -60,7 +60,7 @@ def test_writer_rechecks_permissions_after_checkpoint_capture(
             await session.submit("Edit note.txt")
             items = session.items()
             assert _tool_result(items, "write")["status"] == "denied"
-            assert all(item.kind != ItemKind.TOOL_CALL for item in items)
+            assert all(item.kind != ItemKind.TOOL_DISPATCH for item in items)
             assert destination.read_text(encoding="utf-8") == "before"
         finally:
             await session.aclose()
@@ -75,7 +75,9 @@ def test_distinct_threads_serialize_real_writes_by_workspace(tmp_path: Path) -> 
     store = _open_store(workspace)
     contenders: list[subprocess.Popen[bytes]] = []
     try:
-        _wait_for(store, "first", first, lambda items: any(i.kind == ItemKind.TOOL_CALL for i in items), "first write")
+        _wait_for(
+            store, "first", first, lambda items: any(i.kind == ItemKind.TOOL_DISPATCH for i in items), "first write"
+        )
         contenders.append(_start_child(tmp_path, workspace, _write_reply("same.txt", "second"), "second", "second"))
         contenders.append(_start_child(tmp_path, other, _write_reply("same.txt", "other"), "other", "other"))
         _wait_for(
@@ -84,7 +86,7 @@ def test_distinct_threads_serialize_real_writes_by_workspace(tmp_path: Path) -> 
         )
         _finish(contenders[1])
         assert (other / "same.txt").read_text() == "other"
-        assert all(item.kind != ItemKind.TOOL_CALL for item in store.read_items("second"))
+        assert all(item.kind != ItemKind.TOOL_DISPATCH for item in store.read_items("second"))
         assert not (workspace / "same.txt").exists()
         (workspace / "release-write").touch()
         _finish(first)
@@ -92,7 +94,7 @@ def test_distinct_threads_serialize_real_writes_by_workspace(tmp_path: Path) -> 
         assert _tool_result(store.read_items("first"), "write")["status"] == "ok"
         # A lease serializes writers. It does not authorize replacing another thread's new file.
         refusal = _tool_result(store.read_items("second"), "write")
-        assert refusal["status"] == "error" and refusal["error_code"] == "baseline_required"
+        assert refusal["status"] == "error" and refusal["error"]["code"] == "baseline_required"
         assert (workspace / "same.txt").read_text() == "first"
         fresh = _tool_resp("read", "read", {"path": "same.txt"})
         retry = _start_child(tmp_path, workspace, [fresh, *_write_reply("same.txt", "second")], "retry", "retry")
@@ -133,7 +135,9 @@ def test_writer_rechecks_after_acquiring_ownership(tmp_path: Path, disposition: 
     path = workspace / "candidate.txt"
     path.symlink_to("original.txt")
     try:
-        _wait_for(store, "first", first, lambda items: any(i.kind == ItemKind.TOOL_CALL for i in items), "first write")
+        _wait_for(
+            store, "first", first, lambda items: any(i.kind == ItemKind.TOOL_DISPATCH for i in items), "first write"
+        )
         second = _start_child(tmp_path, workspace, _write_reply("candidate.txt", "second"), "second", "implicit-policy")
         items = _wait_for(
             store, "second", second, lambda items: any(i.kind == ItemKind.MODEL_RESPONSE for i in items),
@@ -141,7 +145,7 @@ def test_writer_rechecks_after_acquiring_ownership(tmp_path: Path, disposition: 
         )
         # The contender has already resolved its target and decided while the owner holds the lock.
         time.sleep(0.15)
-        assert all(item.kind != ItemKind.TOOL_CALL for item in store.read_items("second"))
+        assert all(item.kind != ItemKind.TOOL_DISPATCH for item in store.read_items("second"))
         if disposition == "cancel":
             controller = open_session(workspace, ScriptedAdapter([]), thread_id="second")
             try:
@@ -178,7 +182,9 @@ def test_approval_request_does_not_wait_for_workspace_writer(tmp_path: Path) -> 
     first = _start_child(tmp_path, workspace, _write_reply("first.txt", "first"), "first", "hold-write")
     store = _open_store(workspace)
     try:
-        _wait_for(store, "first", first, lambda items: any(i.kind == ItemKind.TOOL_CALL for i in items), "first write")
+        _wait_for(
+            store, "first", first, lambda items: any(i.kind == ItemKind.TOOL_DISPATCH for i in items), "first write"
+        )
 
         async def request_approval() -> None:
             adapter = ScriptedAdapter([_response(reply) for reply in _write_reply("pending", "value")])

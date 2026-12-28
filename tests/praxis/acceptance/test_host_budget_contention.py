@@ -60,9 +60,18 @@ def test_public_cli_pauses_on_scripted_usage_and_extends_same_turn(tmp_path: Pat
     workspace.mkdir()
     usage = {"input_tokens": 5, "output_tokens": 5}
     frames = [
-        {"content": "", "usage": usage, "tool_calls": [{
-            "call_id": f"list-{index}", "name": "list_files", "arguments": {},
-        }]}
+        {
+            "content": "",
+            "usage": usage,
+            "tool_calls": [
+                {
+                    "type": "tool_call",
+                    "call_id": f"list-{index}",
+                    "name": "list_files",
+                    "input": {},
+                }
+            ],
+        }
         for index in (1, 2)
     ]
     finish = {"content": "done after extension", "usage": usage}

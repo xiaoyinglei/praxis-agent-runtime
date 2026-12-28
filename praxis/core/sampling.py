@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import math
 import time
-from collections.abc import AsyncIterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+from sqlite3 import Connection
 from typing import TYPE_CHECKING, Literal, cast
+from uuid import uuid4
 
-from praxis.protocol.events import ModelOutputDelta, ModelOutputPreview, ModelRetried
+from praxis.core.tool_discovery import registration
+from praxis.protocol.events import ModelOutputDelta, ModelOutputPreview, ModelResponseReceived, ModelRetried
 from praxis.protocol.items import Item, ItemKind
 from praxis.protocol.json import JsonValue
 from praxis.protocol.models import (
@@ -19,29 +22,32 @@ from praxis.protocol.models import (
     ModelToolCallDelta,
     Usage,
     WireRequest,
+    assemble_model_events,
+    collect_events,
     usage_payload,
 )
-from praxis.protocol.retry import AttemptOutcome, AttemptRecord, RetryAtSource
+from praxis.protocol.retry import AttemptOutcome, AttemptRecord, RetryAtSource, clock_floor, proven_not_sent
 from praxis.store.log import ItemEntry
+from praxis.store.tool_records import snapshot
 
 if TYPE_CHECKING:
+    from praxis.core.request import PreparedRequest
     from praxis.core.turn import TurnDeps, TurnState
 
 
 def model_response_entry(
-    resp: ModelResponse, *, reject_calls: bool = False, completion_input_seq: int | None = None,
-    reasoning_scope: str | None = None, request_basis: Mapping[str, JsonValue] | None = None,
+    resp: ModelResponse,
+    *,
+    reject_calls: bool = False,
+    completion_input_seq: int | None = None,
+    reasoning_scope: str | None = None,
+    request_basis: Mapping[str, JsonValue] | None = None,
 ) -> ItemEntry:
-    """payload 约定(Task 14/recovery 消费,勿漂移):tool_calls 条目为
-    {call_id, name, arguments},arguments 缺席即 {}——to_messages 按同一形状重建。
-    reasoning 是独立键，可按来源回传给要求此字段的提供商。"""
-    calls: tuple[JsonValue, ...] = tuple(
-        {"call_id": c.call_id, "name": c.name, "arguments": c.arguments} for c in resp.tool_calls
-    )
+    """Store declarations and usage for replay. Provider-specific reasoning stays separate from visible text."""
+    calls: tuple[JsonValue, ...] = tuple(c.block() for c in resp.tool_calls)
     payload: dict[str, JsonValue] = {
         "content": resp.content,
         "tool_calls": () if reject_calls else calls,
-        # H-1:D2 契约的完整 usage(source/cached/reasoning 不再丢)。
         "usage": usage_payload(resp.usage),
         "finish_reason": resp.finish_reason,
         "termination": resp.termination,
@@ -49,7 +55,7 @@ def model_response_entry(
         "reasoning": resp.reasoning,
     }
     if request_basis is not None:
-        payload["request_basis"] = request_basis
+        payload["request"] = request_basis
     if reject_calls:
         payload["rejected_tool_calls"] = calls
     if reasoning_scope is not None:
@@ -69,13 +75,7 @@ def _epoch_value(value: object) -> float | None:
 
 
 def attempt_records_from_items(items: Sequence[Item]) -> list[AttemptRecord]:
-    """从本 turn 的 item 重建尝试记录(畸形 payload fail-open 跳过)。
-
-    调用方传入本 turn 的 item 序列(``item.turn_id == turn_id``);本函数只
-    认识 kind,对未知/畸形 payload 一律跳过——读路径不因一条坏记录炸 turn。
-    ``model_attempt`` 是 append-only 事实,重试机制与 clock floor 都只读它,
-    因此跨进程重启无需第二本调度账(B27 在结构上消亡)。
-    """
+    """Rebuild retry timing from committed attempts, skipping malformed historical entries."""
     records: list[AttemptRecord] = []
     for item in items:
         if item.kind != ItemKind.MODEL_ATTEMPT:
@@ -219,3 +219,114 @@ async def preview_stream(
     finally:
         if not completed:
             deps.bus.emit(ModelOutputPreview(state.turn_id, attempt, "discard"))
+
+
+async def sample_step(
+    deps: TurnDeps,
+    state: TurnState,
+    adapter: ModelAdapter,
+    request: PreparedRequest,
+    *,
+    observed_seq: int,
+    attempts: list[AttemptRecord],
+    use_tail: bool,
+    authorize_dispatch: Callable[[Connection], None] | None,
+) -> tuple[ModelResponse, int]:
+    """Settle the provider attempt and commit its declaration window before returning calls."""
+    dispatched_at = 0.0
+    claim_id: str | None = None
+    preview_attempt = ""
+    start_index = len(attempts)
+
+    def settle_failure(previous: AttemptRecord) -> None:
+        nonlocal claim_id, start_index
+        if claim_id is not None and deps.budget is not None:
+            deps.budget.fail_model(claim_id, not_sent=proven_not_sent(previous))
+            claim_id = None
+        persist_attempts(deps, state, attempts, start_index)
+        start_index = len(attempts)
+
+    def stream_factory() -> AsyncIterator[ModelEvent]:
+        nonlocal claim_id, dispatched_at, preview_attempt
+        if deps.budget is not None:
+            claim_id = deps.budget.start_model(
+                request.wire,
+                use_tail=use_tail and not dispatched_at,
+                authorize_dispatch=authorize_dispatch,
+            )
+        elif authorize_dispatch is not None:
+            deps.store.snapshot(authorize_dispatch)
+        dispatched_at = time.time()
+        preview_attempt = uuid4().hex
+        return preview_stream(deps, state, adapter, request.wire, preview_attempt)
+
+    if deps.retry_stream is None:
+        try:
+            events = await collect_events(stream_factory())
+        except Exception as exc:
+            if deps.budget is not None:
+                deps.budget.fail_model_exception(claim_id, exc)
+            raise
+    else:
+        floor = clock_floor(attempts, time.time())
+        try:
+            if deps.budget is None:
+                events = await deps.retry_stream(stream_factory, attempts, floor)
+            else:
+                events = await deps.retry_stream(stream_factory, attempts, floor, on_failure=settle_failure)
+        except Exception:
+            persist_attempts(deps, state, attempts, start_index)
+            raise
+        output_started = any(
+            isinstance(event, (ModelTextDelta, ModelReasoningDelta, ModelToolCallDelta)) for event in events
+        )
+        attempts.append(
+            AttemptRecord(
+                attempt=len(attempts),
+                kind="ok",
+                retry_at=None,
+                dispatched_at=dispatched_at or time.time(),
+                output_started=output_started,
+                outcome="ok",
+            )
+        )
+        persist_attempts(deps, state, attempts, start_index)
+
+    def save_tools(conn: Connection) -> None:
+        visible = {tool.definition.name for tool in request.tools.candidate_tools}
+        for name in visible | request.tools.discoverable_names:
+            tool = request.tools.tools_by_name[name]
+            snapshot(conn, registration(tool))
+            if tool.config_snapshot is not None:
+                snapshot(conn, tool.config_snapshot)
+
+    deps.store.transact(save_tools)
+    response = assemble_model_events(events)
+    emit_output_deltas(deps, state, events)
+    # Keep incomplete or malformed declarations for audit without executing any of them.
+    entries = [
+        model_response_entry(
+            response,
+            reject_calls=response.termination != "tools" and bool(response.tool_calls),
+            completion_input_seq=observed_seq if response.termination == "answer" else None,
+            reasoning_scope=request.wire.reasoning_scope,
+            request_basis=request.basis,
+        )
+    ]
+    appended = (
+        deps.budget.settle_model(claim_id, response.usage, entries)
+        if deps.budget is not None
+        else deps.store.append_items(state.thread_id, state.turn_id, entries)
+    )
+    window_seq = appended[0].seq
+    deps.bus.emit(
+        ModelOutputPreview(
+            state.turn_id,
+            preview_attempt,
+            "commit",
+            response_seq=window_seq,
+            usage=response.usage,
+        )
+    )
+    deps.bus.emit(ModelResponseReceived(turn_id=state.turn_id, content_preview=response.content[:200]))
+    return response, window_seq

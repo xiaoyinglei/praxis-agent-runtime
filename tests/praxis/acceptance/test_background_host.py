@@ -22,10 +22,10 @@ from praxis.interfaces.sdk import (
     HostJobs,
     ItemKind,
     ModelResponse,
-    ModelToolCall,
     PermissionPolicy,
     ScriptedAdapter,
     Session,
+    ToolCall,
     ToolRule,
     Turn,
     Usage,
@@ -129,17 +129,45 @@ def _turn_with_status(controls: Session, status: str) -> Turn | None:
 def test_steer_and_approval_continue_the_same_background_turn(cli: HostCLI, tmp_path: Path) -> None:
     script = tmp_path / "model.json"
     content = "approved via the control client\n"
-    script.write_text(json.dumps([
-        {"content": "", "tool_calls": [{"call_id": "write-note", "name": "write",
-                                        "arguments": {"path": "note.txt", "content": content}}]},
-        {"content": "the note is ready"},
-    ]), encoding="utf-8")
+    script.write_text(
+        json.dumps(
+            [
+                {
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "type": "tool_call",
+                            "call_id": "write-note",
+                            "name": "write",
+                            "input": {"path": "note.txt", "content": content},
+                        }
+                    ],
+                },
+                {"content": "the note is ready"},
+            ]
+        ),
+        encoding="utf-8",
+    )
     host_script = tmp_path / "background.json"
-    host_script.write_text(json.dumps([
-        {"content": "", "tool_calls": [{"call_id": "old-write", "name": "write",
-                                        "arguments": {"path": "note.txt", "content": "stale"}}]},
-        *json.loads(script.read_text(encoding="utf-8")),
-    ]), encoding="utf-8")
+    host_script.write_text(
+        json.dumps(
+            [
+                {
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "type": "tool_call",
+                            "call_id": "old-write",
+                            "name": "write",
+                            "input": {"path": "note.txt", "content": "stale"},
+                        }
+                    ],
+                },
+                *json.loads(script.read_text(encoding="utf-8")),
+            ]
+        ),
+        encoding="utf-8",
+    )
     (cli.db.parent).mkdir()
     policy = PermissionPolicy(tools=(ToolRule(pattern="write", decision="ask"),))
     (cli.db.parent / "permissions.json").write_text(policy.model_dump_json(), encoding="utf-8")
@@ -155,7 +183,7 @@ def test_steer_and_approval_continue_the_same_background_turn(cli: HostCLI, tmp_
         (approval,) = controls.result(turn.turn_id).pending_approvals
         assert approval.call_id == "write-note"
         stale = [item for item in controls.items() if item.payload.get("call_id") == "old-write"]
-        assert not any(item.kind == ItemKind.TOOL_CALL for item in stale)
+        assert not any(item.kind == ItemKind.TOOL_DISPATCH for item in stale)
         assert [item.payload["status"] for item in stale if item.kind == ItemKind.TOOL_RESULT] == ["not_executed"]
         cursor = max(item.seq for item in controls.items())
         note = cli.workspace / "note.txt"
@@ -318,12 +346,28 @@ asyncio.run(session.submit("Keep my original input."))
 def test_foreground_resume_does_not_transfer_a_later_pause_to_host(cli: HostCLI, tmp_path: Path) -> None:
     script = tmp_path / "model.json"
     foreground_script = tmp_path / "foreground.json"
-    first_call = {"content": "", "tool_calls": [
-        {"call_id": "first", "name": "write", "arguments": {"path": "first.txt", "content": "one"}},
-    ]}
-    second_call = {"content": "", "tool_calls": [
-        {"call_id": "second", "name": "write", "arguments": {"path": "second.txt", "content": "two"}},
-    ]}
+    first_call = {
+        "content": "",
+        "tool_calls": [
+            {
+                "type": "tool_call",
+                "call_id": "first",
+                "name": "write",
+                "input": {"path": "first.txt", "content": "one"},
+            },
+        ],
+    }
+    second_call = {
+        "content": "",
+        "tool_calls": [
+            {
+                "type": "tool_call",
+                "call_id": "second",
+                "name": "write",
+                "input": {"path": "second.txt", "content": "two"},
+            },
+        ],
+    }
     script.write_text(json.dumps([first_call, second_call, {"content": "finished"}]), encoding="utf-8")
     foreground_script.write_text(json.dumps([second_call]), encoding="utf-8")
     cli.db.parent.mkdir()
@@ -418,14 +462,20 @@ def test_invalid_queued_workspace_policy_is_rejected_without_running(cli: HostCL
     try:
         job = HostJobs(submission).enqueue_start("bad-workspace-policy", "Do not start.")
         execution = open_session(
-            broken, ScriptedAdapter([
-                ModelResponse(
-                    content="", tool_calls=(ModelToolCall("write", "write", {"path": "done.txt", "content": "done"}),),
-                    usage=Usage(0, 0), finish_reason="tool_calls",
-                ),
-                ModelResponse(content="finished", tool_calls=(), usage=Usage(0, 0), finish_reason="stop"),
-            ]),
-            thread_id="stale-thread", db_path=cli.db,
+            broken,
+            ScriptedAdapter(
+                [
+                    ModelResponse(
+                        content="",
+                        tool_calls=(ToolCall("write", "write", {"path": "done.txt", "content": "done"}),),
+                        usage=Usage(0, 0),
+                        finish_reason="tool_calls",
+                    ),
+                    ModelResponse(content="finished", tool_calls=(), usage=Usage(0, 0), finish_reason="stop"),
+                ]
+            ),
+            thread_id="stale-thread",
+            db_path=cli.db,
             policy=PermissionPolicy(tools=(ToolRule(pattern="write", decision="ask"),)),
         )
         try:

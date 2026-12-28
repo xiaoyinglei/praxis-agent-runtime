@@ -202,9 +202,9 @@ def test_live_multitool_turn_records_one_ok_attempt_per_request(tmp_path: Path) 
 
     result, items = asyncio.run(run_turn())
     assert result.status.value == "completed", (result.status, result.reason)
-    calls = [i for i in items if i.kind == ItemKind.TOOL_CALL]
+    calls = [i for i in items if i.kind == ItemKind.TOOL_DISPATCH]
     assert len(calls) >= 2, f"expected a real multi-tool turn, got calls={calls!r}"
-    assert {c.payload.get("tool_name") for c in calls} >= {"read"}
+    assert {c.payload.get("name") for c in calls} >= {"read"}
 
     responses = [i for i in items if i.kind == ItemKind.MODEL_RESPONSE]
     attempts = [i for i in items if i.kind == ItemKind.MODEL_ATTEMPT]

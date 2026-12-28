@@ -149,12 +149,30 @@ def test_atomic_write_enospc_keeps_prior_bytes_and_records_failed_tool(tmp_path:
     note = cli.workspace / "note.txt"
     note.write_bytes(b"previous bytes\n")
     script = tmp_path / "write.json"
-    script.write_text(json.dumps([
-        {"content": "", "tool_calls": [{"call_id": "baseline", "name": "read", "arguments": {"path": "note.txt"}}]},
-        {"content": "", "tool_calls": [{"call_id": "write-note", "name": "write",
-                         "arguments": {"path": "note.txt", "content": "replacement"}}]},
-        {"content": "response after the write attempt"},
-    ]))
+    script.write_text(
+        json.dumps(
+            [
+                {
+                    "content": "",
+                    "tool_calls": [
+                        {"type": "tool_call", "call_id": "baseline", "name": "read", "input": {"path": "note.txt"}}
+                    ],
+                },
+                {
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "type": "tool_call",
+                            "call_id": "write-note",
+                            "name": "write",
+                            "input": {"path": "note.txt", "content": "replacement"},
+                        }
+                    ],
+                },
+                {"content": "response after the write attempt"},
+            ]
+        )
+    )
     args = ("run", "Write a replacement note.", "--scripted", str(script))
     result = subprocess.run(
         [sys.executable, "-c", _NO_SPACE, *cli.args(*args)[2:]], env=cli.env, capture_output=True,

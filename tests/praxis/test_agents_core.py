@@ -50,7 +50,8 @@ from praxis.interfaces.sdk import ScriptedAdapter, open_session
 from praxis.protocol.budget import UNLIMITED, Limits, limits_payload
 from praxis.protocol.items import ItemKind
 from praxis.protocol.json import JsonValue
-from praxis.protocol.models import ModelResponse, ModelToolCall, Usage
+from praxis.protocol.messages import ToolCall, ToolError
+from praxis.protocol.models import ModelResponse, Usage
 from praxis.protocol.permission import PermissionUpdate
 from praxis.protocol.policy import ToolRule, path_access, resolve_policy
 from praxis.protocol.sandbox import ToolExecContext
@@ -58,12 +59,10 @@ from praxis.protocol.tools import (
     CancellationMode,
     InterruptBehavior,
     ResolvedUse,
-    ResultStatus,
     Tool,
-    ToolContentBlock,
     ToolDefinition,
     ToolEffect,
-    ToolResult,
+    ToolReturn,
     ToolTarget,
 )
 from praxis.protocol.workspaces import ChildWorkspaceRequiresGit
@@ -87,7 +86,7 @@ def _resp(
 ) -> ModelResponse:
     return ModelResponse(
         content=content,
-        tool_calls=tuple(ModelToolCall(call_id=c, name=n, arguments=a) for c, n, a in calls),
+        tool_calls=tuple(ToolCall(call_id=c, name=n, input=a) for c, n, a in calls),
         usage=usage,
         finish_reason="tool_calls" if calls else "stop",
     )
@@ -116,17 +115,12 @@ def _tool(
     )
 
 
-def _ok(name: str, text: str) -> ToolResult:
-    return ToolResult(
-        tool_call_id="pending",
-        tool_name=name,
-        content=(ToolContentBlock(type="text", data={"text": text}),),
-        status=ResultStatus.OK,
-    )
+def _ok(name: str, text: str) -> ToolReturn:
+    return ToolReturn(output=text)
 
 
 def _hang_tool(name: str, event: asyncio.Event) -> Tool:
-    async def run(arguments: Mapping[str, JsonValue], exec_ctx: ToolExecContext) -> ToolResult:
+    async def run(arguments: Mapping[str, JsonValue], exec_ctx: ToolExecContext) -> ToolReturn:
         await event.wait()
         return _ok(name, f"{name}:released")
 
@@ -152,7 +146,7 @@ def _spawn_probe(
     hold_event 非空时 spawn 后挂起父 turn(给测试窗口取消父)。
     """
 
-    async def run(arguments: Mapping[str, JsonValue], exec_ctx: ToolExecContext) -> ToolResult:
+    async def run(arguments: Mapping[str, JsonValue], exec_ctx: ToolExecContext) -> ToolReturn:
         manager = manager_holder[0]
         try:
             handle = await manager.spawn(
@@ -164,14 +158,7 @@ def _spawn_probe(
             )
         except (ChildGrantError, ChildLimitError, ValueError, RuntimeError) as exc:
             results.append(exc)
-            return ToolResult(
-                tool_call_id="pending",
-                tool_name="spawn_probe",
-                is_error=True,
-                status=ResultStatus.ERROR,
-                error_code="spawn_failed",
-                error_message=str(exc),
-            )
+            return ToolReturn(error=ToolError("spawn_failed", str(exc)))
         results.append(handle)
         if second_spawn:
             try:
@@ -1150,7 +1137,7 @@ def test_read_only_child_denies_write_tool(workspace: Path) -> None:
     results: list[Any] = []
     executed: list[str] = []
 
-    async def write_run(arguments: Mapping[str, JsonValue], exec_ctx: ToolExecContext) -> ToolResult:
+    async def write_run(arguments: Mapping[str, JsonValue], exec_ctx: ToolExecContext) -> ToolReturn:
         executed.append("write")
         return _ok("write_probe", "written")
 
@@ -1313,7 +1300,7 @@ def test_child_tool_table_excludes_agent_five(workspace: Path) -> None:
                 for item in parent.store.read_turn_items(handle.child_root_turn_id)
                 if item.kind == ItemKind.TOOL_RESULT
             ]
-            assert child_results[0].payload["error_code"] == "unknown_tool"
+            assert child_results[0].payload["error"]["code"] == "unknown_tool"
             assert "spawn_subagent" in AGENT_TOOL_NAMES
         finally:
             await manager.aclose()
@@ -1639,7 +1626,7 @@ def test_read_only_child_write_veto_and_always_isolation_survive_bare_resume(
     results: list[Any] = []
     executed: list[str] = []
 
-    async def write_run(arguments: Mapping[str, JsonValue], exec_ctx: ToolExecContext) -> ToolResult:
+    async def write_run(arguments: Mapping[str, JsonValue], exec_ctx: ToolExecContext) -> ToolReturn:
         executed.append("write")
         return _ok("write_probe", "written")
 
@@ -1704,7 +1691,7 @@ def test_read_only_child_write_veto_and_always_isolation_survive_bare_resume(
                 assert current.call_id == call_id
                 assert current.request_seq != status.pending_approvals[0].request_seq
                 assert not any(
-                    item.kind == ItemKind.TOOL_CALL and item.payload.get("call_id") == call_id
+                    item.kind == ItemKind.TOOL_DISPATCH and item.payload.get("call_id") == call_id
                     for item in parent.store.read_turn_items(handle.child_root_turn_id)
                 )
                 resumed = await child.resume(handle.child_root_turn_id, approval={current.call_id: "allow"})
@@ -1716,7 +1703,7 @@ def test_read_only_child_write_veto_and_always_isolation_survive_bare_resume(
             child_results = [
                 item
                 for item in parent.store.read_turn_items(handle.child_root_turn_id)
-                if item.kind == ItemKind.TOOL_RESULT and item.payload.get("tool_name") == "write_probe"
+                if item.kind == ItemKind.TOOL_RESULT and item.payload.get("name") == "write_probe"
             ]
             assert len(child_results) == 1
             assert child_results[0].payload["status"] == "denied"

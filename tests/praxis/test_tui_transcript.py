@@ -126,8 +126,12 @@ def test_turn_lines_keep_opening_and_recent_items_with_bounded_text() -> None:
 
 def _plan(seq: int, turn: str, step: str) -> Item:
     return _item(
-        seq, turn, ItemKind.TOOL_RESULT, tool_name="update_plan", status="ok",
-        metadata={"revision": 1, "plan": [{"step_id": "step", "step": step, "status": "in_progress"}]},
+        seq,
+        turn,
+        ItemKind.TOOL_RESULT,
+        name="update_plan",
+        status="ok",
+        evidence={"revision": 1, "plan": [{"step_id": "step", "step": step, "status": "in_progress"}]},
     )
 
 

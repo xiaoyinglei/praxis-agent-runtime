@@ -33,6 +33,7 @@ class PendingResolution:
     version: str | None = None
     hook: bool = False
     state: str = "unknown"
+    receipt_seq: int | None = None
 
 
 def _digest(value: object) -> str:
@@ -93,20 +94,21 @@ def pending_resolutions(
         return ()
     db = os.stat(database)
     scope = (str(database.resolve()), db.st_dev, db.st_ino, pause.thread_id, pause.turn_id, pause.item_id, pause.seq)
-    dispatches = {i.item_id: i for i in items if i.kind == ItemKind.TOOL_CALL}
+    dispatches = {i.item_id: i for i in items if i.kind == ItemKind.TOOL_DISPATCH}
     prepared = {
-        key: i for i in items if i.kind == ItemKind.WRITE_PREPARED
-        and isinstance(key := i.payload.get("dispatch_item_id"), str)
+        key: i
+        for i in items
+        if i.kind == ItemKind.WRITE_PREPARED and isinstance(key := i.payload.get("dispatch_id"), str)
     }
     pending: list[PendingResolution] = []
     confirm = ("confirm_ok", "confirm_failed")
     for call_id, receipts in unknown_tool_results(items).items():
         for window, item in receipts:
-            raw = item.payload.get("dispatch_item_id")
+            raw = item.payload.get("dispatch_id")
             dispatch_id = raw if isinstance(raw, str) else None
             dispatch = dispatches.get(dispatch_id or "")
             intent = dispatch.payload.get("recovery") if dispatch else None
-            name = item.payload.get("tool_name")
+            name = item.payload.get("name")
             if not isinstance(name, str):
                 continue
             actions: tuple[str, ...] = confirm
@@ -120,9 +122,20 @@ def pending_resolutions(
                 if state == "half_installed":
                     actions = ("restore_original",)
             key = _digest((scope, "tool", window, call_id, dispatch_id, item.item_id, item.seq, path, version, state))
-            pending.append(PendingResolution(
-                key, call_id, name, window, dispatch_id, actions, path, version, state=state,
-            ))
+            pending.append(
+                PendingResolution(
+                    key,
+                    call_id,
+                    name,
+                    window,
+                    dispatch_id,
+                    actions,
+                    path,
+                    version,
+                    state=state,
+                    receipt_seq=item.seq,
+                )
+            )
     for invocation_id, name in hooks.items():
         key = _digest((scope, "hook", invocation_id, name))
         pending.append(PendingResolution(key, invocation_id, name, None, None, confirm, hook=True))
@@ -145,6 +158,8 @@ def resolve_entries(targets: Sequence[PendingResolution], requested: Mapping[str
                 "feedback": f"reconciled by user: {action}",
             }))
             continue
+        if target.window_seq is None or target.dispatch_item_id is None or target.receipt_seq is None:
+            raise ValueError("resolution requires a dispatched call with an unknown outcome")
         text = f"reconciled by user: {action}"
         if action in ("keep_current", "restore_original"):
             evidence["observed_state"] = target.state
@@ -153,10 +168,18 @@ def resolve_entries(targets: Sequence[PendingResolution], requested: Mapping[str
             text = "User kept the current file. This write was not retried. Re-read before proposing any further edit."
         if action == "restore_original":
             text = "User restored the displaced original. This write was not applied. Read again before editing."
-        entries.append(text_result_entry(
-            target.call_id, target.tool_name, ResultStatus.OK if success else ResultStatus.ERROR,
-            text, evidence, window_seq=target.window_seq, dispatch_item_id=target.dispatch_item_id,
-        ))
+        entries.append(
+            text_result_entry(
+                target.call_id,
+                target.tool_name,
+                ResultStatus.OK if success else ResultStatus.ERROR,
+                text,
+                evidence,
+                declaration_seq=target.window_seq,
+                dispatch_item_id=target.dispatch_item_id,
+                resolves_seq=target.receipt_seq,
+            )
+        )
     return entries
 
 
@@ -164,11 +187,12 @@ def restore_original(
     observation: Sequence[Item], dispatch_id: str, tools: Mapping[str, Tool], workspace: Path,
     permissions: PermissionContext, fd: int,
 ) -> None:
-    dispatch = next(i for i in observation if i.item_id == dispatch_id and i.kind == ItemKind.TOOL_CALL)
-    marker = next(i for i in observation if i.kind == ItemKind.WRITE_PREPARED
-                  and i.payload.get("dispatch_item_id") == dispatch_id)
+    dispatch = next(i for i in observation if i.item_id == dispatch_id and i.kind == ItemKind.TOOL_DISPATCH)
+    marker = next(
+        i for i in observation if i.kind == ItemKind.WRITE_PREPARED and i.payload.get("dispatch_id") == dispatch_id
+    )
     intent = dispatch.payload["recovery"]
-    tool = tools.get(str(dispatch.payload["tool_name"]))
+    tool = tools.get(str(dispatch.payload["name"]))
     if (
         dispatch.payload.get("source") != "builtin" or not isinstance(intent, Mapping)
         or tool is None or tool.source != "builtin" or tool.restore_write is None

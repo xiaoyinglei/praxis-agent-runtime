@@ -35,14 +35,15 @@ from praxis.adapters.sandbox.compile import compile_sandbox, finalize_sandbox
 from praxis.core import recovery
 from praxis.core.events import EventBus
 from praxis.core.locks import WorkspaceWriteLock
-from praxis.core.pipeline import ExecCtx, execute
+from praxis.core.pipeline import ExecCtx
 from praxis.process_identity import in_process_group, may_own_process, process_birth_identity
 from praxis.protocol.floor import command_jobs_dir
 from praxis.protocol.items import ItemKind
+from praxis.protocol.messages import ToolCall
 from praxis.protocol.permission import PermissionContext
 from praxis.protocol.policy import NetworkPolicy, PermissionPolicy
 from praxis.protocol.sandbox import ToolExecContext
-from praxis.protocol.tools import ToolCall, ToolEffect
+from praxis.protocol.tools import ToolEffect
 from praxis.store.log import ItemEntry, Store, read_committed_command_result
 from praxis.store.turns import create_turn
 from praxis.tools.builtins import command_sessions as command_sessions_module
@@ -62,6 +63,7 @@ from praxis.tools.builtins.process import (
     try_job_lock,
     write_job_record,
 )
+from tests.praxis.tool_facts import allow_permission, dispatch
 
 _AVAILABLE = probe_backend().available
 _SESSION_ID = re.compile(r"cmd_[0-9a-f]{32}")
@@ -200,8 +202,8 @@ def test_yield_without_owner_fails_loud(tmp_path: Path) -> None:
         )
 
     result = asyncio.run(scenario())
-    assert result.is_error
-    assert result.error_code == "command_session_unavailable"
+    assert result.error is not None
+    assert result.error.code == "command_session_unavailable"
 
 
 def test_manage_command_marker_without_session_is_lost(tmp_path: Path) -> None:
@@ -220,8 +222,8 @@ def test_manage_command_marker_without_session_is_lost(tmp_path: Path) -> None:
             await sessions.aclose()
 
     result = asyncio.run(scenario())
-    assert result.is_error
-    assert result.error_code == "command_session_lost"
+    assert result.error is not None
+    assert result.error.code == "command_session_lost"
 
 
 def test_manage_command_unknown_session(tmp_path: Path) -> None:
@@ -235,8 +237,8 @@ def test_manage_command_unknown_session(tmp_path: Path) -> None:
             await sessions.aclose()
 
     result = asyncio.run(scenario())
-    assert result.is_error
-    assert result.error_code == "command_session_not_found"
+    assert result.error is not None
+    assert result.error.code == "command_session_not_found"
 
 
 # ---------------------------------------------------------------------------
@@ -372,21 +374,36 @@ def test_linked_receipt_requires_exact_window_and_original_database(tmp_path: Pa
 
     try:
         create_turn(store, turn_id="turn", thread_id="thread", binding={})
-        (dispatch,) = store.append_items("thread", "turn", [
-            ItemEntry(ItemKind.TOOL_CALL, {"call_id": "call", "tool_name": "bash", "window_seq": 1}),
-        ])
+        (dispatch,) = store.append_items(
+            "thread",
+            "turn",
+            [
+                ItemEntry(ItemKind.TOOL_DISPATCH, {"permission": allow_permission(), "call_id": "call", "name": "bash", "declaration_seq": 1}),
+            ],
+        )
         session_id = asyncio.run(finish(dispatch.item_id))
         result = {
-            "call_id": "call", "tool_name": "bash", "status": "ok", "dispatch_item_id": dispatch.item_id,
-            "metadata": {"session_id": session_id},
+            "call_id": "call",
+            "name": "bash",
+            "status": "ok",
+            "dispatch_id": dispatch.item_id,
+            "evidence": {"session_id": session_id},
         }
-        store.append_items("thread", "turn", [
-            ItemEntry(ItemKind.TOOL_RESULT, {**result, "window_seq": 2}),
-        ])
+        store.append_items(
+            "thread",
+            "turn",
+            [
+                ItemEntry(ItemKind.TOOL_RESULT, {**result, "declaration_seq": 2}),
+            ],
+        )
         assert read_committed_command_result(database, db_identity, dispatch.item_id) is None
-        store.append_items("thread", "turn", [
-            ItemEntry(ItemKind.TOOL_RESULT, {**result, "window_seq": 1}),
-        ])
+        store.append_items(
+            "thread",
+            "turn",
+            [
+                ItemEntry(ItemKind.TOOL_RESULT, {**result, "declaration_seq": 1}),
+            ],
+        )
         assert read_committed_command_result(database, db_identity, dispatch.item_id) is not None
     finally:
         store.close()
@@ -436,6 +453,18 @@ def test_start_after_aclose_cannot_execute(tmp_path: Path) -> None:
     asyncio.run(scenario())
 
 
+def test_worker_is_not_lost_until_its_recovery_lock_is_released(tmp_path: Path) -> None:
+    sessions = CommandSessions(tmp_path, jobs_dir=tmp_path / "jobs")
+    job = tmp_path / "worker"
+    job.mkdir(mode=0o700)
+    command_sessions_module.write_job_record(job / "started.json", {"pid": 42})
+    lock = command_sessions_module.try_job_lock(job / "run.lock")
+    assert lock is not None
+    with lock:
+        assert sessions._snapshot(job, output=False).status == "running"
+    assert sessions._snapshot(job, output=False).status == "lost"
+
+
 def test_killed_worker_marks_outcome_lost_and_sweeps_group(tmp_path: Path) -> None:
     async def scenario() -> None:
         jobs = tmp_path / "jobs"
@@ -477,10 +506,10 @@ def test_foreground_metadata_carries_pid_state(tmp_path: Path) -> None:
             await sessions.aclose()
 
     result = asyncio.run(scenario())
-    assert result.metadata["exit_code"] == 0
-    assert result.metadata["state"] == "completed"  # R-T15-10:与视图 status 同一词汇
-    assert isinstance(result.metadata["pid"], int)
-    assert result.metadata["pgid"] == result.metadata["pid"]
+    assert result.evidence["exit_code"] == 0
+    assert result.evidence["state"] == "completed"  # R-T15-10:与视图 status 同一词汇
+    assert isinstance(result.evidence["pid"], int)
+    assert result.evidence["pgid"] == result.evidence["pid"]
 
 
 def test_yield_returns_running_registers_marker_and_cancel_reaps(tmp_path: Path) -> None:
@@ -494,9 +523,9 @@ def test_yield_returns_running_registers_marker_and_cancel_reaps(tmp_path: Path)
             result = await bash.run(
                 {"command": "sleep 20", "yield_time_seconds": 0.5}, ToolExecContext()
             )
-            session_id = result.metadata["session_id"]
+            session_id = result.evidence["session_id"]
             marker = jobs / f"{session_id}.json"
-            pgid = int(result.metadata["pgid"])
+            pgid = int(result.evidence["pgid"])
             exists_before = marker.exists()
             cancelled = await manage.run(
                 {"session_id": session_id, "action": "cancel"}, ToolExecContext()
@@ -507,10 +536,11 @@ def test_yield_returns_running_registers_marker_and_cancel_reaps(tmp_path: Path)
             await sessions.aclose()
 
     result, cancelled, exists_before, exists_after = asyncio.run(scenario())
-    assert result.metadata["state"] == "running"
-    assert _SESSION_ID.fullmatch(str(result.metadata["session_id"]))
+    assert result.evidence["state"] == "running"
+    assert _SESSION_ID.fullmatch(str(result.evidence["session_id"]))
     assert exists_before
-    assert cancelled.metadata["status"] == "cancelled"
+    assert cancelled.status == "ok", cancelled.error.code
+    assert cancelled.evidence["status"] == "cancelled"
     assert not exists_after
 
 
@@ -523,7 +553,7 @@ def test_marker_and_jobs_dir_have_private_modes(tmp_path: Path) -> None:
             result = await create_bash_tool(tmp_path, sessions=sessions).run(
                 {"command": "sleep 20", "yield_time_seconds": 0.3}, ToolExecContext()
             )
-            marker = jobs / f"{result.metadata['session_id']}.json"
+            marker = jobs / f"{result.evidence['session_id']}.json"
             payload = json.loads(marker.read_text(encoding="utf-8"))
             assert payload["owner_birth"] == process_birth_identity(payload["host_pid"])
             assert in_process_group(payload["anchor_pid"], payload["pgid"], payload["anchor_birth"])
@@ -570,9 +600,9 @@ def test_terminal_within_yield_window_returns_exit_and_leaves_no_marker(tmp_path
             await sessions.aclose()
 
     result = asyncio.run(scenario())
-    assert result.metadata["state"] == "completed"
-    assert result.metadata["exit_code"] == 3
-    assert "fast" in result.text
+    assert result.evidence["state"] == "completed"
+    assert result.evidence["exit_code"] == 3
+    assert "fast" in result.output["text"]
     assert list(jobs.glob("*.json")) == []
 
 
@@ -588,7 +618,7 @@ def test_only_one_running_session_rejects_second_bash(tmp_path: Path) -> None:
                 {"command": "echo nope", "yield_time_seconds": 0.2}, ToolExecContext()
             )
             await create_manage_command_tool(sessions).run(
-                {"session_id": first.metadata["session_id"], "action": "cancel"},
+                {"session_id": first.evidence["session_id"], "action": "cancel"},
                 ToolExecContext(),
             )
             return first, second
@@ -596,9 +626,9 @@ def test_only_one_running_session_rejects_second_bash(tmp_path: Path) -> None:
             await sessions.aclose()
 
     first, second = asyncio.run(scenario())
-    assert first.metadata["state"] == "running"
-    assert second.is_error
-    assert second.error_code == "command_session_busy"
+    assert first.evidence["state"] == "running"
+    assert second.error is not None
+    assert second.error.code == "command_session_busy"
 
 
 def test_yield_wait_cancel_does_not_cancel_running_command(tmp_path: Path) -> None:
@@ -633,8 +663,8 @@ def test_yield_wait_cancel_does_not_cancel_running_command(tmp_path: Path) -> No
             await sessions.aclose()
 
     status, cancelled = asyncio.run(scenario())
-    assert status.metadata["status"] == "running"
-    assert cancelled.metadata["status"] == "cancelled"
+    assert status.evidence["status"] == "running"
+    assert cancelled.evidence["status"] == "cancelled"
 
 
 def test_manage_wait_returns_running_then_terminal(tmp_path: Path) -> None:
@@ -646,7 +676,7 @@ def test_manage_wait_returns_running_then_terminal(tmp_path: Path) -> None:
             started = await bash.run(
                 {"command": "sleep 0.4", "yield_time_seconds": 0.05}, ToolExecContext()
             )
-            session_id = started.metadata["session_id"]
+            session_id = started.evidence["session_id"]
             still_running = await manage.run(
                 {"session_id": session_id, "action": "wait", "wait_seconds": 0.05},
                 ToolExecContext(),
@@ -660,9 +690,9 @@ def test_manage_wait_returns_running_then_terminal(tmp_path: Path) -> None:
             await sessions.aclose()
 
     still_running, finished, marker = asyncio.run(scenario())
-    assert still_running.metadata["status"] == "running"
-    assert finished.metadata["status"] == "completed"
-    assert finished.metadata["exit_code"] == 0
+    assert still_running.evidence["status"] == "running"
+    assert finished.evidence["status"] == "completed"
+    assert finished.evidence["exit_code"] == 0
     assert not marker.exists()
 
 
@@ -679,7 +709,7 @@ def test_manage_read_returns_window_and_cursor(tmp_path: Path, word: str, budget
                 {"command": f"echo {word}-read; sleep 20", "yield_time_seconds": 0.3},
                 ToolExecContext(),
             )
-            session_id = started.metadata["session_id"]
+            session_id = started.evidence["session_id"]
             first = await manage.run(
                 {"session_id": session_id, "action": "read", "offset": 0, "max_bytes": budget},
                 ToolExecContext(),
@@ -688,7 +718,7 @@ def test_manage_read_returns_window_and_cursor(tmp_path: Path, word: str, budget
                 {
                     "session_id": session_id,
                     "action": "read",
-                    "offset": first.metadata["next_offset"],
+                    "offset": first.evidence["next_offset"],
                     "max_bytes": 16_000,
                 },
                 ToolExecContext(),
@@ -701,10 +731,10 @@ def test_manage_read_returns_window_and_cursor(tmp_path: Path, word: str, budget
             await sessions.aclose()
 
     first, rest = asyncio.run(scenario())
-    assert first.text == word
-    assert first.metadata["next_offset"] == len(word.encode())
-    assert rest.text.startswith("-read")
-    assert isinstance(first.metadata["end_offset"], int)
+    assert first.output["text"] == word
+    assert first.evidence["next_offset"] == len(word.encode())
+    assert rest.output["text"].startswith("-read")
+    assert isinstance(first.evidence["end_offset"], int)
 
 
 def test_running_log_is_bounded_and_reports_truncation(tmp_path: Path) -> None:
@@ -930,33 +960,39 @@ def test_startup_timeout_orders_cancellation_against_readiness(
     waiting = tmp_path / "worker-waiting"
     release = tmp_path / "release-worker"
     effect = tmp_path / "unexpected-command"
-    freeze_worker = command_sessions_module.freeze_worker
+    # Gate the actual worker in its own interpreter. Keep the immutable bundle
+    # intact and synchronize on readiness publication, independent of source layout.
+    bootstrap = f"""
+import asyncio, sys, time
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from praxis.tools.builtins import command_worker as worker
 
-    def freeze_with_readiness_barrier(root: Path) -> Path:
-        bundle = freeze_worker(root)
-        worker = bundle / "praxis/tools/builtins/command_worker.py"
-        contents = worker.read_text()
-        publish = '        write_job_record(job / "started.json", {'
-        assert contents.count(publish) == 1
-        pause = (
-            f"        Path({str(waiting)!r}).touch()\n"
-            "        import time\n"
-            "        deadline = time.monotonic() + 5\n"
-            f"        while not Path({str(release)!r}).exists():\n"
-            '            if time.monotonic() >= deadline: raise TimeoutError("test barrier")\n'
-            "            time.sleep(0.01)\n"
-        )
-        attach = "            execution = await CommandExecution.attach("
-        assert contents.count(attach) == 1
-        wait_for_effect = (
-            "            for _ in range(40):\n"
-            f"                if Path({str(effect)!r}).exists(): break\n"
-            "                await asyncio.sleep(0.01)\n"
-        )
-        worker.write_text(contents.replace(publish, pause + publish).replace(attach, wait_for_effect + attach))
-        return bundle
+publish = worker.write_job_record
+attach = worker.CommandExecution.attach
 
-    monkeypatch.setattr(command_sessions_module, "freeze_worker", freeze_with_readiness_barrier)
+def publish_after_release(path, record):
+    if path.name == "started.json":
+        Path({str(waiting)!r}).touch()
+        deadline = time.monotonic() + 5
+        while not Path({str(release)!r}).exists():
+            if time.monotonic() >= deadline:
+                raise TimeoutError("test barrier")
+            time.sleep(0.01)
+    publish(path, record)
+
+async def attach_after_effect(*args, **kwargs):
+    for _ in range(40):
+        if Path({str(effect)!r}).exists():
+            break
+        await asyncio.sleep(0.01)
+    return await attach(*args, **kwargs)
+
+worker.write_job_record = publish_after_release
+worker.CommandExecution.attach = staticmethod(attach_after_effect)
+worker.main(*sys.argv[2:])
+"""
+    monkeypatch.setattr(command_sessions_module, "WORKER_BOOTSTRAP", bootstrap)
     if receipt_before_cancel:
         original_cancel = CommandSessions._request_cancel
 
@@ -984,11 +1020,11 @@ def test_startup_timeout_orders_cancellation_against_readiness(
             assert waiting.exists() and len(matches) == 1
             job = matches[0].parent
             if receipt_before_cancel:
-                assert result.error_code == "command_outcome_unknown"
-                assert result.metadata["session_id"] == job.name
+                assert result.error.code == "command_outcome_unknown"
+                assert result.evidence["session_id"] == job.name
             else:
-                assert result.error_code == "command_session_unavailable"
-                assert "session_id" not in result.metadata
+                assert result.error.code == "command_session_unavailable"
+                assert "session_id" not in result.evidence
                 assert not (job / "started.json").exists()
         finally:
             release.touch()
@@ -1274,15 +1310,15 @@ def test_composition_wires_sessions_sweep_and_close(tmp_path: Path, monkeypatch:
                 {"command": "sleep 20", "yield_time_seconds": 0.2}, ToolExecContext()
             )
             status = await tools["manage_command"].run(
-                {"session_id": started.metadata["session_id"], "action": "status"},
+                {"session_id": started.evidence["session_id"], "action": "status"},
                 ToolExecContext(),
             )
             return started, status
 
         started, status = asyncio.run(drive())
-        assert status.metadata["status"] == "running"  # 两个工具共享同一注册表
-        pgid = int(started.metadata["pgid"])
-        marker = command_jobs_dir() / f"{started.metadata['session_id']}.json"
+        assert status.evidence["status"] == "running"  # 两个工具共享同一注册表
+        pgid = int(started.evidence["pgid"])
+        marker = command_jobs_dir() / f"{started.evidence['session_id']}.json"
         assert marker.exists()
     finally:
         session.close()
@@ -1335,7 +1371,7 @@ def test_sandbox_background_grandchild_does_not_hold_return(
         try:
             ctx = _sandbox_ctx(store, workspace, sessions)
             started = time.monotonic()
-            result = await execute(
+            result = await dispatch(
                 ToolCall(
                     "c1",
                     "bash",
@@ -1348,9 +1384,9 @@ def test_sandbox_background_grandchild_does_not_hold_return(
             await sessions.aclose()
 
     result, elapsed = asyncio.run(scenario())
-    assert result.metadata["exit_code"] == 0
-    assert result.metadata["timed_out"] is False
-    assert "done" in result.text
+    assert result.evidence["exit_code"] == 0
+    assert result.evidence["timed_out"] is False
+    assert "done" in result.output["text"]
     assert elapsed < 8.0
 
 
@@ -1364,11 +1400,11 @@ def test_sandbox_yield_returns_running_and_registers_marker(
         sessions = CommandSessions(workspace, jobs_dir=jobs)
         try:
             ctx = _sandbox_ctx(store, workspace, sessions)
-            result = await execute(
+            result = await dispatch(
                 ToolCall("c1", "bash", {"command": "sleep 20", "yield_time_seconds": 0.5}),
                 ctx,
             )
-            session_id = str(result.metadata["session_id"])
+            session_id = str(result.evidence["session_id"])
             exists = (jobs / f"{session_id}.json").exists()
             await sessions.cancel(session_id)
             return result, exists
@@ -1376,8 +1412,8 @@ def test_sandbox_yield_returns_running_and_registers_marker(
             await sessions.aclose()
 
     result, existed = asyncio.run(scenario())
-    assert result.metadata["state"] == "running"
-    assert _SESSION_ID.fullmatch(str(result.metadata["session_id"]))
+    assert result.evidence["state"] == "running"
+    assert _SESSION_ID.fullmatch(str(result.evidence["session_id"]))
     assert existed
     assert list(jobs.glob("*.json")) == []  # cancel 后 marker 清空
 
@@ -1392,15 +1428,15 @@ def test_sandbox_cancel_reaps_group_and_removes_marker(
         sessions = CommandSessions(workspace, jobs_dir=jobs)
         try:
             ctx = _sandbox_ctx(store, workspace, sessions)
-            started = await execute(
+            started = await dispatch(
                 ToolCall("c1", "bash", {"command": "sleep 20", "yield_time_seconds": 0.5}),
                 ctx,
             )
-            session_id = started.metadata["session_id"]
-            pgid = int(started.metadata["pgid"])
+            session_id = started.evidence["session_id"]
+            pgid = int(started.evidence["pgid"])
             marker = jobs / f"{session_id}.json"
             assert marker.exists()
-            cancelled = await execute(
+            cancelled = await dispatch(
                 ToolCall(
                     "c2",
                     "manage_command",
@@ -1414,7 +1450,7 @@ def test_sandbox_cancel_reaps_group_and_removes_marker(
             await sessions.aclose()
 
     cancelled, marker_exists, alive = asyncio.run(scenario())
-    assert cancelled.metadata["status"] == "cancelled"
+    assert cancelled.evidence["status"] == "cancelled"
     assert marker_exists is False
     assert alive is False
 
@@ -1430,8 +1466,8 @@ def test_manage_command_accepts_integral_float_read_bounds(tmp_path: Path) -> No
                 {"session_id": started.session_id, "action": "read", "offset": 2.0, "max_bytes": 2.0},
                 ToolExecContext(),
             )
-            assert result.text == "23"
-            assert type(result.metadata["next_offset"]) is int
+            assert result.output["text"] == "23"
+            assert type(result.evidence["next_offset"]) is int
         finally:
             await sessions.aclose()
 
@@ -1455,7 +1491,7 @@ def test_terminal_preview_survives_reopen_without_changing_log_offsets(tmp_path:
             started = await create_bash_tool(tmp_path, sessions=owner).run(
                 {"command": "python3 build.py", "yield_time_seconds": 0.01}, ToolExecContext()
             )
-            sid = started.metadata["session_id"]
+            sid = started.evidence["session_id"]
         finally:
             await owner.aclose()
         reopened = CommandSessions(tmp_path, jobs_dir=jobs)
@@ -1463,10 +1499,10 @@ def test_terminal_preview_survives_reopen_without_changing_log_offsets(tmp_path:
             result = await create_manage_command_tool(reopened).run(
                 {"action": "wait", "session_id": sid, "wait_seconds": 5}, ToolExecContext()
             )
-            assert result.metadata["exit_code"] == 17 and result.metadata["truncated"]
-            assert result.text.startswith("begin") and result.text.endswith("last-error\n")
-            assert "finish" in result.text and "�" not in result.text
-            assert result.text.count("output truncated") == 2
+            assert result.evidence["exit_code"] == 17 and result.evidence["truncated"]
+            assert result.output["text"].startswith("begin") and result.output["text"].endswith("last-error\n")
+            assert "finish" in result.output["text"] and "�" not in result.output["text"]
+            assert result.output["text"].count("output truncated") == 2
             prefix = reopened.read(sid, stream="stderr", offset=15996, max_bytes=20)
             assert prefix.data == "xxxx" and prefix.next_offset == prefix.end_offset == 16000
         finally:
@@ -1485,10 +1521,10 @@ def test_managed_wait_and_read_expose_command_timeout(tmp_path: Path) -> None:
             manage = create_manage_command_tool(sessions)
             for action in ("wait", "read"):
                 result = await manage.run(
-                    {"session_id": started.metadata["session_id"], "action": action}, ToolExecContext()
+                    {"session_id": started.evidence["session_id"], "action": action}, ToolExecContext()
                 )
-                assert result.metadata["status"] == "completed"
-                assert result.metadata["timed_out"] is True
+                assert result.evidence["status"] == "completed"
+                assert result.evidence["timed_out"] is True
         finally:
             await sessions.aclose()
 

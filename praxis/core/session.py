@@ -55,7 +55,7 @@ from praxis.core.compensation import (
 )
 from praxis.core.compensation import unknown_tool_results as _unknown_results
 from praxis.core.completion import CompletionEvidence, completion_instructions
-from praxis.core.context import operator_tool_result
+from praxis.core.context import operator_tool_result, to_messages
 from praxis.core.context_window import ContextWindow
 from praxis.core.delivery import attributed_file_edits, dispatch_results, read_delivery_preview, review_coverage
 from praxis.core.events import EventBus, Subscription
@@ -69,12 +69,18 @@ from praxis.core.execution import (
 from praxis.core.locks import ThreadBusy, ThreadExecutionLock, WorkspaceWriteLock, thread_execution_lock
 from praxis.core.memory import MemoryDriver, MemorySnapshot, enqueue_memory_job, read_memory_snapshot
 from praxis.core.permission import apply_update, extend_policy
-from praxis.core.pipeline import SandboxCompiler, SandboxFinalizer, tool_result_entry
+from praxis.core.pipeline import Receipt, SandboxCompiler, SandboxFinalizer, tool_result_entry
 from praxis.core.recovery import mark_interrupted, sweep
 from praxis.core.resolutions import RESOLUTION_PAUSES, pending_resolutions, resolve_entries, restore_original
 from praxis.core.results import compare_verified_workspace, project_result, read_result_tx, with_verification
 from praxis.core.statemachine import TurnStatus, transition
-from praxis.core.tool_discovery import same_tool, step_tools
+from praxis.core.tool_discovery import (
+    DISCOVER,
+    index_tools,
+    matches_published_revision,
+    registration,
+    restore_step_tools,
+)
 from praxis.core.turn import (
     TurnDeps,
     TurnResult,
@@ -151,7 +157,7 @@ from praxis.protocol.permission import (
 from praxis.protocol.policy import PermissionPolicy
 from praxis.protocol.retry import ModelDispatchRefusedError, ModelFailure, RetryingStream
 from praxis.protocol.skills import MAX_SKILL_NAME_CHARS, SkillCatalog
-from praxis.protocol.tools import ResultStatus, Tool, ToolCall, ToolTarget
+from praxis.protocol.tools import BoundCall, ResultStatus, Tool, ToolTarget
 from praxis.protocol.workspaces import (
     REWIND_TOOL,
     CheckpointError,
@@ -181,6 +187,7 @@ from praxis.store.log import (
     read_turn_items_tx,
     turn_tail_seq_tx,
 )
+from praxis.store.tool_records import snapshot
 from praxis.store.turns import (
     Turn,
     create_turn_tx,
@@ -237,26 +244,6 @@ CommandSessionsCloser = AsyncCloser
 # ---------------------------------------------------------------------------
 # item 读取助手(全部面向"本 turn 的完整 item 列表",纯函数)
 # ---------------------------------------------------------------------------
-
-
-def _call_names(items: Sequence[Item]) -> dict[str, str]:
-    """Recover a display name for a legacy orphan result without one."""
-    names: dict[str, str] = {}
-    for item in items:
-        if item.kind == ItemKind.MODEL_RESPONSE:
-            raw_calls = item.payload.get("tool_calls")
-            if isinstance(raw_calls, (list, tuple)):
-                for entry in raw_calls:
-                    if not isinstance(entry, Mapping):
-                        continue
-                    call_id, name = entry.get("call_id"), entry.get("name")
-                    if isinstance(call_id, str) and isinstance(name, str):
-                        names[call_id] = name
-        elif item.kind in (ItemKind.TOOL_CALL, ItemKind.TOOL_RESULT, ItemKind.APPROVAL_REQUEST):
-            call_id, name = item.payload.get("call_id"), item.payload.get("tool_name")
-            if isinstance(call_id, str) and isinstance(name, str):
-                names[call_id] = name
-    return names
 
 
 def validate_budget_extension(turn_id: str, extend: Mapping[str, int]) -> None:
@@ -451,7 +438,7 @@ class Session:
 
     @property
     def tools(self) -> Mapping[str, Tool]:
-        """工具表只读视图(子工具表 = 父表减 agent 五件,manager 据此派生)。"""
+        """Registered tools, including any that are currently hidden from the model."""
         return MappingProxyType(self._tools)
 
     @property
@@ -479,13 +466,10 @@ class Session:
                 if self._tools.get(name) is not tool:
                     raise ValueError(f"cannot replace a stale capability tool {name!r}")
                 previous_names.add(name)
-            new_tools: dict[str, Tool] = {}
-            for tool in replacement:
-                name = tool.definition.name
-                if (name == "discover_tools" or name in new_tools
-                        or (name in self._tools and name not in previous_names)):
+            new_tools = index_tools(replacement)
+            for name in new_tools:
+                if name in self._tools and name not in previous_names:
                     raise ValueError(f"capability tool name {name!r} is already in use")
-                new_tools[name] = tool
             selected = {
                 name: new_tools.pop(name, value) for name, value in self._tools.items()
                 if name not in previous_names or name in new_tools
@@ -1020,16 +1004,19 @@ class Session:
         if tool_name not in self._operator_tools:
             raise ValueError(f"operator operation {tool_name!r} is unavailable")
         call_id = uuid4().hex
-        declaration = ItemEntry(ItemKind.OPERATOR_REQUEST, {
-            "tool_calls": ({"call_id": call_id, "name": tool_name, "arguments": arguments},),
-        })
+        declaration = ItemEntry(
+            ItemKind.OPERATOR_REQUEST,
+            {
+                "tool_calls": ({"type": "tool_call", "call_id": call_id, "name": tool_name, "input": arguments},),
+            },
+        )
         binding: dict[str, JsonValue] = {ROOT_WORKSPACE_KEY: str(self._workspace), "operator_tool": tool_name}
         binding["workspace_identity"] = workspace_identity(self._workspace)
         with self._claim_thread() as ownership:
             turn_id, seq = self._store.transact(
                 lambda conn: self._create_submission(conn, declaration, binding, ownership),
             )
-            call = ToolCall(call_id, tool_name, arguments, window_seq=seq)
+            call = BoundCall(call_id, tool_name, arguments, declaration_seq=seq)
             return await self._execute(turn_id, (), ownership, initial_call=call)
 
     def _turn_tools(self, turn: Turn) -> Mapping[str, Tool]:
@@ -1122,6 +1109,8 @@ class Session:
             binding["budget"] = budget_payload
         if self._memory_enabled:
             binding["enable_memory"] = True
+        if "code_execution" in self._tools and self._tools["code_execution"].program_versions:
+            binding["enable_program"] = True
         binding["tool_mode"] = self._tool_mode
         binding["subagent_limits"] = dict(self._subagent_limits)
         binding["enable_subagents"] = "spawn_subagent" in self._tools
@@ -1153,12 +1142,14 @@ class Session:
             manifest = self.skills.get(skill)
             if manifest is None or manifest.disable_model_invocation or "invoke_skill" not in self._tools:
                 raise ValueError(f"skill {skill!r} is unavailable for invocation")
-            selected_tools.append({"call_id": uuid4().hex, "name": "invoke_skill", "arguments": {"name": skill}})
+            selected_tools.append(
+                {"type": "tool_call", "call_id": uuid4().hex, "name": "invoke_skill", "input": {"name": skill}}
+            )
             binding = {**binding, "selected_skill": skill}
         if message.kind == ItemKind.USER_MESSAGE and message.payload.get("share_browser") is True:
             if "browser_share" not in self._tools:
                 raise ValueError("enable the browser plugin before sharing a tab")
-            selected_tools.append({"call_id": uuid4().hex, "name": "browser_share", "arguments": {}})
+            selected_tools.append({"type": "tool_call", "call_id": uuid4().hex, "name": "browser_share", "input": {}})
             binding = {**binding, "share_browser": True}
         if selected_tools:
             source = "selected_skill" if not binding.get("share_browser") else (
@@ -1167,6 +1158,26 @@ class Session:
             entries.append(ItemEntry(
                 ItemKind.OPERATOR_REQUEST, {"source": source, "tool_calls": tuple(selected_tools)},
             ))
+        if entries[-1].kind == ItemKind.OPERATOR_REQUEST:
+            registry = self._operator_tools if message.kind == ItemKind.OPERATOR_REQUEST else self._tools
+            calls = entries[-1].payload["tool_calls"]
+            assert isinstance(calls, tuple)
+            versions: dict[str, JsonValue] = {}
+            for block in calls:
+                assert isinstance(block, Mapping) and isinstance(name := block["name"], str)
+                tool = registry[name]
+                versions[name] = snapshot(conn, registration(tool))
+                if tool.config_snapshot is not None:
+                    snapshot(conn, tool.config_snapshot)
+            through = conn.execute(
+                "SELECT coalesce(max(seq),0) FROM items WHERE thread_id=?", (self._thread_id,)
+            ).fetchone()[0]
+            request: dict[str, JsonValue] = {
+                "through_seq": through + len(entries) - 1,
+                "tool_versions": versions,
+                "instruction_versions": {},
+            }
+            entries[-1] = ItemEntry(ItemKind.OPERATOR_REQUEST, {**entries[-1].payload, "request": request})
         entry, *_ = append_items_tx(conn, self._thread_id, turn_id, entries)
         create_turn_tx(conn, turn_id=turn_id, thread_id=self._thread_id, binding=binding)
         return turn_id, entry.seq
@@ -1270,7 +1281,7 @@ class Session:
         approval_pause_seq: int | None = None,
         prepare_admission: Callable[[Connection, Turn], None] | None = None,
         refresh_admitted_permissions: Callable[[], None] | None = None,
-    ) -> tuple[Sequence[ToolCall], tuple[PermissionNotice, ...]]:
+    ) -> tuple[Sequence[BoundCall], tuple[PermissionNotice, ...]]:
         """Resume using a claim. A durable approval requires both observed cursor values.
 
         Host admission runs inside the transition, using the locked host permission scope.
@@ -1339,11 +1350,17 @@ class Session:
                 if self._reconcile_workspace_writers and not self._reconcile_workspace_writers(write_fd):
                     raise ConversationBusy("workspace has an active writer")
                 receipt, = reconcile_entries
-                dispatch_id = str(receipt.payload["dispatch_item_id"])
+                dispatch_id = str(receipt.payload["dispatch_id"])
                 restore = dispatch_id, receipt
-                reconcile_entries = [ItemEntry(ItemKind.WRITE_RESTORE, {
-                    "dispatch_item_id": dispatch_id, "resolution_id": next(iter(resolutions)),
-                })]
+                reconcile_entries = [
+                    ItemEntry(
+                        ItemKind.WRITE_RESTORE,
+                        {
+                            "dispatch_id": dispatch_id,
+                            "resolution_id": next(iter(resolutions)),
+                        },
+                    )
+                ]
         if extend:
             validate_budget_extension(turn_id, extend)
         extend_entry = self._budget_extension_entry(extend) if extend else None
@@ -1422,7 +1439,7 @@ class Session:
                     replace(self._permissions, ceilings=limits), write_fd,
                 )
                 self._store.append_items(self._thread_id, turn_id, [receipt])
-            return self._classify_and_prepare(turn_id, tools), notices
+            return self._classify_and_prepare(turn_id, tools, interrupted=status is TurnStatus.INTERRUPTED), notices
         except Exception as exc:
             mark_interrupted(self._store, self._bus, turn_id, f"resume_setup_error:{type(exc).__name__}")
             raise
@@ -1469,10 +1486,10 @@ class Session:
                 continue
             existing = decision_for_request(items, request.seq)
             if existing is not None:
-                window = cast("int", request.payload["window_seq"])
+                window = cast("int", request.payload["declaration_seq"])
                 if (
                     not matches_window(existing, str(request.payload["call_id"]), window)
-                    or existing.payload.get("args_digest") != request.payload["args_digest"]
+                    or existing.payload.get("input_hash") != request.payload["input_hash"]
                     or existing.payload.get("pause_seq") != pause_seq
                 ):
                     raise ValueError("approval decision does not match its request")
@@ -1503,26 +1520,21 @@ class Session:
         self, turn_id: str, reconcile: Mapping[str, Literal["ok", "failed"]],
     ) -> list[ItemEntry]:
         items = self._store.read_turn_items(turn_id)
-        names = _call_names(items)
-        conditional = {
-            i.item_id for i in items if i.kind == ItemKind.TOOL_CALL and "recovery" in i.payload
-        }
-        targets: dict[str, list[tuple[int | None, str, str | None]]] = {}
+        conditional = {i.item_id for i in items if i.kind == ItemKind.TOOL_DISPATCH and "recovery" in i.payload}
+        targets: dict[str, list[tuple[int, str, str | None, int]]] = {}
         for call_id, results in _unknown_results(items).items():
             for window_seq, item in results:
-                name = item.payload.get("tool_name")
-                if not isinstance(name, str):
-                    name = names.get(call_id)
+                name = item.payload.get("name")
                 if isinstance(name, str):
-                    dispatch_id = item.payload.get("dispatch_item_id")
-                    targets.setdefault(call_id, []).append((
-                        window_seq, name, dispatch_id if isinstance(dispatch_id, str) else None,
-                    ))
-        for pending in unclosed_windows(items, self._tools):
-            if pending.started and not pending.idempotent:
-                targets.setdefault(pending.call.call_id, []).append((
-                    pending.declaration_seq, pending.call.name, pending.dispatch_item_id,
-                ))
+                    dispatch_id = item.payload.get("dispatch_id")
+                    targets.setdefault(call_id, []).append(
+                        (
+                            window_seq,
+                            name,
+                            dispatch_id if isinstance(dispatch_id, str) else None,
+                            item.seq,
+                        )
+                    )
         entries: list[ItemEntry] = []
         stop_hooks = pending_stop_hooks(items)
         for call_id, outcome in reconcile.items():
@@ -1542,55 +1554,86 @@ class Session:
                 raise ValueError(f"reconcile target {call_id!r} not found in turn {turn_id!r} unresolved windows")
             if len(matches) != 1:
                 raise ValueError(f"reconcile target {call_id!r} is ambiguous in turn {turn_id!r}")
-            window_seq, tool_name, dispatch_item_id = matches[0]
+            window_seq, tool_name, dispatch_item_id, resolves_seq = matches[0]
             if dispatch_item_id in conditional:
                 raise ValueError("conditional write requires its exact resolution ID")
             status = ResultStatus.OK if outcome == "ok" else ResultStatus.ERROR
             text = f"reconciled by user: {outcome}"
-            entries.append(text_result_entry(
-                call_id, tool_name, status, text, {"reconciled": True}, window_seq=window_seq,
-                dispatch_item_id=dispatch_item_id,
-            ))
+            entries.append(
+                text_result_entry(
+                    call_id,
+                    tool_name,
+                    status,
+                    text,
+                    {"reconciled": True},
+                    declaration_seq=window_seq,
+                    dispatch_item_id=dispatch_item_id,
+                    resolves_seq=resolves_seq,
+                )
+            )
         return entries
 
-    def _classify_and_prepare(self, turn_id: str, tools: Mapping[str, Tool]) -> list[ToolCall]:
+    def _classify_and_prepare(
+        self, turn_id: str, tools: Mapping[str, Tool], *, interrupted: bool = False
+    ) -> list[BoundCall]:
         """Reclaim durable receipts and queue eligible calls under their original declaration."""
         items = self._store.read_turn_items(turn_id)
-        resume_calls: list[ToolCall] = []
+        resume_calls: list[BoundCall] = []
         entries: list[ItemEntry] = []
-        dispatches = {item.item_id: item for item in items if item.kind == ItemKind.TOOL_CALL}
+        dispatches = {item.item_id: item for item in items if item.kind == ItemKind.TOOL_DISPATCH}
         started = {
-            value for item in items if item.kind == ItemKind.WRITE_STARTED
-            and isinstance(value := item.payload.get("dispatch_item_id"), str)
+            value
+            for item in items
+            if item.kind == ItemKind.WRITE_STARTED and isinstance(value := item.payload.get("dispatch_id"), str)
         }
-        declarations = {item.seq: item for item in items if item.kind == ItemKind.MODEL_RESPONSE}
-        if declarations:
-            mode = str(self._execution_turn(turn_id).binding.get("tool_mode", "full"))
-            tools = step_tools(tools, self._permissions, mode).execution
+        declarations = {
+            item.seq: item for item in items if item.kind in (ItemKind.MODEL_RESPONSE, ItemKind.OPERATOR_REQUEST)
+        }
+        program_windows = {i.seq for i in items if i.kind == ItemKind.PROGRAM_REQUEST}
         for pending in unclosed_windows(items, tools):
             call = pending.call
-            tool = tools.get(call.name)
+            if pending.declaration_seq in program_windows:
+                status, text = settlement_outcome(pending.started, text_for="interrupted")
+                entries.append(
+                    text_result_entry(
+                        call.call_id,
+                        call.name,
+                        status,
+                        text,
+                        {},
+                        declaration_seq=pending.declaration_seq,
+                        dispatch_item_id=pending.dispatch_item_id,
+                    )
+                )
+                continue
             declaration = declarations.get(pending.declaration_seq)
-            raw_basis = declaration.payload.get("request_basis") if declaration else None
+            raw_basis = declaration.payload.get("request") if declaration else None
             basis = raw_basis if isinstance(raw_basis, Mapping) else None
-            if declaration and (
-                (basis is not None and (tool is None or not same_tool(basis, tool)))
-                or (basis is None and tool is not None and tool.source == "mcp")
-            ):
+            if declaration and isinstance(context := declaration.payload.get("context"), Mapping) and basis:
+                basis = {**context, **basis}
+            tool = tools.get(call.name)
+            if declaration and call.name == DISCOVER:
+                mode = str(self._execution_turn(turn_id).binding.get("tool_mode", "full"))
+                step = restore_step_tools(tools, self._permissions, mode, basis)
+                tool = step.tools_by_name.get(call.name)
+            if declaration and (basis is None or tool is None or not matches_published_revision(basis, tool)):
                 status, _ = settlement_outcome(pending.started, text_for="interrupted")
                 entries.append(text_result_entry(
                     call.call_id, call.name, status, "Tool definition changed. Check the current catalog.",
-                    {"reason": "request_changed"}, window_seq=pending.declaration_seq,
+                    {"reason": "request_changed"}, declaration_seq=pending.declaration_seq,
                     dispatch_item_id=pending.dispatch_item_id,
                 ))
                 continue
             if pending.dispatch_item_id and tool is not None and tool.recover_result is not None:
                 recovered = tool.recover_result(pending.dispatch_item_id)
                 if recovered is not None:
-                    entries.append(tool_result_entry(
-                        replace(recovered, tool_call_id=call.call_id, tool_name=call.name),
-                        window_seq=pending.declaration_seq, dispatch_item_id=pending.dispatch_item_id,
-                    ))
+                    entries.append(
+                        tool_result_entry(
+                            Receipt.bind(call, recovered),
+                            declaration_seq=pending.declaration_seq,
+                            dispatch_item_id=pending.dispatch_item_id,
+                        )
+                    )
                     continue
             dispatch = dispatches.get(pending.dispatch_item_id or "")
             intent = dispatch.payload.get("recovery") if dispatch else None
@@ -1601,20 +1644,30 @@ class Session:
                 and isinstance(intent, Mapping) and intent.get("kind") == "conditional_file"
                 and type(intent.get("v")) is int and intent["v"] == 1
             ):
-                resume_calls.append(ToolCall(
-                    call.call_id, call.name, call.arguments, pending.declaration_seq, retry_of=dispatch,
-                    request_basis=basis,
-                ))
-            elif not pending.started or (pending.idempotent and dispatch is not None
-                    and dispatch.payload.get("workspace_writable") is not True
-                    and dispatch.payload.get("idempotent") is not False):
-                resume_calls.append(ToolCall(
-                    call.call_id, call.name, call.arguments, pending.declaration_seq, request_basis=basis,
-                ))
+                resume_calls.append(
+                    BoundCall(
+                        call.call_id,
+                        call.name,
+                        call.input,
+                        pending.declaration_seq,
+                        retry_of=dispatch,
+                        request=basis,
+                    )
+                )
+            elif not pending.started and not interrupted:
+                resume_calls.append(
+                    BoundCall(
+                        call.call_id,
+                        call.name,
+                        call.input,
+                        pending.declaration_seq,
+                        request=basis,
+                    )
+                )
             else:
-                status, text = settlement_outcome(True, text_for="interrupted")
+                status, text = settlement_outcome(pending.started, text_for="interrupted")
                 entries.append(text_result_entry(
-                    call.call_id, call.name, status, text, {}, window_seq=pending.declaration_seq,
+                    call.call_id, call.name, status, text, {}, declaration_seq=pending.declaration_seq,
                     dispatch_item_id=pending.dispatch_item_id,
                 ))
         if entries:
@@ -1713,7 +1766,7 @@ class Session:
         if resolve_execution_location_tx(conn, turn, self._store.db_path) != location:
             raise ApprovalSnapshotChangedError("approval execution identity changed while preparing the write")
         if existing is not None:
-            if existing.payload.get("verdict") != verdict:
+            if existing.payload.get("decision") != verdict:
                 raise ValueError(
                     f"approval conflict: request {existing.payload['request_seq']} already has a different verdict"
                 )
@@ -1803,6 +1856,10 @@ class Session:
 
     # -- 只读日志/turn 面(RULING R14:CLI 的 log/verify/status 经 sdk 触达)------
 
+    def messages(self) -> list[dict[str, object]]:
+        """Public conversation blocks, excluding private runtime facts and program calls."""
+        return [message.to_dict() for message in to_messages(self.items())]
+
     def items(self, *, after_seq: int = 0, limit: int | None = None) -> list[Item]:
         """Replay thread items after a durable cursor in ascending order."""
         return self._store.read_items(self._thread_id, after_seq=after_seq, limit=limit)
@@ -1856,7 +1913,7 @@ class Session:
         return tuple(
             checkpoint
             for item in self.items()
-            if item.kind in (ItemKind.TOOL_CALL, ItemKind.REWIND_INTENT)
+            if item.kind in (ItemKind.TOOL_DISPATCH, ItemKind.REWIND_INTENT)
             if (checkpoint := read_checkpoint(item.payload.get("checkpoint"))) is not None
         )
 
@@ -1956,7 +2013,7 @@ class Session:
             detail = result.output or result.reason or result.status.value
             raise DeliveryConflictError(f"delivery preview turn {result.turn_id}: {detail}")
         receipt = operator_tool_result(self._store.read_turn_items(result.turn_id), PREVIEW_CHANGES_TOOL)
-        preview = read_delivery_preview(receipt.payload.get("metadata")) if receipt is not None else None
+        preview = read_delivery_preview(receipt.payload.get("evidence")) if receipt is not None else None
         if preview is None:
             raise DeliveryUnavailableError("committed preview evidence is unavailable")
         return preview
@@ -2061,8 +2118,12 @@ class Session:
         return pause_seq, request
 
     async def _execute(
-        self, turn_id: str, resume_calls: Sequence[ToolCall], ownership: ThreadExecutionLock,
-        *, initial_call: ToolCall | None = None,
+        self,
+        turn_id: str,
+        resume_calls: Sequence[BoundCall],
+        ownership: ThreadExecutionLock,
+        *,
+        initial_call: BoundCall | None = None,
     ) -> TurnResult:
         result = await self._execute_once(turn_id, resume_calls, ownership, initial_call=initial_call)
         if self._approval_reviewer is None:
@@ -2190,17 +2251,19 @@ class Session:
             conn, read_approval_steering_tx(conn, self._thread_id, turn_id, user.seq),
             str(self._workspace), self._thread_id, active_turn_id=turn_id,
         ))
-        window_seq = request.payload["window_seq"]
+        window_seq = request.payload["declaration_seq"]
         if type(window_seq) is int and any(item.seq > window_seq for item in steering):
             return finish(ApprovalReviewResult("human", "User instructions changed after this tool was proposed."))
         user_messages = [user_text, *(str(item.payload["text"]) for item in steering)]
-        arguments = cast("Mapping[str, JsonValue]", request.payload["arguments"])
+        arguments = cast("Mapping[str, JsonValue]", request.payload["input"])
         targets = cast("Sequence[Mapping[str, str]]", request.payload["targets"])
         scope = ApprovalReviewRequest(
-            user_request="\n\n".join(user_messages), tool_name=str(request.payload["tool_name"]),
-            arguments=arguments, effects=cast("tuple[str, ...]", request.payload["effects"]),
+            user_request="\n\n".join(user_messages),
+            tool_name=str(request.payload["name"]),
+            arguments=arguments,
+            effects=cast("tuple[str, ...]", request.payload["effects"]),
             targets=tuple(ToolTarget(kind=target["kind"], value=target["value"]) for target in targets),
-            reason=str(request.payload["permission_reason"]),
+            reason=str(cast("Mapping[str,JsonValue]", request.payload["permission"])["reason"]),
         )
 
         def start(conn: Connection) -> int | None:
@@ -2319,8 +2382,12 @@ class Session:
                 await asyncio.gather(task, return_exceptions=True)
 
     async def _execute_once(
-        self, turn_id: str, resume_calls: Sequence[ToolCall], ownership: ThreadExecutionLock,
-        *, initial_call: ToolCall | None = None,
+        self,
+        turn_id: str,
+        resume_calls: Sequence[BoundCall],
+        ownership: ThreadExecutionLock,
+        *,
+        initial_call: BoundCall | None = None,
     ) -> TurnResult:
         """Drive run_turn under the caller's existing thread lock.
 
@@ -2387,8 +2454,11 @@ class Session:
             summary_max_output_tokens=self._summary_max_output_tokens,
             summary_prompt_max_chars=self._summary_prompt_max_chars,
             hooks=hooks,
-            skills_catalog=self._skills_catalog,
-            memory_navigation=memory_navigation if self._memory_enabled and operator is None else None,
+            skills_catalog=self._skills_catalog if "invoke_skill" in self._tools else None,
+            memory_navigation=(
+                memory_navigation if self._memory_enabled and operator is None and "read_memory" in self._tools
+                else None
+            ),
             operator_tool=operator if isinstance(operator, str) else None,
             delivery_enabled=turn.binding.get("enable_delivery") is True,
             tool_mode=str(turn.binding.get("tool_mode", "full")),

@@ -21,8 +21,9 @@ from typing import Any
 import pytest
 
 from praxis.core.events import EventBus
-from praxis.core.pipeline import ExecCtx, execute, run_with_timeout
+from praxis.core.pipeline import ExecCtx, run_with_timeout
 from praxis.protocol.items import ItemKind
+from praxis.protocol.messages import ToolCall
 from praxis.protocol.permission import PermissionContext
 from praxis.protocol.policy import PermissionPolicy
 from praxis.protocol.sandbox import ToolExecContext
@@ -32,25 +33,19 @@ from praxis.protocol.tools import (
     ResolvedUse,
     ResultStatus,
     Tool,
-    ToolCall,
-    ToolContentBlock,
     ToolDefinition,
-    ToolResult,
+    ToolReturn,
     json_schema_input,
 )
 from praxis.store.log import Store
 from praxis.store.turns import create_turn
+from tests.praxis.tool_facts import dispatch
 
 _SCHEMA: dict[str, Any] = {"type": "object", "properties": {}, "additionalProperties": False}
 
 
-def _ok(text: str) -> ToolResult:
-    return ToolResult(
-        tool_call_id="pending",  # documented convention:管道占位符
-        tool_name="toy",
-        content=(ToolContentBlock(type="text", data={"text": text}),),
-        status=ResultStatus.OK,
-    )
+def _ok(text: str) -> ToolReturn:
+    return ToolReturn(output=text)
 
 
 def _toy_tool(
@@ -72,7 +67,7 @@ def _toy_tool(
 
 
 def sync_tool(delay: float, interrupt: InterruptBehavior, timeout: float) -> Tool:
-    def run(arguments: Mapping[str, Any], exec_ctx: ToolExecContext) -> ToolResult:
+    def run(arguments: Mapping[str, Any], exec_ctx: ToolExecContext) -> ToolReturn:
         time.sleep(delay)
         return _ok("sync-done")
 
@@ -89,7 +84,7 @@ def async_tool(
 ) -> Tool:
     """cleanup>0:取消处理里再 await 一次——多步收尾让"未持有即上抛"的泄漏现形。"""
 
-    async def run(arguments: Mapping[str, Any], exec_ctx: ToolExecContext) -> ToolResult:
+    async def run(arguments: Mapping[str, Any], exec_ctx: ToolExecContext) -> ToolReturn:
         state["started"] = state.get("started", 0) + 1
         try:
             await asyncio.sleep(delay)
@@ -117,7 +112,7 @@ def test_sync_thread_timeout_drains_not_hangs() -> None:
     started = time.monotonic()
     r = asyncio.run(run_with_timeout(tool, {}, ToolExecContext()))
     elapsed = time.monotonic() - started
-    assert r.status is ResultStatus.OK and r.text == "sync-done"  # 线程真实完成的真实结果
+    assert r.status is ResultStatus.OK and r.output == "sync-done"  # 线程真实完成的真实结果
     assert elapsed >= 0.3  # 线程不可杀:等它跑完,这是如实的限制
     assert elapsed < 5.0  # 绝不挂起
 
@@ -128,8 +123,8 @@ def test_async_tool_timeout_cancels() -> None:
     started = time.monotonic()
     r = asyncio.run(run_with_timeout(tool, {}, ToolExecContext()))
     assert r.status is ResultStatus.TIMEOUT
-    assert r.is_error and r.error_code == "timeout"
-    assert r.tool_call_id == "pending"  # run_with_timeout 保持占位,execute 替换
+    assert (r.error is not None) and r.error.code == "timeout"
+    assert not hasattr(r, "call_id")
     assert state.get("cancelled") == 1  # 工具任务确被取消
     assert time.monotonic() - started < 5.0
 
@@ -154,7 +149,7 @@ def test_external_cancellation_drains_then_propagates(store: Store, workspace: P
     tool = async_tool(10.0, InterruptBehavior.CANCEL, timeout=30.0, state=state)
 
     async def main() -> None:
-        task = asyncio.create_task(execute(ToolCall("c1", "toy", {}), _ctx_with_tool(store, workspace, tool)))
+        task = asyncio.create_task(dispatch(ToolCall("c1", "toy", {}), _ctx_with_tool(store, workspace, tool)))
         for _ in range(200):
             await asyncio.sleep(0.01)
             if state.get("started"):
@@ -167,7 +162,7 @@ def test_external_cancellation_drains_then_propagates(store: Store, workspace: P
     asyncio.run(main())
     assert state.get("cancelled") == 1  # 外部取消后,工具任务先被持有到停止
     kinds = [i.kind for i in store.read_turn_items("turn-1")]
-    assert ItemKind.TOOL_CALL in kinds  # call 已落库(执行前写入)
+    assert ItemKind.TOOL_DISPATCH in kinds  # call 已落库(执行前写入)
     assert ItemKind.TOOL_RESULT not in kinds  # 无 result → recovery 判 pending
 
 
@@ -183,7 +178,7 @@ def test_repeated_cancellation_still_owned(store: Store, workspace: Path) -> Non
     tool = async_tool(0.5, InterruptBehavior.CANCEL, timeout=30.0, state=state, cleanup=0.05)
 
     async def main() -> None:
-        task = asyncio.create_task(execute(ToolCall("c1", "toy", {}), _ctx_with_tool(store, workspace, tool)))
+        task = asyncio.create_task(dispatch(ToolCall("c1", "toy", {}), _ctx_with_tool(store, workspace, tool)))
         for _ in range(200):
             await asyncio.sleep(0.01)
             if state.get("started"):
@@ -199,7 +194,7 @@ def test_repeated_cancellation_still_owned(store: Store, workspace: Path) -> Non
     asyncio.run(main())
     assert state.get("cancelled") == 1  # 恰好一次投递给工具,结局确定
     kinds = [i.kind for i in store.read_turn_items("turn-1")]
-    assert ItemKind.TOOL_CALL in kinds
+    assert ItemKind.TOOL_DISPATCH in kinds
     assert ItemKind.TOOL_RESULT not in kinds
 
 
@@ -211,7 +206,7 @@ def test_finish_current_repeated_cancellation() -> None:
     """
     state: dict[str, int] = {}
 
-    def run(arguments: Mapping[str, Any], exec_ctx: ToolExecContext) -> ToolResult:
+    def run(arguments: Mapping[str, Any], exec_ctx: ToolExecContext) -> ToolReturn:
         state["enter"] = 1
         time.sleep(0.3)
         state["done"] = 1

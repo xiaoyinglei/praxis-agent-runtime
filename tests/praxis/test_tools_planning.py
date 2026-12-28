@@ -18,13 +18,14 @@ from pathlib import Path
 import pytest
 
 from praxis.core.events import EventBus
-from praxis.core.pipeline import ExecCtx, execute
+from praxis.core.pipeline import ExecCtx
 from praxis.core.planning import latest_plan
+from praxis.protocol.messages import ToolCall
 from praxis.protocol.permission import PermissionContext
 from praxis.protocol.policy import PermissionPolicy
-from praxis.protocol.tools import ToolCall
 from praxis.store.log import Store
 from praxis.tools.builtins.planning import create_update_plan_tool
+from tests.praxis.tool_facts import dispatch
 
 # --- Fixture helpers (parallel to test_pipeline.py pattern) -----------------
 
@@ -67,7 +68,7 @@ def plan_ctx(store: Store, workspace: Path) -> ExecCtx:
 def test_twenty_steps_project_all_twenty(plan_ctx: ExecCtx) -> None:
     """B16 直接回归:execute 写 20 步 ⇒ latest_plan 读到 len(steps)==20。"""
     steps = [{"step": f"s{i}", "status": "pending"} for i in range(20)]
-    result = asyncio.run(execute(ToolCall("c1", "update_plan", {"plan": steps}), plan_ctx))
+    result = asyncio.run(dispatch(ToolCall("c1", "update_plan", {"plan": steps}), plan_ctx))
     assert result.status.value == "ok"
     items = plan_ctx.store.read_items("thread-plan")
     proj = latest_plan(items)
@@ -83,8 +84,8 @@ def test_twenty_one_steps_is_invalid_input(workspace: Path) -> None:
         cctx = make_ctx(store, EventBus(), workspace, {"update_plan": tool})
 
         steps = [{"step": f"s{i}", "status": "pending"} for i in range(21)]
-        result = asyncio.run(execute(ToolCall("c1", "update_plan", {"plan": steps}), cctx))
-        assert result.error_code == "invalid_input"
+        result = asyncio.run(dispatch(ToolCall("c1", "update_plan", {"plan": steps}), cctx))
+        assert result.error.code == "invalid_input"
     finally:
         store.close()
 
@@ -100,9 +101,9 @@ def test_two_in_progress_rejected(workspace: Path) -> None:
             {"step": "first", "status": "in_progress"},
             {"step": "second", "status": "in_progress"},
         ]
-        result = asyncio.run(execute(ToolCall("c1", "update_plan", {"plan": steps}), cctx))
-        assert result.error_code == "invalid_input"
-        assert "At most one step" in result.error_message
+        result = asyncio.run(dispatch(ToolCall("c1", "update_plan", {"plan": steps}), cctx))
+        assert result.error.code == "invalid_input"
+        assert "At most one step" in result.error.message
     finally:
         store.close()
 
@@ -120,7 +121,7 @@ def test_step_id_auto_filled_deterministic(workspace: Path) -> None:
     store1 = Store(workspace / "db1.db")
     try:
         cctx1 = make_ctx(store1, EventBus(), workspace, {"update_plan": tool})
-        asyncio.run(execute(ToolCall("c1", "update_plan", {"plan": steps}), cctx1))
+        asyncio.run(dispatch(ToolCall("c1", "update_plan", {"plan": steps}), cctx1))
         plan1 = latest_plan(store1.read_items("thread-plan"))
         assert plan1 is not None
         ids1 = [s.step_id for s in plan1.steps]
@@ -132,7 +133,7 @@ def test_step_id_auto_filled_deterministic(workspace: Path) -> None:
     store2 = Store(workspace / "db2.db")
     try:
         cctx2 = make_ctx(store2, EventBus(), workspace, {"update_plan": tool})
-        asyncio.run(execute(ToolCall("c1", "update_plan", {"plan": steps}), cctx2))
+        asyncio.run(dispatch(ToolCall("c1", "update_plan", {"plan": steps}), cctx2))
         plan2 = latest_plan(store2.read_items("thread-plan"))
         assert plan2 is not None
         ids2 = [s.step_id for s in plan2.steps]
@@ -151,12 +152,12 @@ def test_update_plan_override_first(workspace: Path) -> None:
 
         # First: 3 steps
         steps_a = [{"step": f"a{i}", "status": "pending"} for i in range(3)]
-        r1 = asyncio.run(execute(ToolCall("c1", "update_plan", {"plan": steps_a}), cctx))
+        r1 = asyncio.run(dispatch(ToolCall("c1", "update_plan", {"plan": steps_a}), cctx))
         assert r1.status.value == "ok"
 
         # Second: 7 steps — should override
         steps_b = [{"step": f"b{i}", "status": "pending"} for i in range(7)]
-        r2 = asyncio.run(execute(ToolCall("c2", "update_plan", {"plan": steps_b}), cctx))
+        r2 = asyncio.run(dispatch(ToolCall("c2", "update_plan", {"plan": steps_b}), cctx))
         assert r2.status.value == "ok"
 
         items = store.read_items("thread-plan")
@@ -178,7 +179,7 @@ def test_error_does_not_change_existing_plan(workspace: Path) -> None:
 
         # First: valid 5-step plan
         steps_a = [{"step": f"a{i}", "status": "pending"} for i in range(5)]
-        r1 = asyncio.run(execute(ToolCall("c1", "update_plan", {"plan": steps_a}), cctx))
+        r1 = asyncio.run(dispatch(ToolCall("c1", "update_plan", {"plan": steps_a}), cctx))
         assert r1.status.value == "ok"
 
         # Second: rejected (two in_progress)
@@ -186,8 +187,8 @@ def test_error_does_not_change_existing_plan(workspace: Path) -> None:
             {"step": "x", "status": "in_progress"},
             {"step": "y", "status": "in_progress"},
         ]
-        r2 = asyncio.run(execute(ToolCall("c2", "update_plan", {"plan": steps_bad}), cctx))
-        assert r2.error_code == "invalid_input"
+        r2 = asyncio.run(dispatch(ToolCall("c2", "update_plan", {"plan": steps_bad}), cctx))
+        assert r2.error.code == "invalid_input"
 
         # Plan should still be 5 steps
         items = store.read_items("thread-plan")
@@ -208,7 +209,7 @@ def test_authoritative_malformed_plan_does_not_fall_back(workspace: Path) -> Non
 
         # First: a valid 3-step plan exists and is readable.
         steps = [{"step": f"a{i}", "status": "pending"} for i in range(3)]
-        r1 = asyncio.run(execute(ToolCall("c1", "update_plan", {"plan": steps}), cctx))
+        r1 = asyncio.run(dispatch(ToolCall("c1", "update_plan", {"plan": steps}), cctx))
         assert r1.status.value == "ok"
         assert latest_plan(store.read_items("thread-plan")) is not None
 
@@ -217,18 +218,25 @@ def test_authoritative_malformed_plan_does_not_fall_back(workspace: Path) -> Non
             conn.execute(
                 "INSERT INTO items VALUES (?, ?, ?, ?, ?, ?, ?)",
                 (
-                    "bad-0", "thread-plan", "turn-bad", 999, "tool_result",
-                    json.dumps({
-                        "call_id": "c9",
-                        "content": [],
-                        "error_code": None,
-                        "error_message": None,
-                        "is_error": False,
-                        "metadata": {"plan": "not-a-list", "revision": 3},
-                        "status": "ok",
-                        "tool_name": "update_plan",
-                        "truncated": False,
-                    }, sort_keys=True),
+                    "bad-0",
+                    "thread-plan",
+                    "turn-bad",
+                    999,
+                    "tool_result",
+                    json.dumps(
+                        {
+                            "call_id": "c9",
+                            "content": [],
+                            "error_code": None,
+                            "error_message": None,
+                            "is_error": False,
+                            "evidence": {"plan": "not-a-list", "revision": 3},
+                            "status": "ok",
+                            "name": "update_plan",
+                            "truncated": False,
+                        },
+                        sort_keys=True,
+                    ),
                     time.time(),
                 ),
             )
@@ -254,54 +262,75 @@ def test_malformed_store_payload_is_fail_open(workspace: Path) -> None:
             conn.execute(
                 "INSERT INTO items VALUES (?, ?, ?, ?, ?, ?, ?)",
                 (
-                    "mal-0", "thread-plan", "turn-fail-open", 1, "tool_result",
-                    json.dumps({
-                        "call_id": "c0",
-                        "content": [],
-                        "error_code": None,
-                        "error_message": None,
-                        "is_error": False,
-                        "metadata": {"plan": "not-a-list", "revision": 1},
-                        "status": "ok",
-                        "tool_name": "update_plan",
-                        "truncated": False,
-                    }, sort_keys=True),
+                    "mal-0",
+                    "thread-plan",
+                    "turn-fail-open",
+                    1,
+                    "tool_result",
+                    json.dumps(
+                        {
+                            "call_id": "c0",
+                            "content": [],
+                            "error_code": None,
+                            "error_message": None,
+                            "is_error": False,
+                            "evidence": {"plan": "not-a-list", "revision": 1},
+                            "status": "ok",
+                            "name": "update_plan",
+                            "truncated": False,
+                        },
+                        sort_keys=True,
+                    ),
                     now,
                 ),
             )
             conn.execute(
                 "INSERT INTO items VALUES (?, ?, ?, ?, ?, ?, ?)",
                 (
-                    "mal-1", "thread-plan", "turn-fail-open", 2, "tool_result",
-                    json.dumps({
-                        "call_id": "c1",
-                        "content": [],
-                        "error_code": None,
-                        "error_message": None,
-                        "is_error": False,
-                        "metadata": {"plan": [], "revision": 1},
-                        "status": "ok",
-                        "tool_name": "update_plan",
-                        "truncated": False,
-                    }, sort_keys=True),
+                    "mal-1",
+                    "thread-plan",
+                    "turn-fail-open",
+                    2,
+                    "tool_result",
+                    json.dumps(
+                        {
+                            "call_id": "c1",
+                            "content": [],
+                            "error_code": None,
+                            "error_message": None,
+                            "is_error": False,
+                            "evidence": {"plan": [], "revision": 1},
+                            "status": "ok",
+                            "name": "update_plan",
+                            "truncated": False,
+                        },
+                        sort_keys=True,
+                    ),
                     now,
                 ),
             )
             conn.execute(
                 "INSERT INTO items VALUES (?, ?, ?, ?, ?, ?, ?)",
                 (
-                    "mal-2", "thread-plan", "turn-fail-open", 3, "tool_result",
-                    json.dumps({
-                        "call_id": "c2",
-                        "content": [],
-                        "error_code": None,
-                        "error_message": None,
-                        "is_error": False,
-                        "metadata": {"plan": [{"step": "x", "status": "bogus"}], "revision": True},
-                        "status": "ok",
-                        "tool_name": "update_plan",
-                        "truncated": False,
-                    }, sort_keys=True),
+                    "mal-2",
+                    "thread-plan",
+                    "turn-fail-open",
+                    3,
+                    "tool_result",
+                    json.dumps(
+                        {
+                            "call_id": "c2",
+                            "content": [],
+                            "error_code": None,
+                            "error_message": None,
+                            "is_error": False,
+                            "evidence": {"plan": [{"step": "x", "status": "bogus"}], "revision": True},
+                            "status": "ok",
+                            "name": "update_plan",
+                            "truncated": False,
+                        },
+                        sort_keys=True,
+                    ),
                     now,
                 ),
             )
@@ -359,10 +388,10 @@ def test_no_second_plan_ledger() -> None:
 
 def test_live_plan_matches_restored_progress_and_does_not_invent_a_version(plan_ctx):
     steps = [{"step": str(i), "status": s} for i, s in enumerate(("completed", "in_progress", "pending"))]
-    result = asyncio.run(execute(ToolCall("plan", "update_plan", {"plan": steps}), plan_ctx))
+    result = asyncio.run(dispatch(ToolCall("plan", "update_plan", {"plan": steps}), plan_ctx))
     assert result.status.value == "ok"
     snapshot = latest_plan(plan_ctx.store.read_items("thread-plan"))
     assert snapshot is not None
-    assert "plan v3" not in result.text
+    assert "plan v3" not in result.output
     for step in snapshot.steps:
-        assert f"{step.step_id} ({step.status}): {step.step}" in result.text
+        assert f"{step.step_id} ({step.status}): {step.step}" in result.output

@@ -38,18 +38,18 @@ from praxis.interfaces.cli import app
 from praxis.interfaces.cli import main as cli_main
 from praxis.interfaces.sdk import open_session
 from praxis.protocol.items import ItemKind
-from praxis.protocol.models import ModelResponse, ModelToolCall, Usage
+from praxis.protocol.messages import ToolCall
+from praxis.protocol.models import ModelResponse, Usage
 from praxis.protocol.permission import PermissionContext, SandboxAvailability
 from praxis.protocol.policy import PermissionPolicy
 from praxis.protocol.tools import (
     CancellationMode,
     InterruptBehavior,
     ResolvedUse,
-    ResultStatus,
     Tool,
     ToolDefinition,
     ToolEffect,
-    ToolResult,
+    ToolReturn,
     ToolTarget,
 )
 from praxis.store.log import ItemEntry, Store
@@ -151,7 +151,7 @@ def _seed_unclosed_turn(workspace: Path) -> str:
                     kind=ItemKind.MODEL_RESPONSE,
                     payload={
                         "content": "calling write",
-                        "tool_calls": [{"call_id": "c1", "name": "write", "arguments": {"path": "x"}}],
+                        "tool_calls": [{"type": "tool_call", "call_id": "c1", "name": "write", "input": {"path": "x"}}],
                     },
                 )
             ],
@@ -643,14 +643,8 @@ def _resp(text: str) -> ModelResponse:
 
 
 def _approval_tool() -> Tool:
-    async def run(arguments: dict[str, Any], exec_ctx: Any) -> ToolResult:
-        return ToolResult(
-            tool_call_id="pending",
-            tool_name="needs_approval",
-            content=(),
-            status=ResultStatus.OK,
-            metadata={},
-        )
+    async def run(arguments: dict[str, Any], exec_ctx: Any) -> ToolReturn:
+        return ToolReturn(output="", evidence={})
 
     def resolve_use(arguments: dict[str, Any]) -> ResolvedUse:
         return ResolvedUse(effects=frozenset({ToolEffect.DESTRUCTIVE}), targets=())
@@ -694,7 +688,7 @@ def test_real_cli_entrypoint_navigation_matches_model_and_resume(
         [
             ModelResponse(
                 content="",
-                tool_calls=(ModelToolCall(call_id="c1", name="needs_approval", arguments={}),),
+                tool_calls=(ToolCall(call_id="c1", name="needs_approval", input={}),),
                 usage=_ZERO_USAGE,
                 finish_reason="tool_calls",
             ),

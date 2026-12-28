@@ -17,9 +17,9 @@ from praxis.core.locks import WorkspaceWriteLock
 from praxis.interfaces.sdk import (
     ItemKind,
     ModelResponse,
-    ModelToolCall,
     PermissionPolicy,
     ScriptedAdapter,
+    ToolCall,
     ToolRule,
     TurnStatus,
     Usage,
@@ -63,14 +63,26 @@ def test_sandboxed_sdk_bash_can_write_a_rewound_file(tmp_path: Path) -> None:
             record_intent=lambda _: None,
         )
     assert rewind.paths[0].status == "applied"
-    adapter = ScriptedAdapter([
-        ModelResponse(
-            content="", tool_calls=(ModelToolCall("shell", "bash", {
-                "command": "printf '+shell' >> note.txt", "yield_time_seconds": 1,
-            }),), usage=Usage(1, 1), finish_reason="tool_calls",
-        ),
-        ModelResponse(content="done", tool_calls=(), usage=Usage(1, 1), finish_reason="stop"),
-    ])
+    adapter = ScriptedAdapter(
+        [
+            ModelResponse(
+                content="",
+                tool_calls=(
+                    ToolCall(
+                        "shell",
+                        "bash",
+                        {
+                            "command": "printf '+shell' >> note.txt",
+                            "yield_time_seconds": 1,
+                        },
+                    ),
+                ),
+                usage=Usage(1, 1),
+                finish_reason="tool_calls",
+            ),
+            ModelResponse(content="done", tool_calls=(), usage=Usage(1, 1), finish_reason="stop"),
+        ]
+    )
 
     async def drive() -> None:
         session = open_session(
@@ -96,18 +108,20 @@ def test_checkpoint_is_bound_to_the_approved_write_and_survives_reopening(tmp_pa
     workspace.mkdir()
     target = workspace / "note.txt"
     target.write_text("original", encoding="utf-8")
-    adapter = ScriptedAdapter([
-        _response(_tool_resp("before", "read", {"path": target.name})),
-        ModelResponse(
-            content="",
-            tool_calls=(ModelToolCall("update", "write", {"path": "note.txt", "content": "edited"}),),
-            usage=Usage(1, 1),
-            finish_reason="tool_calls",
-        ),
-        _response(_tool_resp("current", "read", {"path": target.name})),
-        _response(_tool_resp("retry", "write", {"path": target.name, "content": "edited"})),
-        ModelResponse(content="done", tool_calls=(), usage=Usage(1, 1), finish_reason="stop"),
-    ])
+    adapter = ScriptedAdapter(
+        [
+            _response(_tool_resp("before", "read", {"path": target.name})),
+            ModelResponse(
+                content="",
+                tool_calls=(ToolCall("update", "write", {"path": "note.txt", "content": "edited"}),),
+                usage=Usage(1, 1),
+                finish_reason="tool_calls",
+            ),
+            _response(_tool_resp("current", "read", {"path": target.name})),
+            _response(_tool_resp("retry", "write", {"path": target.name, "content": "edited"})),
+            ModelResponse(content="done", tool_calls=(), usage=Usage(1, 1), finish_reason="stop"),
+        ]
+    )
     policy = PermissionPolicy(tools=(ToolRule(pattern="write", decision="ask"),))
 
     async def drive() -> str:
@@ -125,17 +139,20 @@ def test_checkpoint_is_bound_to_the_approved_write_and_survives_reopening(tmp_pa
             assert target.read_text(encoding="utf-8") == "saved while waiting"
             rejected, = [i for i in session.items() if i.kind == ItemKind.TOOL_RESULT
                          and i.payload["call_id"] == "update"]
-            assert rejected.payload["error_code"] == "write_conflict"
+            assert rejected.payload["error"]["code"] == "write_conflict"
             result = await session.resume(paused.turn_id, approval={"retry": "allow"})
             assert result.status is TurnStatus.COMPLETED
             assert target.read_text(encoding="utf-8") == "edited"
             checkpoints = session.checkpoints()
             assert [entry.checkpoint_id for entry in checkpoints] == [
-                i.payload["checkpoint"]["checkpoint_id"] for i in session.items()
-                if i.kind == ItemKind.TOOL_CALL and i.payload["tool_name"] == "write"
+                i.payload["checkpoint"]["checkpoint_id"]
+                for i in session.items()
+                if i.kind == ItemKind.TOOL_DISPATCH and i.payload["name"] == "write"
             ]
             checkpoint = checkpoints[-1]
-            call, = [i for i in session.items() if i.kind == ItemKind.TOOL_CALL and i.payload["call_id"] == "retry"]
+            (call,) = [
+                i for i in session.items() if i.kind == ItemKind.TOOL_DISPATCH and i.payload["call_id"] == "retry"
+            ]
             assert call.payload["checkpoint"]["checkpoint_id"] == checkpoint.checkpoint_id
             return checkpoint.checkpoint_id
         finally:
@@ -145,8 +162,9 @@ def test_checkpoint_is_bound_to_the_approved_write_and_survives_reopening(tmp_pa
     control = open_session_controls(workspace, thread_id="checkpoint", read_only=True)
     try:
         assert tuple(item.checkpoint_id for item in control.checkpoints()) == tuple(
-            i.payload["checkpoint"]["checkpoint_id"] for i in control.items()
-            if i.kind == ItemKind.TOOL_CALL and i.payload["tool_name"] == "write"
+            i.payload["checkpoint"]["checkpoint_id"]
+            for i in control.items()
+            if i.kind == ItemKind.TOOL_DISPATCH and i.payload["name"] == "write"
         )
         preview = asyncio.run(control.checkpoint_preview(checkpoint_id))
         change, = preview.changes
@@ -166,11 +184,13 @@ def test_pre_write_checkpoint_survives_sigkill_before_tool_effect(tmp_path: Path
     store = _open_store(workspace)
     try:
         items = _wait_for(
-            store, "writer", writer,
-            lambda entries: any(item.kind == ItemKind.TOOL_CALL for item in entries),
+            store,
+            "writer",
+            writer,
+            lambda entries: any(item.kind == ItemKind.TOOL_DISPATCH for item in entries),
             "the checkpoint and write dispatch to be recorded",
         )
-        dispatch = next(item for item in items if item.kind == ItemKind.TOOL_CALL)
+        dispatch = next(item for item in items if item.kind == ItemKind.TOOL_DISPATCH)
         assert dispatch.turn_id is not None
         checkpoint_id = dispatch.payload["checkpoint"]["checkpoint_id"]
         _kill9(writer)
@@ -196,8 +216,10 @@ def test_fixed_search_worker_reads_while_another_turn_holds_the_write_lease(tmp_
     store = _open_store(workspace)
     try:
         _wait_for(
-            store, "writer", writer,
-            lambda entries: any(item.kind == ItemKind.TOOL_CALL for item in entries),
+            store,
+            "writer",
+            writer,
+            lambda entries: any(item.kind == ItemKind.TOOL_DISPATCH for item in entries),
             "the writer to acquire the workspace lease",
         )
         search = _tool_resp("search", "search_text", {"pattern": "needle", "path": "original.txt"})
@@ -207,7 +229,7 @@ def test_fixed_search_worker_reads_while_another_turn_holds_the_write_lease(tmp_
             assert reader.returncode == 1 and json.loads(stdout)["status"] == "completed", stderr
             result = next(item for item in store.read_items("reader") if item.kind == ItemKind.TOOL_RESULT)
             assert result.payload["status"] == "ok"
-            assert "original.txt:1: search needle" in result.payload["content"][0]["data"]["text"]
+            assert "original.txt:1: search needle" in result.payload["output"]["text"]
             assert not (workspace / "pending.txt").exists()
         finally:
             if reader.poll() is None:
@@ -236,11 +258,13 @@ def test_retained_command_receipt_settles_the_exact_interrupted_call(
     registered = None
     try:
         items = _wait_for(
-            store, "writer", process,
-            lambda entries: any(item.kind == ItemKind.TOOL_CALL for item in entries),
+            store,
+            "writer",
+            process,
+            lambda entries: any(item.kind == ItemKind.TOOL_DISPATCH for item in entries),
             "the command dispatch to be recorded",
         )
-        dispatch = next(item for item in items if item.kind == ItemKind.TOOL_CALL)
+        dispatch = next(item for item in items if item.kind == ItemKind.TOOL_DISPATCH)
         turn_id = dispatch.turn_id
         assert turn_id is not None
         job = command_jobs_dir() / CommandSessions(workspace).workspace_scope() / f"cmd_{dispatch.item_id}"
@@ -263,14 +287,26 @@ def test_retained_command_receipt_settles_the_exact_interrupted_call(
         assert process.returncode == -9
 
         async def fill_cache(thread: str) -> str | None:
-            adapter = ScriptedAdapter([
-                ModelResponse(
-                    content="", tool_calls=(ModelToolCall("fill", "bash", {
-                        "command": "printf contender", "yield_time_seconds": 1,
-                    }),), usage=Usage(1, 1), finish_reason="tool_calls",
-                ),
-                ModelResponse(content="done", tool_calls=(), usage=Usage(1, 1), finish_reason="stop"),
-            ])
+            adapter = ScriptedAdapter(
+                [
+                    ModelResponse(
+                        content="",
+                        tool_calls=(
+                            ToolCall(
+                                "fill",
+                                "bash",
+                                {
+                                    "command": "printf contender",
+                                    "yield_time_seconds": 1,
+                                },
+                            ),
+                        ),
+                        usage=Usage(1, 1),
+                        finish_reason="tool_calls",
+                    ),
+                    ModelResponse(content="done", tool_calls=(), usage=Usage(1, 1), finish_reason="stop"),
+                ]
+            )
             session = open_session(
                 workspace, adapter, thread_id=thread,
                 policy=PermissionPolicy(tools=(ToolRule(pattern="bash", decision="allow"),)),
@@ -281,7 +317,7 @@ def test_retained_command_receipt_settles_the_exact_interrupted_call(
                     result = await session.resume(result.turn_id, approval={"fill": "allow"})
                 assert result.status is TurnStatus.COMPLETED
                 (receipt,) = [item for item in session.items() if item.kind == ItemKind.TOOL_RESULT]
-                return receipt.payload.get("error_code")
+                return receipt.payload.get("error", {}).get("code")
             finally:
                 await session.aclose()
 
@@ -304,18 +340,18 @@ def test_retained_command_receipt_settles_the_exact_interrupted_call(
                 results = [item for item in session.items() if item.kind == ItemKind.TOOL_RESULT]
                 receipt = results[-1]
                 assert receipt.payload["call_id"] == "writer"
-                assert receipt.payload["dispatch_item_id"] == dispatch.item_id
+                assert receipt.payload["dispatch_id"] == dispatch.item_id
                 if kill_worker:
                     assert receipt.payload["status"] == "error"
-                    assert receipt.payload["metadata"]["reconciled"] is True
+                    assert receipt.payload["evidence"]["reconciled"] is True
                     assert (workspace / "proof.txt").read_text(encoding="utf-8") == "x"
                     return
                 assert len(results) == 1
-                assert receipt.payload["metadata"]["recovered_from_worker"] is True
-                assert receipt.payload["metadata"]["session_id"] == f"cmd_{dispatch.item_id}"
-                assert receipt.payload["metadata"]["exit_code"] == 0
+                assert receipt.payload["evidence"]["recovered_from_worker"] is True
+                assert receipt.payload["evidence"]["session_id"] == f"cmd_{dispatch.item_id}"
+                assert receipt.payload["evidence"]["exit_code"] == 0
                 assert receipt.payload["status"] == "ok"
-                assert receipt.payload["content"][0]["data"]["text"].splitlines()[0] == "worker finished"
+                assert receipt.payload["output"]["text"].splitlines()[0] == "worker finished"
                 assert (workspace / "proof.txt").read_text(encoding="utf-8") == "x"
             finally:
                 await session.aclose()

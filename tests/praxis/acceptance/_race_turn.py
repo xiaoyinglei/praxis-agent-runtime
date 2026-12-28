@@ -51,18 +51,17 @@ from praxis.core.pipeline import execute as _real_execute  # noqa: E402
 from praxis.interfaces.sdk import open_session  # noqa: E402
 from praxis.protocol.items import ItemKind  # noqa: E402
 from praxis.protocol.json import JsonValue  # noqa: E402
-from praxis.protocol.models import ModelResponse, ModelToolCall, Usage  # noqa: E402
+from praxis.protocol.messages import ToolCall
+from praxis.protocol.models import ModelResponse, Usage  # noqa: E402
 from praxis.protocol.policy import NetworkPolicy, PermissionPolicy  # noqa: E402
 from praxis.protocol.sandbox import ToolExecContext  # noqa: E402
 from praxis.protocol.tools import (  # noqa: E402
     CancellationMode,
     InterruptBehavior,
     ResolvedUse,
-    ResultStatus,
     Tool,
-    ToolContentBlock,
     ToolDefinition,
-    ToolResult,
+    ToolReturn,
 )
 
 _BARRIER_TIMEOUT = 30.0
@@ -70,8 +69,7 @@ _BARRIER_TIMEOUT = 30.0
 
 def _to_response(spec: Mapping[str, Any]) -> ModelResponse:
     calls = tuple(
-        ModelToolCall(call_id=c["call_id"], name=c["name"], arguments=dict(c["arguments"]))
-        for c in spec.get("tool_calls", [])
+        ToolCall(call_id=c["call_id"], name=c["name"], input=dict(c["input"])) for c in spec.get("tool_calls", [])
     )
     usage = spec.get("usage", {"input_tokens": 1, "output_tokens": 1})
     return ModelResponse(
@@ -90,13 +88,8 @@ def _wait_file(path: Path) -> None:
         time.sleep(0.02)
 
 
-def _ok_result(name: str, text: str) -> ToolResult:
-    return ToolResult(
-        tool_call_id="pending",
-        tool_name=name,
-        content=(ToolContentBlock(type="text", data={"text": text}),),
-        status=ResultStatus.OK,
-    )
+def _ok_result(name: str, text: str) -> ToolReturn:
+    return ToolReturn(output=text)
 
 
 def _seam_tool(name: str, run: Any, *, idempotent: bool) -> Tool:
@@ -133,7 +126,7 @@ def _install_hold_before_dispatch(barrier: Path) -> None:
 
 
 def _touch_hold_tool(barrier: Path, marker: Path) -> Tool:
-    async def run(arguments: Mapping[str, JsonValue], exec_ctx: ToolExecContext) -> ToolResult:
+    async def run(arguments: Mapping[str, JsonValue], exec_ctx: ToolExecContext) -> ToolReturn:
         marker.write_text("race side effect\n", encoding="utf-8")  # 真实副作用先发生
         (barrier / "child-dispatched").write_text("dispatched", encoding="utf-8")
         _wait_file(barrier / "release")
@@ -143,14 +136,14 @@ def _touch_hold_tool(barrier: Path, marker: Path) -> Tool:
 
 
 def _noop_tool() -> Tool:
-    async def run(arguments: Mapping[str, JsonValue], exec_ctx: ToolExecContext) -> ToolResult:
+    async def run(arguments: Mapping[str, JsonValue], exec_ctx: ToolExecContext) -> ToolReturn:
         return _ok_result("race_noop", "noop ran")
 
     return _seam_tool("race_noop", run, idempotent=True)
 
 
 def _parent_hold_tool(holder: list[Any], turn_id: str) -> Tool:
-    async def run(arguments: Mapping[str, JsonValue], exec_ctx: ToolExecContext) -> ToolResult:
+    async def run(arguments: Mapping[str, JsonValue], exec_ctx: ToolExecContext) -> ToolReturn:
         deadline = time.monotonic() + _BARRIER_TIMEOUT
         while True:
             items = holder[0].store.read_turn_items(turn_id)

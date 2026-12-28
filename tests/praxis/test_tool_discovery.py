@@ -69,9 +69,10 @@ def test_only_selected_schemas_published_on_next_request(tmp_path, query, expect
         assert names(second) - names(first) == expected
         assert len(names(second)) == len(second.tools)
         receipt = next(i for i in session.items() if i.kind == "tool_result")
-        assert set(receipt.payload["metadata"].get("selected", {})) == expected
-        assert "input_schema" not in str(receipt.payload["content"])
-        assert (receipt.payload["status"] == "ok") == bool(expected)
+        assert set(receipt.payload["evidence"]["tool_versions"]) == expected
+        assert "input_schema" not in str(receipt.payload["output"])
+        assert receipt.payload["status"] == "ok"
+        assert set(receipt.payload["output"]) == expected
     finally:
         session.close()
 
@@ -86,8 +87,8 @@ def test_paging_and_denied_service_are_filtered_before_search(tmp_path):
         assert "mcp.private" not in model.sent[0].tools[0].description
         assert names(model.sent[1]) == {"discover_tools", "t3", "t4", "t5"}
         first, second = [i.payload for i in session.items() if i.kind == "tool_result"]
-        assert '"next_offset":6' in first["content"][0]["data"]["text"]
-        assert second["error_code"] == "unavailable"
+        assert first["output"] == ("t3", "t4", "t5")
+        assert second["output"] == () and second["status"] == "ok"
     finally:
         session.close()
 
@@ -114,19 +115,20 @@ def test_same_batch_does_not_authorize_unpublished_call_or_forged_result(tmp_pat
     try:
         turn = asyncio.run(session.submit("test"))
         items = session.store.read_turn_items(turn.turn_id)
-        assert [i.payload["tool_name"] for i in items if i.kind == "tool_call"] == ["discover_tools"]
+        assert [i.payload["name"] for i in items if i.kind == "tool_dispatch"] == ["discover_tools"]
         receipts = [i for i in items if i.kind == "tool_result"]
-        assert receipts[-1].payload["error_code"] == "tool_not_loaded"
+        assert receipts[-1].payload["error"]["code"] == "tool_not_loaded"
+        assert receipts[-1].payload["status"] == "not_executed" and "dispatch_id" not in receipts[-1].payload
         assert "alpha" in names(model.sent[1])
         assert not Discoveries(turn.turn_id, receipts).loaded
         assert not Discoveries("another", items).loaded
-        for patch in ({"dispatch_item_id": "forged"}, {"is_error": True}, {"status": "denied"}):
+        for patch in ({"dispatch_id": "forged"}, {"error": {"code": "forged", "message": "bad"}}, {"status": "denied"}):
             invalid = [replace(i, payload={**i.payload, **patch}) if i is receipts[0] else i for i in items]
             assert not Discoveries(turn.turn_id, invalid).loaded
         changed = extra(tmp_path, "alpha")
         changed = replace(changed, approval_binding="changed service")
         step = step_tools({"alpha": changed}, session.permissions, "auto", Discoveries(turn.turn_id, items))
-        assert "alpha" not in {t.definition.name for t in step.published}
+        assert "alpha" not in {t.definition.name for t in step.candidate_tools}
     finally:
         session.close()
 
@@ -195,10 +197,11 @@ def test_measured_request_excludes_cold_tools_and_blocks_reuse_until_reloaded(tm
         responses = [i.payload for i in session.items() if i.kind == "model_response"]
         assert len(responses) == 4
         for req, response in zip(model.sent, responses, strict=True):
-            assert set(response["request_basis"]["published"]) == names(req)
-        assert responses[2]["request_basis"]["omitted_count"] == 1
+            assert set(response["request"]["tool_versions"]) == names(req)
+        assert responses[2]["request"]["omitted"] == ({"name": "alpha", "reason": "context_limit"},)
         last = [i.payload for i in session.items() if i.kind == "tool_result"][-1]
-        assert last["error_code"] == "tool_not_loaded"
+        assert last["error"]["code"] == "tool_not_loaded"
+        assert last["status"] == "not_executed" and "dispatch_id" not in last
     finally:
         session.close()
 
@@ -233,7 +236,7 @@ def test_reopen_discovery_approval_rejects_changed_catalog(tmp_path):
     try:
         asyncio.run(session.resume(turn.turn_id, approval={"lookup": "allow"}))
         receipt, = [i.payload for i in session.items() if i.kind == "tool_result"]
-        assert receipt["metadata"]["reason"] == "request_changed"
+        assert receipt["error"]["code"] == "request_changed"
         assert "alpha" not in names(follow.sent[0])
     finally:
         session.close()

@@ -278,7 +278,7 @@ STYLE = Style.from_dict({
     "capability.selected": "reverse bold",
 })
 
-_TOOL_ITEMS = frozenset((ItemKind.TOOL_CALL, ItemKind.TOOL_RESULT))
+_TOOL_ITEMS = frozenset((ItemKind.TOOL_DISPATCH, ItemKind.TOOL_RESULT))
 _DIAGNOSTIC_ITEMS = frozenset((
     ItemKind.TURN_STATUS, ItemKind.APPROVAL_REQUEST, ItemKind.APPROVAL_REVIEW, ItemKind.APPROVAL_DECISION,
     ItemKind.APPROVAL_CONSUMED, ItemKind.COMPACTION_BOUNDARY, ItemKind.SUMMARY,

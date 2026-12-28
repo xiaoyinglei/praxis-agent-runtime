@@ -127,7 +127,7 @@ def test_provider_failure_can_resume_original_turn(
             assert len(controls.turns()) == 1
             facts = controls.items()
             assert [item.payload["text"] for item in facts if item.kind == "user_message"] == [_PROMPT]
-            assert [item.payload["call_id"] for item in facts if item.kind == "tool_call"] == ["marker"]
+            assert [item.payload["call_id"] for item in facts if item.kind == "tool_dispatch"] == ["marker"]
             assert [item.payload["status"] for item in facts if item.kind == "tool_result"] == ["ok"]
         assert sent[-1]["model"] == f"{_MODEL}-wire"
         assert any(m.get("content") == _PROMPT for m in sent[-1]["messages"])

@@ -23,6 +23,7 @@ from uuid import uuid4
 
 from praxis.adapters.models.base import openai_payload, wire_json
 from praxis.protocol.json import thaw_json
+from praxis.protocol.messages import ToolCall
 from praxis.protocol.models import (
     ModelEvent,
     ModelMessage,
@@ -31,7 +32,6 @@ from praxis.protocol.models import (
     ModelSettings,
     ModelStreamFinished,
     ModelTextDelta,
-    ModelToolCall,
     ModelToolCallDelta,
     Usage,
     WireRequest,
@@ -116,7 +116,7 @@ class ScriptedAdapter:
                 index=index,
                 call_id=call.call_id,
                 name_fragment=call.name,
-                arguments_fragment=json.dumps(thaw_json(call.arguments), ensure_ascii=False),
+                arguments_fragment=json.dumps(thaw_json(call.input), ensure_ascii=False),
             )
         yield ModelStreamFinished(response.usage, response.finish_reason)
 
@@ -144,22 +144,15 @@ def scripted_response_from_entry(index: int, entry: object) -> ModelResponse:
     content = entry.get("content")
     if not isinstance(content, str):
         raise ValueError(f"scripted entry [{index}] needs a string 'content' field")
-    calls: list[ModelToolCall] = []
-    raw_calls = entry.get("tool_calls") or []
+    calls: list[ToolCall] = []
+    raw_calls = entry.get("tool_calls", [])
     if not isinstance(raw_calls, (list, tuple)):
         raise ValueError(f"scripted entry [{index}] 'tool_calls' must be a list")
     for call_index, call in enumerate(raw_calls):
-        if not isinstance(call, Mapping):
-            raise ValueError(f"scripted entry [{index}] tool_calls[{call_index}] must be an object")
-        call_id, name = call.get("call_id"), call.get("name")
-        arguments = call.get("arguments")
-        if arguments is None:
-            arguments = {}
-        if not isinstance(call_id, str) or not isinstance(name, str) or not isinstance(arguments, dict):
-            raise ValueError(
-                f"scripted entry [{index}] tool_calls[{call_index}] needs string call_id/name + object arguments"
-            )
-        calls.append(ModelToolCall(call_id=call_id, name=name, arguments=arguments))
+        try:
+            calls.append(ToolCall.from_dict(call))
+        except (ValueError, TypeError) as exc:
+            raise ValueError(f"scripted entry [{index}] tool_calls[{call_index}]: {exc}") from exc
     finish_reason = entry.get("finish_reason")
     if not isinstance(finish_reason, str) or not finish_reason:
         finish_reason = "tool_calls" if calls else "stop"
@@ -176,7 +169,7 @@ def scripted_response_from_entry(index: int, entry: object) -> ModelResponse:
 
 
 def load_scripted_responses(path: Path) -> list[ModelResponse]:
-    """剧本格式:``[{content, tool_calls?: [{call_id, name, arguments?}], reasoning?, finish_reason?}]``。
+    """剧本格式:``[{content, tool_calls?: [{type: "tool_call", call_id, name, input}], reasoning?, finish_reason?}]``。
 
     ``reasoning`` 可选(缺省空串),用于端到端驱动思考通道(R-T2-6)。
     ``usage`` 可选，提供非负整数 ``input_tokens`` 和 ``output_tokens``，缺省为零。

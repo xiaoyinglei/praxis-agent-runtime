@@ -19,6 +19,7 @@ from praxis.adapters.models.ollama import OllamaAdapter, ToolsNotSupportedError
 from praxis.adapters.models.openai_compat import OpenAICompatAdapter
 from praxis.adapters.models.retry import classify_failure
 from praxis.composition import _adapter_for
+from praxis.protocol.messages import ToolCall, ToolResult
 from praxis.protocol.models import (
     ModelMessage,
     ModelReasoningDelta,
@@ -26,7 +27,6 @@ from praxis.protocol.models import (
     ModelSpec,
     ModelStreamFinished,
     ModelTextDelta,
-    ModelToolCall,
     ModelToolCallDelta,
     Usage,
     assemble_model_events,
@@ -179,19 +179,19 @@ def test_ollama_temperature_remains_wire_owned() -> None:
 
 
 def test_ollama_messages_use_object_arguments_not_json_strings() -> None:
-    call = ModelToolCall(call_id="c1", name="read_file", arguments={"path": "a.txt"})
+    call = ToolCall(call_id="c1", name="read_file", input={"path": "a.txt"})
     adapter = OllamaAdapter(_spec())
     req = adapter.build_request(
         [
             ModelMessage(role="assistant", content="", tool_calls=(call,)),
-            ModelMessage(role="tool", content="ok", tool_call_id="c1"),
+            ModelMessage(role="tool", result=ToolResult("c1", "ok")),
         ],
         (),
         ModelSettings(),
     )
     body = json.loads(req.serialized_json)
     assert body["messages"][0]["tool_calls"][0]["function"]["arguments"] == {"path": "a.txt"}
-    assert body["messages"][1] == {"role": "tool", "content": "ok"}
+    assert body["messages"][1] == {"role": "tool", "content": '{"output":"ok"}'}
 
 
 # --- B7:无 tool 能力绝不降级成 prompt 解析 ---------------------------------------
@@ -240,9 +240,7 @@ def test_ollama_tool_calls_accumulate_like_openai() -> None:
         ]
     )
     response = asyncio.run(adapter.complete(_request(adapter)))
-    assert [
-        (call.call_id, call.name, dict(call.arguments)) for call in response.tool_calls
-    ] == [
+    assert [(call.call_id, call.name, dict(call.input)) for call in response.tool_calls] == [
         ("ollama_call_0", "read_file", {"path": "a.txt"}),
         ("ollama_call_1", "list_dir", {}),
     ]

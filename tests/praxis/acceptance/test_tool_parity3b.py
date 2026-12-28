@@ -90,12 +90,12 @@ from praxis.adapters.web.tools import create_web_fetch_tools
 from praxis.adapters.web.urls import is_public_address, validate_public_url
 from praxis.core.events import EventBus
 from praxis.core.permission import decide
-from praxis.core.pipeline import ExecCtx, execute
+from praxis.core.pipeline import ExecCtx
 from praxis.protocol.floor import floor_reason, host_private_paths
 from praxis.protocol.hooks import (
     MAX_FEEDBACK_BYTES,
-    MAX_HOOKS,
     MAX_HOOK_STDOUT_BYTES,
+    MAX_HOOKS,
     HookOutcome,
     HookSetup,
     HookSpec,
@@ -104,6 +104,7 @@ from praxis.protocol.hooks import (
 )
 from praxis.protocol.items import Item, ItemKind
 from praxis.protocol.json import thaw_json
+from praxis.protocol.messages import ToolCall
 from praxis.protocol.permission import HookDecision, PermissionContext
 from praxis.protocol.policy import PermissionPolicy, ToolRule
 from praxis.protocol.sandbox import SandboxSpec, ToolExecContext
@@ -117,10 +118,8 @@ from praxis.protocol.skills import (
 from praxis.protocol.tools import (
     ResolvedUse,
     Tool,
-    ToolCall,
-    ToolContentBlock,
     ToolEffect,
-    ToolResult,
+    ToolReturn,
     ToolSource,
     ToolValidationError,
     args_digest,
@@ -144,6 +143,7 @@ from tests.praxis.test_web_urls_dns import (
     FakeStream,
     response_chunks,
 )
+from tests.praxis.tool_facts import dispatch
 
 # ---------------------------------------------------------------------------
 # 共用脚手架
@@ -189,12 +189,12 @@ def _assert_rejects(tool: Tool, arguments: Mapping[str, Any]) -> ToolValidationE
     return excinfo.value
 
 
-def _run_tool(tool: Tool, arguments: Mapping[str, Any], exec_ctx: ToolExecContext | None = None) -> ToolResult:
+def _run_tool(tool: Tool, arguments: Mapping[str, Any], exec_ctx: ToolExecContext | None = None) -> ToolReturn:
     ctx = exec_ctx if exec_ctx is not None else ToolExecContext()
     if inspect.iscoroutinefunction(tool.run):
         return asyncio.run(tool.run(dict(arguments), ctx))
     result = tool.run(dict(arguments), ctx)  # 同步工具(管道经 to_thread 派发)
-    assert isinstance(result, ToolResult)
+    assert isinstance(result, ToolReturn)
     return result
 
 
@@ -683,13 +683,9 @@ def test_post_hook_digest_is_args_not_result(tmp_path: Path) -> None:
     spec = _hook_spec(script, host, event="PostToolUse", tool_names=("vary",))
     calls = {"n": 0}
 
-    async def vary_run(arguments: Mapping[str, Any], exec_ctx: ToolExecContext) -> ToolResult:
+    async def vary_run(arguments: Mapping[str, Any], exec_ctx: ToolExecContext) -> ToolReturn:
         calls["n"] += 1
-        return ToolResult(
-            tool_call_id="pending",
-            tool_name="vary",
-            content=(ToolContentBlock(type="text", data={"text": f"result-{calls['n']}"}),),
-        )
+        return ToolReturn(output=f"result-{calls['n']}")
 
     tool = dataclasses.replace(
         make_minimal_tool(),
@@ -703,10 +699,10 @@ def test_post_hook_digest_is_args_not_result(tmp_path: Path) -> None:
     try:
         ctx = _pipeline_ctx(store, workspace, {"vary": tool}, hooks=HookSetup((spec,), _real_spawn))
         arguments = {"x": 1}
-        first = asyncio.run(execute(ToolCall("c1", "vary", arguments), ctx))
-        second = asyncio.run(execute(ToolCall("c2", "vary", arguments), ctx))
+        first = asyncio.run(dispatch(ToolCall("c1", "vary", arguments), ctx))
+        second = asyncio.run(dispatch(ToolCall("c2", "vary", arguments), ctx))
         assert first.status.value == "ok" and second.status.value == "ok"
-        assert first.content[0].data["text"] != second.content[0].data["text"]
+        assert first.output != second.output
         # 结果不同但参数相同 ⇒ Post hook 只 spawn 一次(fold 复用)。
         assert counter.read_text().splitlines() == ["run"]
         request = json.loads(record.read_text(encoding="utf-8"))
@@ -715,8 +711,8 @@ def test_post_hook_digest_is_args_not_result(tmp_path: Path) -> None:
         # Pre 与 Post 身份只差 event 段。
         assert hook_invocation_id("turn-1", "PreToolUse", "policy", digest) != request["invocation_id"]
         # 两次执行都带观察摘要(第二次来自 fold,不再 spawn)。
-        assert first.metadata["post_tool_hook"]["status"] == "allowed"
-        assert second.metadata["post_tool_hook"]["status"] == "allowed"
+        assert first.evidence["post_tool_hook"]["status"] == "allowed"
+        assert second.evidence["post_tool_hook"]["status"] == "allowed"
     finally:
         store.close()
 
@@ -737,11 +733,11 @@ def test_post_hook_request_omits_source_item_id(tmp_path: Path) -> None:
     store = Store(workspace / "store.db")
     try:
         ctx = _pipeline_ctx(store, workspace, {"minimal": tool}, hooks=HookSetup((spec,), _real_spawn))
-        asyncio.run(execute(ToolCall("c1", "minimal", {}), ctx))
+        asyncio.run(dispatch(ToolCall("c1", "minimal", {}), ctx))
         request = json.loads(record.read_text(encoding="utf-8"))
         assert set(request) == {
             "event", "invocation_id", "thread_id", "turn_id", "workspace",
-            "tool_call_id", "tool_name", "arguments", "effects", "input_revision",
+            "declaration_seq", "call_id", "name", "input", "effects", "input_revision",
         }
         assert request["event"] == "PostToolUse"
         assert request["workspace"] == str(workspace.resolve())
@@ -840,11 +836,11 @@ def test_invoke_skill_instructions_cap_40000(tmp_path: Path) -> None:
         tool = create_invoke_skill_tool(load_skill_catalog(workspace))
         result = _run_tool(tool, {"name": "big"})
         assert result.status.value == "ok"
-        assert result.truncated is truncated
-        text = result.content[0].data["text"]
+        assert result.evidence["truncated"] is truncated
+        text = result.output
         instructions = text.split("\n", 1)[1]
         assert len(instructions) == min(size, MAX_SKILL_INSTRUCTIONS_CHARS)
-        assert result.metadata["truncated"] is truncated
+        assert result.evidence["truncated"] is truncated
 
 
 def test_invoke_skill_substitution_is_literal_not_regex_template(tmp_path: Path) -> None:
@@ -859,14 +855,14 @@ def test_invoke_skill_substitution_is_literal_not_regex_template(tmp_path: Path)
     tool = create_invoke_skill_tool(load_skill_catalog(workspace))
     root = str(skill_file.parent.resolve())
     result = _run_tool(tool, {"name": "sub", "args": r"\1$&"})
-    text = result.content[0].data["text"]
+    text = result.output
     assert f"a={root}" in text
     assert f"b={root}" in text
     assert r"c=\1$&" in text  # 反引用/组引用原样保留
     assert "d=$SKILL_DIRECTORY" in text  # word-boundary:不匹配更长标识符
     # args=None ⇒ $ARGUMENTS 不替换(旧 runtime.py:92-93)。
     result2 = _run_tool(tool, {"name": "sub"})
-    assert "c=$ARGUMENTS" in result2.content[0].data["text"]
+    assert "c=$ARGUMENTS" in result2.output
 
 
 def test_skill_error_codes_praxis_set_vs_legacy(tmp_path: Path) -> None:
@@ -892,8 +888,8 @@ def test_skill_error_codes_praxis_set_vs_legacy(tmp_path: Path) -> None:
     # 解析成 bool ⇒ name 非字符串 ⇒ loader skip;旧 loader 同款行为)。
     _write_skill(workspace, "disabled", body="b", extra_frontmatter="disable_model_invocation: true\n")
     tool = create_invoke_skill_tool(load_skill_catalog(workspace))
-    assert _run_tool(tool, {"name": "ghost"}).error_code == "skill_not_found"
-    assert _run_tool(tool, {"name": "disabled"}).error_code == "skill_disabled"
+    assert _run_tool(tool, {"name": "ghost"}).error.code == "skill_not_found"
+    assert _run_tool(tool, {"name": "disabled"}).error.code == "skill_disabled"
 
 
 def test_skill_content_drift_rejected_on_every_activation(tmp_path: Path) -> None:
@@ -908,10 +904,10 @@ def test_skill_content_drift_rejected_on_every_activation(tmp_path: Path) -> Non
         "---\nname: drift\ndescription: test skill\n---\nrewritten\n", encoding="utf-8"
     )
     result = _run_tool(tool, {"name": "drift"})
-    assert result.error_code == "skill_content_changed"
+    assert result.error.code == "skill_content_changed"
     # 文件消失 ⇒ skill_not_found(旧同语义)。
     skill_file.unlink()
-    assert _run_tool(tool, {"name": "drift"}).error_code == "skill_not_found"
+    assert _run_tool(tool, {"name": "drift"}).error.code == "skill_not_found"
 
 
 def test_skill_constraints_excluded_at_loader_and_drift_reachable(tmp_path: Path) -> None:
@@ -937,7 +933,7 @@ def test_skill_constraints_excluded_at_loader_and_drift_reachable(tmp_path: Path
         "---\nname: guarded\ndescription: test skill\npaths:\n  - src/**\n---\nclean\n",
         encoding="utf-8",
     )
-    assert _run_tool(tool, {"name": "guarded"}).error_code == "unsupported_skill_constraints"
+    assert _run_tool(tool, {"name": "guarded"}).error.code == "unsupported_skill_constraints"
 
 
 def test_skill_sources_trimmed_to_project_external() -> None:
@@ -1036,11 +1032,11 @@ def test_materialize_destination_is_scratch_not_floor_praxis(tmp_path: Path) -> 
         ToolExecContext(active_skill_ids=frozenset({"demo"})),
     )
     assert result.status.value == "ok"
-    rel = result.metadata["workspace_path"]
+    rel = result.evidence["workspace_path"]
     assert rel == ".scratch/skills/demo/scripts/run.py"
     assert (workspace / rel).read_text(encoding="utf-8") == "print('demo')\n"
-    assert result.metadata["size_bytes"] == len(b"print('demo')\n")
-    assert result.metadata["source_fingerprint"] == hashlib.sha256(b"print('demo')\n").hexdigest()
+    assert result.evidence["size_bytes"] == len(b"print('demo')\n")
+    assert result.evidence["source_fingerprint"] == hashlib.sha256(b"print('demo')\n").hexdigest()
     # 地板对照:.praxis 落点被地板拒,.scratch 落点放行(理由可诊断)。
     private = host_private_paths()
     old_dest = workspace / ".praxis" / "runtime" / "scratch" / "skills" / "demo" / "run.py"
@@ -1069,7 +1065,7 @@ def test_materialize_preserves_source_mode_bits(tmp_path: Path) -> None:
         ToolExecContext(active_skill_ids=frozenset({"exec"})),
     )
     assert result.status.value == "ok"
-    dest = workspace / result.metadata["workspace_path"]
+    dest = workspace / result.evidence["workspace_path"]
     assert stat.S_IMODE(dest.stat().st_mode) == 0o755
 
 
@@ -1089,8 +1085,8 @@ def test_materialize_asset_size_cap_is_praxis_only(tmp_path: Path) -> None:
         {"skill_id": "big", "relative_path": "scripts/big.bin"},
         ToolExecContext(active_skill_ids=frozenset({"big"})),
     )
-    assert result.error_code == "asset_too_large"
-    assert "4194304" in result.error_message
+    assert result.error.code == "asset_too_large"
+    assert "4194304" in result.error.message
     assert not (workspace / ".scratch" / "skills" / "big" / "scripts" / "big.bin").exists()
 
 
@@ -1105,7 +1101,7 @@ def test_materialize_requires_activation_fact(tmp_path: Path) -> None:
     (skill_file.parent / "scripts" / "x.py").write_text("x\n", encoding="utf-8")
     tool = create_materialize_skill_asset_tool(workspace)
     result = _run_tool(tool, {"skill_id": "demo", "relative_path": "scripts/x.py"})
-    assert result.error_code == "skill_not_active"
+    assert result.error.code == "skill_not_active"
     ok = _run_tool(
         tool,
         {"skill_id": "demo", "relative_path": "scripts/x.py"},
@@ -1433,8 +1429,8 @@ def test_web_fetch_excerpt_budget_is_raw_utf8_not_json_escaped() -> None:
     tool = _fetch_tool(client)
     result = _run_tool(tool, {"url": "https://example.com/", "max_bytes": 4096, "max_lines": 500})
     assert result.status.value == "ok"
-    text = result.content[0].data["text"]
-    assert result.metadata["end_line"] == 10
+    text = result.output["text"]
+    assert result.evidence["end_line"] == 10
     assert text.count("\n") == 9
     assert '"' * 400 in text  # 引号未被转义口径提前截断
     assert len(text.encode("utf-8")) <= 4096
@@ -1444,7 +1440,7 @@ def test_web_fetch_excerpt_budget_is_raw_utf8_not_json_escaped() -> None:
     )
     result2 = _run_tool(_fetch_tool(client2), {"url": "https://example.com/", "max_bytes": 4096})
     assert result2.status.value == "ok"
-    assert len(result2.content[0].data["text"].encode("utf-8")) <= 4096
+    assert len(result2.output["text"].encode("utf-8")) <= 4096
 
 
 def test_web_fetch_line_window_512_wrap_and_cursor() -> None:
@@ -1458,24 +1454,24 @@ def test_web_fetch_line_window_512_wrap_and_cursor() -> None:
     )
     tool = _fetch_tool(client)
     result = _run_tool(tool, {"url": "https://example.com/", "max_lines": 2, "max_bytes": 16000})
-    assert result.metadata["line_count"] == 3
-    assert result.metadata["start_line"] == 1
-    assert result.metadata["end_line"] == 2
-    assert result.metadata["truncated"] is True  # 行窗可续读
-    assert result.metadata["source_truncated"] is False
+    assert result.evidence["line_count"] == 3
+    assert result.evidence["start_line"] == 1
+    assert result.evidence["end_line"] == 2
+    assert result.evidence["truncated"] is True  # 行窗可续读
+    assert result.evidence["source_truncated"] is False
     # 续读:start_line=end_line+1。
     client2 = _offline_client(
         [FakeStream(response_chunks(body=f"<p>{long_line}</p>".encode(), headers=[("Content-Type", "text/html")]))]
     )
     result2 = _run_tool(_fetch_tool(client2), {"url": "https://example.com/", "start_line": 3, "max_bytes": 16000})
-    assert result2.metadata["end_line"] == 3
-    assert result2.metadata["truncated"] is False
+    assert result2.evidence["end_line"] == 3
+    assert result2.evidence["truncated"] is False
     # start_line 越界 ⇒ web_line_out_of_range(旧 web_line_out_of_range 同码)。
     client3 = _offline_client(
         [FakeStream(response_chunks(body=b"<p>one</p>", headers=[("Content-Type", "text/html")]))]
     )
     result3 = _run_tool(_fetch_tool(client3), {"url": "https://example.com/", "start_line": 99})
-    assert result3.error_code == "web_fetch_failed:web_line_out_of_range"
+    assert result3.error.code == "web_fetch_failed:web_line_out_of_range"
 
 
 def test_web_extract_source_cap_200000_and_no_links_surface() -> None:
@@ -1514,7 +1510,7 @@ def test_web_search_schema_divergences_from_legacy() -> None:
     # 未配置 ⇒ web_search_unconfigured(旧 web_search_not_configured,
     # builtins/web.py:313——有意更名,零网络)。
     result = _run_tool(search, {"query": "praxis"})
-    assert result.error_code == "web_search_unconfigured"
+    assert result.error.code == "web_search_unconfigured"
     # 有意差异:旧 key_file 配置面(builtins/web.py web.json {provider,key_file})
     # 不采用——praxis 只存 api_key_env(变量名),值走 credentials 纪律;
     # PRAXIS_WEB_SEARCH_KEY_FILE 完全惰性。resolve_use 未配置时无 url target。
@@ -1583,7 +1579,7 @@ def test_web_fetch_render_face_effects_split() -> None:
     assert capable.resolve_use({"url": "HTTPS://Example.COM./x"}).targets[0].value == "HTTPS://Example.COM./x"
     # 纯文本面 render=true ⇒ render_unavailable(可诊断、零网络)。
     result = _run_tool(plain, {"url": "https://example.com/", "render": True})
-    assert result.error_code == "render_unavailable"
+    assert result.error.code == "render_unavailable"
 
 
 # ===========================================================================
@@ -1929,10 +1925,10 @@ def test_mcp_config_sha_drift_is_the_only_call_guard(tmp_path: Path) -> None:
     # 漂移 ⇒ mcp_config_changed,固定文案 "config changed; reconnect",零 RPC。
     sha[0] = "drifted-sha"
     drifted = _run_tool(tool, {"message": "hi"})
-    assert drifted.error_code == "mcp_config_changed"
-    assert drifted.error_message == "config changed; reconnect"
-    assert drifted.metadata["mcp_server"] == "probe"
-    assert drifted.metadata["mcp_tool"] == "echo"
+    assert drifted.error.code == "mcp_config_changed"
+    assert drifted.error.message == "config changed; reconnect"
+    assert drifted.evidence["mcp_server"] == "probe"
+    assert drifted.evidence["mcp_tool"] == "echo"
     assert len(session.calls) == 1  # 漂移后绝不触达 server
     # 读失败同样 fail-closed 到重连(不裸泄 IO 异常)。构造期基线必须可读,
     # 之后 provider 转坏 ⇒ run 期读失败归一 mcp_config_changed。
@@ -1947,7 +1943,7 @@ def test_mcp_config_sha_drift_is_the_only_call_guard(tmp_path: Path) -> None:
         _fake_connection((_mcp_tool(),)), _stdio_config(), config_sha_provider=_provider
     )
     provider_state[0] = "raise"
-    assert _run_tool(tool2, {"message": "hi"}).error_code == "mcp_config_changed"
+    assert _run_tool(tool2, {"message": "hi"}).error.code == "mcp_config_changed"
     # 策略变化不在工具层拦:policy deny 由 decide 承担(管道级),工具 run
     # 本身不读策略——同一 tool 在"策略已 deny"的上下文外仍可 RPC(证明没有
     # 第二守卫);管道级 deny 在 fault-injection/三入口测试钉。
@@ -1977,7 +1973,7 @@ def test_mcp_no_lazy_catalog_tools_are_immediately_callable() -> None:
 def test_mcp_output_normalization_and_structured_content_landing() -> None:
     # 旧 integrations/mcp.py:172-241 _normalize_mcp_output:text/image/resource
     # 块 + structuredContent;isError ⇒ mcp_tool_error,metadata 带
-    # mcp_server/mcp_tool。有意差异:praxis ToolResult 无 structured_content
+    # mcp_server/mcp_tool。有意差异:praxis ToolReturn 无 structured_content
     # 字段(protocol 删除),落 metadata["structured_content"]。
     raw = CallToolResult(
         content=[TextContent(type="text", text="hello")],
@@ -1985,22 +1981,22 @@ def test_mcp_output_normalization_and_structured_content_landing() -> None:
         isError=False,
     )
     result = normalize_mcp_output(raw, server_name="My Server", tool_name="Do-Thing")
-    assert result.tool_name == "mcp__my_server__do_thing"
+    assert not hasattr(result, "name")
     assert result.status.value == "ok"
-    assert result.content[0].data == {"text": "hello"}
-    assert result.metadata["mcp_server"] == "My Server"
-    assert result.metadata["mcp_tool"] == "Do-Thing"
-    assert thaw_json(result.metadata["structured_content"]) == {"answer": 42}
+    assert result.output["content"][0]["data"] == {"text": "hello"}
+    assert result.evidence["mcp_server"] == "My Server"
+    assert result.evidence["mcp_tool"] == "Do-Thing"
+    assert thaw_json(result.output["structured"]) == {"answer": 42}
     assert not hasattr(result, "structured_content")
     # isError ⇒ mcp_tool_error + 首条非空 text 前 512 字符。
     error_raw = CallToolResult(content=[TextContent(type="text", text="e" * 600)], isError=True)
     error = normalize_mcp_output(error_raw, server_name="probe", tool_name="echo")
-    assert error.error_code == "mcp_tool_error"
+    assert error.error.code == "mcp_tool_error"
     assert error.status.value == "error"
-    assert error.error_message == "e" * 512
+    assert error.error.message == "e" * 512
     # 无文本 isError ⇒ 固定文案。
     bare = normalize_mcp_output(CallToolResult(content=[], isError=True), server_name="probe", tool_name="echo")
-    assert bare.error_message == "MCP tool reported an error"
+    assert bare.error.message == "MCP tool reported an error"
 
 
 def test_mcp_http_transport_preserves_integrity_and_checks_live_authority() -> None:
@@ -2109,11 +2105,11 @@ def test_mcp_call_failure_is_bounded_and_flattened() -> None:
 
     (tool,) = _mcp_tools(session=_BrokenSession())  # type: ignore[arg-type]
     result = _run_tool(tool, {"message": "hi"})
-    assert result.error_code == "mcp_call_failed"
-    assert "pipe broken" in result.error_message
-    assert "TaskGroup" not in result.error_message and "taskgroup" not in result.error_message
-    assert len(result.error_message) <= 512
-    assert result.metadata == {"mcp_server": "probe", "mcp_tool": "echo"}
+    assert result.error.code == "mcp_call_failed"
+    assert "pipe broken" in result.error.message
+    assert "TaskGroup" not in result.error.message and "taskgroup" not in result.error.message
+    assert len(result.error.message) <= 512
+    assert result.evidence == {"mcp_server": "probe", "mcp_tool": "echo"}
 
 
 def test_mcp_http_read_timeout_and_startup_budget_shape() -> None:

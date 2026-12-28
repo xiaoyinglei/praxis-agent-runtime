@@ -40,17 +40,17 @@ test("live counter uses full integers up to 1000", () => {
 
 test("approval previews place the exact requested write above the decision", () => {
   const rendered = run(`renderRuntimeItem({id: "item-5", seq: 5, turn: "t", raw: {
-    kind: "approval_request", payload: {tool_name: "write", arguments: {content: "new content"}}
+    kind: "approval_request", payload: {name: "write", input: {content: "new content"}}
   }}, {mode: "manual", events: [], review: [], turn: {id: "t", status_seq: 6, pending: [{seq: 5}]}})`);
   assert.match(rendered, /new content[\s\S]*data-decision="allow"[^>]*data-pause="6"/);
 });
 
 test("the timeline keeps in-flight commands and pairs settled commands by dispatch", () => {
   assert.deepEqual(plain(run(`liveEntries({events: [
-    {id: "first", raw: {id: "dispatch-1", kind: "tool_call", payload: {tool_name: "bash"}}},
-    {id: "second", raw: {id: "dispatch-2", kind: "tool_call", payload: {tool_name: "bash"}}},
-    {id: "result", raw: {kind: "tool_result", payload: {dispatch_item_id: "dispatch-1", status: "error"}}},
-    {id: "plan", raw: {kind: "tool_result", payload: {tool_name: "update_plan", status: "ok"}}},
+    {id: "first", raw: {id: "dispatch-1", kind: "tool_dispatch", payload: {name: "bash"}}},
+    {id: "second", raw: {id: "dispatch-2", kind: "tool_dispatch", payload: {name: "bash"}}},
+    {id: "result", raw: {kind: "tool_result", payload: {dispatch_id: "dispatch-1", status: "error"}}},
+    {id: "plan", raw: {kind: "tool_result", payload: {name: "update_plan", status: "ok"}}},
   ]}).map(item => item.id)`)), ["second", "result"]);
 });
 
@@ -100,7 +100,7 @@ test("a current legacy quota pause can resume automatic review", () => {
     globalThis.icon = () => "";
     const limit = "Automatic review limit reached for this turn.";
     const approval = {id: "item-5", seq: 5, turn: "t", raw: {kind: "approval_request",
-      payload: {tool_name: "web_fetch", reviewable: true}}};
+      payload: {name: "web_fetch", reviewable: true}}};
     const review = {turn: "t", kind: "approval_review", payload: {
       request_seq: 5, phase: "finished", verdict: "human", reason: limit}};
     const thread = {mode: "auto", turn: {id: "t", status_seq: 6, pending: [{seq: 5}]},

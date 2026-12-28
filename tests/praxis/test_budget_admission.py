@@ -15,6 +15,7 @@ from praxis.core.agents import SubagentManager
 from praxis.core.budget import BudgetTracker, fold_turn_facts
 from praxis.core.events import EventBus
 from praxis.core.pipeline import ExecCtx, execute
+from praxis.core.tool_discovery import tool_revision
 from praxis.interfaces.sdk import HostJobs, open_session
 from praxis.protocol.agents import ROOT_WORKSPACE_KEY
 from praxis.protocol.budget import Limits, allocation_payload, cancel_request_payload
@@ -34,18 +35,19 @@ from praxis.protocol.policy import NetworkPolicy, PermissionPolicy
 from praxis.protocol.retry import ModelDispatchRefusedError
 from praxis.protocol.sandbox import SandboxSpec, ToolExecContext
 from praxis.protocol.tools import (
+    BoundCall,
     CancellationMode,
     InterruptBehavior,
     ResolvedUse,
     ResultStatus,
     Tool,
-    ToolCall,
     ToolDefinition,
     ToolEffect,
-    ToolResult,
+    ToolReturn,
 )
 from praxis.store.log import ItemEntry, Store
 from praxis.store.turns import create_turn, get_turn
+from tests.praxis.tool_facts import allow_permission
 
 
 def test_scripted_entry_preserves_exact_token_usage() -> None:
@@ -68,16 +70,13 @@ def test_web_cancel_committed_during_sandbox_compile_prevents_dispatch(store: St
     thread, turn = "web-budget", "web-turn"
     store.ensure_thread(thread)
     create_turn(store, turn_id=turn, thread_id=thread, binding={"budget": {"web_requests": 1}})
-    (declaration,) = store.append_items(thread, turn, [ItemEntry(ItemKind.MODEL_RESPONSE, {
-        "content": "", "tool_calls": [{"call_id": "fetch", "name": "web_fetch", "arguments": {}}],
-    })])
     effects = frozenset({ToolEffect.NETWORK, ToolEffect.EXECUTE_PROCESS})
     policy = PermissionPolicy(network=NetworkPolicy(decision="allow"))
     dispatched: list[str] = []
 
-    async def run(_args: Mapping[str, JsonValue], _ctx: ToolExecContext) -> ToolResult:
+    async def run(_args: Mapping[str, JsonValue], _ctx: ToolExecContext) -> ToolReturn:
         dispatched.append("network side effect")
-        return ToolResult(tool_call_id="pending", tool_name="web_fetch", content=(), status=ResultStatus.OK)
+        return ToolReturn(output="")
 
     tool = Tool(
         definition=ToolDefinition(name="web_fetch", description="Web budget fixture.", input_schema={"type": "object"}),
@@ -85,6 +84,24 @@ def test_web_cancel_committed_during_sandbox_compile_prevents_dispatch(store: St
         resolve_use=lambda _args: ResolvedUse(effects=effects, targets=()),
         idempotent=True, concurrency_safe=True, cancellation_mode=CancellationMode.COOPERATIVE,
         interrupt_behavior=InterruptBehavior.CANCEL, timeout_seconds=5, max_model_output_bytes=4000,
+    )
+    (declaration,) = store.append_items(
+        thread,
+        turn,
+        [
+            ItemEntry(
+                ItemKind.MODEL_RESPONSE,
+                {
+                    "content": "",
+                    "request": {
+                        "through_seq": 0,
+                        "tool_versions": {"web_fetch": tool_revision(tool)},
+                        "instruction_versions": {},
+                    },
+                    "tool_calls": [{"type": "tool_call", "call_id": "fetch", "name": "web_fetch", "input": {}}],
+                },
+            )
+        ],
     )
     second_connection = Store(store.db_path)
     try:
@@ -104,14 +121,15 @@ def test_web_cancel_committed_during_sandbox_compile_prevents_dispatch(store: St
                                  root_limits=Limits(web_requests=1), unit_costs=None),
             compile_sandbox=cancel_while_compiling,
         )
-        result = asyncio.run(execute(ToolCall(tool_call_id="fetch", tool_name="web_fetch",
-                                              arguments={}, window_seq=declaration.seq), ctx))
+        result = asyncio.run(
+            execute(BoundCall(call_id="fetch", name="web_fetch", input={}, declaration_seq=declaration.seq), ctx)
+        )
     finally:
         second_connection.close()
     assert dispatched == []
     assert result.status is ResultStatus.NOT_EXECUTED
     items = store.read_turn_items(turn)
-    assert not any(item.kind == ItemKind.TOOL_CALL for item in items)
+    assert not any(item.kind == ItemKind.TOOL_DISPATCH for item in items)
     assert fold_turn_facts(items, unit_costs=None).web_requests == 0
 
 
@@ -284,42 +302,93 @@ def test_budget_projection_matches_archive_after_each_lifecycle_change(tmp_path:
     other_rates = CostMicros(input_per_1m=1_000_000, output_per_1m=200_000)
     entries = (
         ItemEntry(ItemKind.TURN_STATUS, {"to": "running"}),
-        ItemEntry(ItemKind.MODEL_RESPONSE, {
-            "claim_id": "late", "usage": usage_payload(Usage(3, 1, 2)),
-            "tool_calls": [{"call_id": "call_0", "name": "web_fetch", "arguments": {}}],
-        }),
-        ItemEntry(ItemKind.TOOL_CALL, {
-            "call_id": "call_0", "tool_name": "web_fetch", "window_seq": 2,
-            "web_dispatch_accounting": True, "budget_browser": True,
-        }),
-        ItemEntry(ItemKind.TOOL_RESULT, {
-            "call_id": "call_0", "tool_name": "web_fetch", "window_seq": 2,
-            "web_dispatch_accounting": True, "metadata": {"browser_render": False},
-        }),
-        ItemEntry(ItemKind.TOOL_RESULT, {
-            "call_id": "call_0", "tool_name": "web_fetch", "window_seq": 2,
-            "web_dispatch_accounting": True, "metadata": {"browser_render": True},
-        }),
-        ItemEntry(ItemKind.MODEL_BUDGET_CLAIM, {
-            "claim_id": "late", "epoch": 1, "tokens": 8, "cost_micros": 5, "steps": 1,
-        }),
-        ItemEntry(ItemKind.MODEL_BUDGET_CLAIM, {
-            "claim_id": "never-sent", "epoch": 1, "tokens": 10, "cost_micros": 7, "steps": 1,
-        }),
+        ItemEntry(
+            ItemKind.MODEL_RESPONSE,
+            {
+                "claim_id": "late",
+                "usage": usage_payload(Usage(3, 1, 2)),
+                "tool_calls": [{"type": "tool_call", "call_id": "call_0", "name": "web_fetch", "input": {}}],
+            },
+        ),
+        ItemEntry(
+            ItemKind.TOOL_DISPATCH,
+            {
+                "permission": allow_permission(),
+                "call_id": "call_0",
+                "name": "web_fetch",
+                "declaration_seq": 2,
+                "web_dispatch_accounting": True,
+                "budget_browser": True,
+            },
+        ),
+        ItemEntry(
+            ItemKind.TOOL_RESULT,
+            {
+                "call_id": "call_0",
+                "name": "web_fetch",
+                "declaration_seq": 2,
+                "web_dispatch_accounting": True,
+                "evidence": {"browser_render": False},
+            },
+        ),
+        ItemEntry(
+            ItemKind.TOOL_RESULT,
+            {
+                "call_id": "call_0",
+                "name": "web_fetch",
+                "declaration_seq": 2,
+                "web_dispatch_accounting": True,
+                "evidence": {"browser_render": True},
+            },
+        ),
+        ItemEntry(
+            ItemKind.MODEL_BUDGET_CLAIM,
+            {
+                "claim_id": "late",
+                "epoch": 1,
+                "tokens": 8,
+                "cost_micros": 5,
+                "steps": 1,
+            },
+        ),
+        ItemEntry(
+            ItemKind.MODEL_BUDGET_CLAIM,
+            {
+                "claim_id": "never-sent",
+                "epoch": 1,
+                "tokens": 10,
+                "cost_micros": 7,
+                "steps": 1,
+            },
+        ),
         ItemEntry(ItemKind.MODEL_BUDGET_DISPATCH, {"claim_id": "late"}),
         ItemEntry(ItemKind.TURN_STATUS, {"to": "interrupted"}),
-        ItemEntry(ItemKind.MODEL_RESPONSE, {
-            "claim_id": "late", "usage": usage_payload(Usage(1, 1)), "tool_calls": [],
-        }),
-        ItemEntry(ItemKind.MODEL_BUDGET_SETTLED, {
-            "claim_id": "late", "outcome": "settled", "tokens": 2, "cost_micros": 1,
-        }),
-        ItemEntry(ItemKind.MODEL_RESPONSE, {
-            "usage": usage_payload(Usage(1, 1)),
-            "tool_calls": [{"call_id": "call_0", "name": "web_fetch", "arguments": {}}],
-        }),
-        ItemEntry(ItemKind.TOOL_CALL, {"call_id": "call_0", "tool_name": "web_fetch"}),
-        ItemEntry(ItemKind.TOOL_RESULT, {"call_id": "call_0", "tool_name": "web_fetch", "status": "denied"}),
+        ItemEntry(
+            ItemKind.MODEL_RESPONSE,
+            {
+                "claim_id": "late",
+                "usage": usage_payload(Usage(1, 1)),
+                "tool_calls": [],
+            },
+        ),
+        ItemEntry(
+            ItemKind.MODEL_BUDGET_SETTLED,
+            {
+                "claim_id": "late",
+                "outcome": "settled",
+                "tokens": 2,
+                "cost_micros": 1,
+            },
+        ),
+        ItemEntry(
+            ItemKind.MODEL_RESPONSE,
+            {
+                "usage": usage_payload(Usage(1, 1)),
+                "tool_calls": [{"type": "tool_call", "call_id": "call_0", "name": "web_fetch", "input": {}}],
+            },
+        ),
+        ItemEntry(ItemKind.TOOL_DISPATCH, {"call_id": "call_0", "name": "web_fetch"}),
+        ItemEntry(ItemKind.TOOL_RESULT, {"call_id": "call_0", "name": "web_fetch", "status": "denied"}),
         ItemEntry(ItemKind.COMPLETION_FEEDBACK, {"response_seq": 12}),
         ItemEntry(ItemKind.COMPLETION_FEEDBACK, {"response_seq": 12}),
         ItemEntry(ItemKind.BUDGET_EXTENSION, {"limits_delta": {"tokens": 50, "cost_micros": -1}}),
@@ -365,14 +434,31 @@ def test_first_admission_after_uncapped_model_history_is_bounded(
     for _ in range(128):
         claim = tracker.start_model(request)
         assert claim is None
-        response = tracker.settle_model(claim, usage, [ItemEntry(ItemKind.MODEL_RESPONSE, {
-            "usage": usage_payload(usage),
-            "tool_calls": [{"call_id": "call_0", "name": "read", "arguments": {"path": "file.txt"}}],
-        })])[0]
-        store.append_items(thread, turn, [
-            ItemEntry(ItemKind.TOOL_CALL, {"call_id": "call_0", "tool_name": "read", "window_seq": response.seq}),
-            ItemEntry(ItemKind.TOOL_RESULT, {"call_id": "call_0", "tool_name": "read", "window_seq": response.seq}),
-        ])
+        response = tracker.settle_model(
+            claim,
+            usage,
+            [
+                ItemEntry(
+                    ItemKind.MODEL_RESPONSE,
+                    {
+                        "usage": usage_payload(usage),
+                        "tool_calls": [
+                            {"type": "tool_call", "call_id": "call_0", "name": "read", "input": {"path": "file.txt"}}
+                        ],
+                    },
+                )
+            ],
+        )[0]
+        store.append_items(
+            thread,
+            turn,
+            [
+                ItemEntry(
+                    ItemKind.TOOL_DISPATCH, {"permission": allow_permission(), "call_id": "call_0", "name": "read", "declaration_seq": response.seq}
+                ),
+                ItemEntry(ItemKind.TOOL_RESULT, {"call_id": "call_0", "name": "read", "declaration_seq": response.seq}),
+            ],
+        )
 
     sqlite_steps = 0
 
@@ -385,8 +471,9 @@ def test_first_admission_after_uncapped_model_history_is_bounded(
     try:
         if next_operation == "first_web_call":
             admission = tracker.commit_web_dispatch(
-                ItemEntry(ItemKind.TOOL_CALL, {"call_id": "web_0", "tool_name": "web_fetch"}),
-                browser=False, permitted=lambda _items: True,
+                ItemEntry(ItemKind.TOOL_DISPATCH, {"call_id": "web_0", "name": "web_fetch"}),
+                browser=False,
+                permitted=lambda _items: True,
             )
             assert admission.allowed
             used = tracker.node.used
@@ -547,9 +634,9 @@ def test_web_budget_counts_actual_dispatches_with_reused_provider_ids(
 ) -> None:
     dispatched: list[JsonValue] = []
 
-    async def run(args: Mapping[str, JsonValue], _ctx: ToolExecContext) -> ToolResult:
+    async def run(args: Mapping[str, JsonValue], _ctx: ToolExecContext) -> ToolReturn:
         dispatched.append(args["ordinal"])
-        return ToolResult(tool_call_id="pending", tool_name="web_fetch", content=(), status=ResultStatus.OK)
+        return ToolReturn(output="")
 
     tool = Tool(
         definition=ToolDefinition(
@@ -561,7 +648,7 @@ def test_web_budget_counts_actual_dispatches_with_reused_provider_ids(
         interrupt_behavior=InterruptBehavior.CANCEL, timeout_seconds=5, max_model_output_bytes=4000,
     )
     declarations = [
-        {"call_id": "fetch", "name": "web_fetch", "arguments": {"ordinal": ordinal}}
+        {"type": "tool_call", "call_id": "fetch", "name": "web_fetch", "input": {"ordinal": ordinal}}
         for ordinal in range(3)
     ]
     windows = [declarations] if same_window else [[call] for call in declarations]
@@ -579,7 +666,7 @@ def test_web_budget_counts_actual_dispatches_with_reused_provider_ids(
         result = asyncio.run(session.submit("Fetch at most two times."))
         items = session.store.read_turn_items(result.turn_id)
         facts = fold_turn_facts(items, unit_costs=None)
-        dispatch_items = [item for item in items if item.kind == ItemKind.TOOL_CALL]
+        dispatch_items = [item for item in items if item.kind == ItemKind.TOOL_DISPATCH]
         if same_window:
             assert dispatched == []
             assert not dispatch_items and facts.web_requests == 0
@@ -593,7 +680,7 @@ def test_web_budget_counts_actual_dispatches_with_reused_provider_ids(
         else:
             assert dispatched == [0, 1]
             assert len(dispatch_items) == facts.web_requests == 2
-            errors = [item.payload.get("error_code") for item in items if item.kind == ItemKind.TOOL_RESULT]
+            errors = [item.payload.get("error", {}).get("code") for item in items if item.kind == ItemKind.TOOL_RESULT]
             assert errors == [None, None, "web_request_budget_exceeded"]
             assert result.status.value == "completed" and result.output == "done"
     finally:

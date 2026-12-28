@@ -29,7 +29,7 @@ from typing import Any
 import pytest
 
 from praxis.core.statemachine import TurnStatus
-from praxis.interfaces.sdk import Item, ItemKind, ModelResponse, ModelToolCall, ScriptedAdapter, Usage, open_session
+from praxis.interfaces.sdk import Item, ItemKind, ModelResponse, ScriptedAdapter, ToolCall, Usage, open_session
 from praxis.store.log import Store
 from praxis.store.turns import get_turn
 
@@ -50,12 +50,18 @@ def _resp(
 
 PARENT_SCRIPTS = {
     "parent": [
-        _resp("spawn", [{"call_id": "s1", "name": "spawn_subagent", "arguments": {"task": "[child] hold task"}}]),
+        _resp(
+            "spawn",
+            [{"type": "tool_call", "call_id": "s1", "name": "spawn_subagent", "input": {"task": "[child] hold task"}}],
+        ),
         _resp("parent done"),
     ],
     "child": [
-        _resp("[child] hold", [{"call_id": "h1", "name": "child_hold", "arguments": {}}]),
-        _resp("write", [{"call_id": "w1", "name": "write", "arguments": {"path": "f.txt", "content": "x"}}]),
+        _resp("[child] hold", [{"type": "tool_call", "call_id": "h1", "name": "child_hold", "input": {}}]),
+        _resp(
+            "write",
+            [{"type": "tool_call", "call_id": "w1", "name": "write", "input": {"path": "f.txt", "content": "x"}}],
+        ),
         _resp("child done"),
     ],
 }
@@ -63,8 +69,7 @@ PARENT_SCRIPTS = {
 
 def _response(spec: Mapping[str, Any]) -> ModelResponse:
     calls = tuple(
-        ModelToolCall(call_id=c["call_id"], name=c["name"], arguments=dict(c["arguments"]))
-        for c in spec.get("tool_calls", ())
+        ToolCall(call_id=c["call_id"], name=c["name"], input=dict(c["input"])) for c in spec.get("tool_calls", ())
     )
     usage = spec.get("usage", {"input_tokens": 1, "output_tokens": 1})
     return ModelResponse(
@@ -96,10 +101,7 @@ def _wait_for_child_call(store: Store, child_thread: str, proc: subprocess.Popen
         if proc.poll() is not None:
             pytest.fail(f"child exited before hold tool_call written (rc={proc.returncode})")
         items = store.read_items(child_thread)
-        if any(
-            item.kind == ItemKind.TOOL_CALL and item.payload.get("call_id") == "h1"
-            for item in items
-        ):
+        if any(item.kind == ItemKind.TOOL_DISPATCH and item.payload.get("call_id") == "h1" for item in items):
             return
         if time.monotonic() > deadline:
             pytest.fail("timeout waiting for child hold tool_call")
@@ -199,11 +201,9 @@ def test_kill9_child_resume_rebuilds_read_only_veto(tmp_path: Path) -> None:
     store2 = Store(db_path)
     try:
         items: list[Item] = store2.read_turn_items(child_turn)
-        assert sum(i.kind == ItemKind.TOOL_CALL and i.payload.get("call_id") == "h1" for i in items) == 1
+        assert sum(i.kind == ItemKind.TOOL_DISPATCH and i.payload.get("call_id") == "h1" for i in items) == 1
         write_results = [
-            item
-            for item in items
-            if item.kind == ItemKind.TOOL_RESULT and item.payload.get("tool_name") == "write"
+            item for item in items if item.kind == ItemKind.TOOL_RESULT and item.payload.get("name") == "write"
         ]
         assert len(write_results) == 1
         assert write_results[0].payload["status"] == "denied"  # 写否决跨 resume 承重

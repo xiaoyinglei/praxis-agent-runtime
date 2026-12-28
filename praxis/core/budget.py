@@ -20,14 +20,12 @@ core 纯度:本模块零 adapter 依赖;``store`` 只在 ``build_tree``/``Budget
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import partial
 from sqlite3 import Connection
 from typing import Final, Literal
 from uuid import uuid4
 
-from praxis.core.compensation import unclosed_windows
-from praxis.core.context import pair_tool_results
 from praxis.core.execution import has_child_binding
 from praxis.protocol.agents import ROOT_WORKSPACE_KEY
 from praxis.protocol.budget import BUDGET_CONTENTION_REASON, Limits, limits_from_payload, limits_merge_grant
@@ -36,7 +34,6 @@ from praxis.protocol.budget_facts import (
     CLAIM_ID,
     MODEL_DIMENSIONS,
     WEB_BROWSER_CLAIM,
-    billable_web_result,
     browser_adjustment,
     browser_render,
     declares_step,
@@ -44,7 +41,6 @@ from praxis.protocol.budget_facts import (
     extension_delta,
     model_charge,
     parse_allocation,
-    raw_model_call_ids,
     usage_component,
 )
 from praxis.protocol.budget_facts import (
@@ -156,6 +152,7 @@ class Admission:
     allowed: bool
     reason: str = ""
     dimension: str | None = None
+    dispatch_item_id: str | None = None
 
 
 def _model_claim_facts(items: Sequence[Item]) -> tuple[dict[str, Item], set[str], dict[str, Item]]:
@@ -269,73 +266,18 @@ def fold_turn_facts(items: Sequence[Item], *, unit_costs: CostMicros | None) -> 
 
 
 def _web_browser_facts(items: Sequence[Item]) -> tuple[int, int]:
-    """Charge committed dispatches and use results only to settle browser usage.
-
-    Records predating dispatch accounting remain readable through the historical
-    window/result projection. A new result cannot itself create a charge.
-    """
-    paired, orphans = pair_tool_results(items)
-    by_seq = {item.seq: item for item in items}
-    latest_dispatch: dict[tuple[str | None, int | None, str], tuple[int, bool]] = {}
-    web = 0
-    browser = 0
-    for item in items:
-        if item.kind != ItemKind.TOOL_CALL or item.payload.get(WEB_DISPATCH_ACCOUNTING) is not True:
-            continue
-        name = item.payload.get("tool_name")
-        if not isinstance(name, str) or name not in WEB_TOOL_NAMES:
-            continue
-        reserved = item.payload.get(WEB_BROWSER_CLAIM) is True
-        web += 1
-        browser += int(reserved)
-        call_id, window_seq = item.payload.get("call_id"), item.payload.get("window_seq")
-        if isinstance(call_id, str) and (window_seq is None or type(window_seq) is int):
-            latest_dispatch[item.turn_id, window_seq, call_id] = (item.seq, reserved)
-
-    def settle(result: Item, dispatch: tuple[int, bool] | None) -> None:
-        nonlocal web, browser
-        if dispatch is not None:
-            if result.seq > dispatch[0]:
-                browser += browser_adjustment(dispatch[1], browser_render(result))
-        elif result.payload.get(WEB_DISPATCH_ACCOUNTING) is not True and billable_web_result(result):
-            web += 1
-            browser += int(browser_render(result) is True)
-
-    for key, (_seq, position) in paired.items():
-        settle(items[position], latest_dispatch.get(key))
-    orphan_call_ids: set[str] = set()
-    for turn_id, seq, orphan_id in orphans:
-        orphan_call_ids.add(orphan_id)
-        orphan_item = by_seq.get(seq)
-        if orphan_item is not None:
-            settle(orphan_item, latest_dispatch.get((turn_id, None, orphan_id)))
-    for item in items:
-        if item.kind == ItemKind.TOOL_RESULT and not isinstance(item.payload.get("call_id"), str):
-            settle(item, None)
-
-    # An unresolved historical dispatch with no result remains a conservative charge.
-    declared_call_ids = {key for item in items for key in raw_model_call_ids(item)}
-    for unresolved in unclosed_windows(items, {}):
-        if unresolved.started and unresolved.call.name in WEB_TOOL_NAMES:
-            declaration = by_seq[unresolved.declaration_seq]
-            if (declaration.turn_id, declaration.seq, unresolved.call.call_id) not in latest_dispatch:
-                web += 1
-    # 4b. 无声明的遗留 tool_call:裸 call_id 去重保守计(有孤儿结果则让位)。
-    seen_legacy: set[str] = set()
-    for item in items:
-        if item.kind != ItemKind.TOOL_CALL or item.payload.get(WEB_DISPATCH_ACCOUNTING) is True:
-            continue
-        legacy_name = item.payload.get("tool_name")
-        if not isinstance(legacy_name, str) or legacy_name not in WEB_TOOL_NAMES:
-            continue
-        legacy_id = item.payload.get("call_id")
-        if not isinstance(legacy_id, str):
-            web += 1  # 无 id 无法证明有结果:逐条保守计(旧 parity)。
-            continue
-        if legacy_id in declared_call_ids or legacy_id in orphan_call_ids or legacy_id in seen_legacy:
-            continue
-        seen_legacy.add(legacy_id)
-        web += 1
+    """Count each web dispatch once. Settle browser reservations by dispatch ID."""
+    reservations: dict[str, bool] = {}
+    rendered: dict[str, bool | None] = {}
+    for item in sorted(items, key=lambda i: i.seq):
+        if item.kind == ItemKind.TOOL_DISPATCH and item.payload.get("name") in WEB_TOOL_NAMES:
+            reservations[item.item_id] = item.payload.get(WEB_BROWSER_CLAIM) is True
+        elif item.kind == ItemKind.TOOL_RESULT:
+            ref = item.payload.get("dispatch_id")
+            if isinstance(ref, str) and ref in reservations:
+                rendered[ref] = browser_render(item)
+    web = len(reservations)
+    browser = sum(int(claim) + browser_adjustment(claim, rendered.get(key)) for key, claim in reservations.items())
     return web, browser
 
 
@@ -1091,15 +1033,19 @@ class BudgetTracker:
     def commit_web_dispatch(
         self, entry: ItemEntry, *, browser: bool,
         permitted: Callable[[Sequence[Item]], bool],
-        window_seq: int | None = None,
         authorize_dispatch: Callable[[Connection], None] | None = None,
     ) -> Admission:
-        """The window's TOOL_CALL is both admission and the durable web dispatch fact."""
+        """Reserve web usage by committing the original dispatch in the same transaction."""
         amount = UsageFacts(web_requests=1, browser_requests=int(browser))
         dimensions = ("web_requests", "browser_requests") if browser else ("web_requests",)
-        entry = ItemEntry(entry.kind, {
-            **entry.payload, WEB_DISPATCH_ACCOUNTING: True, WEB_BROWSER_CLAIM: browser, "window_seq": window_seq,
-        })
+        entry = ItemEntry(
+            entry.kind,
+            {
+                **entry.payload,
+                WEB_DISPATCH_ACCOUNTING: True,
+                WEB_BROWSER_CLAIM: browser,
+            },
+        )
         for _ in range(BUDGET_CAS_ATTEMPTS):
             snapshot = self._read_family()
             if not permitted(snapshot.cancel_items):
@@ -1108,11 +1054,14 @@ class BudgetTracker:
             if not admission.allowed:
                 return admission
 
+            dispatch_id: str | None = None
+
             def write(conn: Connection) -> None:
+                nonlocal dispatch_id
                 if authorize_dispatch is not None:
                     authorize_dispatch(conn)
-                append_items_tx(conn, self._thread_id, self._turn_id, [entry])
+                dispatch_id = append_items_tx(conn, self._thread_id, self._turn_id, [entry])[0].item_id
 
             if self.commit_if_current(snapshot, write):
-                return admission
+                return replace(admission, dispatch_item_id=dispatch_id)
         return Admission(False, BUDGET_CONTENTION_REASON)

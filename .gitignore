@@ -38,6 +38,7 @@ docs/superpowers/
 /docs/*
 !/docs/sdk.md
 !/docs/guide.md
+!/docs/tool-use.md
 !/docs/development.md
 !/docs/architecture.md
 !/docs/background-execution.md

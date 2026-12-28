@@ -15,9 +15,9 @@ from praxis.adapters.sandbox.base import probe_backend
 from praxis.interfaces.sdk import (
     ItemKind,
     ModelResponse,
-    ModelToolCall,
     PermissionPolicy,
     ScriptedAdapter,
+    ToolCall,
     ToolRule,
     TurnStatus,
     Usage,
@@ -34,14 +34,22 @@ def test_turn_review_survives_reopen_and_unknown_items(tmp_path: Path) -> None:
     note.write_bytes(b"initial")
 
     async def run() -> None:
-        writer = open_session(tmp_path, ScriptedAdapter([
-            ModelResponse("", (ModelToolCall("baseline", "read", {"path": note.name}),), Usage(1, 1), "tool_calls"),
-            ModelResponse(
-                content="", tool_calls=(ModelToolCall("edit", "write", {"path": note.name, "content": "saved"}),),
-                usage=Usage(1, 1), finish_reason="tool_calls",
+        writer = open_session(
+            tmp_path,
+            ScriptedAdapter(
+                [
+                    ModelResponse("", (ToolCall("baseline", "read", {"path": note.name}),), Usage(1, 1), "tool_calls"),
+                    ModelResponse(
+                        content="",
+                        tool_calls=(ToolCall("edit", "write", {"path": note.name, "content": "saved"}),),
+                        usage=Usage(1, 1),
+                        finish_reason="tool_calls",
+                    ),
+                    ModelResponse(content="done", tool_calls=(), usage=Usage(1, 1), finish_reason="stop"),
+                ]
             ),
-            ModelResponse(content="done", tool_calls=(), usage=Usage(1, 1), finish_reason="stop"),
-        ]), thread_id="review")
+            thread_id="review",
+        )
         try:
             result = await writer.submit("Edit note.txt")
             assert result.status is TurnStatus.COMPLETED
@@ -77,14 +85,18 @@ def test_operator_rewind_reopens_an_approval_without_a_model(tmp_path: Path) -> 
     workspace.mkdir()
     note = workspace / "note.txt"
     note.write_bytes(b"before")
-    adapter = ScriptedAdapter([
-        ModelResponse("", (ModelToolCall("baseline", "read", {"path": note.name}),), Usage(1, 1), "tool_calls"),
-        ModelResponse(
-            content="", tool_calls=(ModelToolCall("edit", "write", {"path": "note.txt", "content": "after"}),),
-            finish_reason="tool_calls", usage=Usage(1, 1),
-        ),
-        ModelResponse(content="done", tool_calls=(), finish_reason="stop", usage=Usage(1, 1)),
-    ])
+    adapter = ScriptedAdapter(
+        [
+            ModelResponse("", (ToolCall("baseline", "read", {"path": note.name}),), Usage(1, 1), "tool_calls"),
+            ModelResponse(
+                content="",
+                tool_calls=(ToolCall("edit", "write", {"path": "note.txt", "content": "after"}),),
+                finish_reason="tool_calls",
+                usage=Usage(1, 1),
+            ),
+            ModelResponse(content="done", tool_calls=(), finish_reason="stop", usage=Usage(1, 1)),
+        ]
+    )
 
     async def run() -> None:
         writer = open_session(workspace, adapter, thread_id="delivery")
@@ -103,10 +115,10 @@ def test_operator_rewind_reopens_an_approval_without_a_model(tmp_path: Path) -> 
             items = controls.store.read_turn_items(paused.turn_id)
             declaration = next(item for item in items if item.kind == "operator_request")
             request = next(item for item in items if item.kind == ItemKind.APPROVAL_REQUEST)
-            assert request.payload["window_seq"] == declaration.seq
-            assert request.payload["arguments"]["preview_id"] == preview.preview_id
+            assert request.payload["declaration_seq"] == declaration.seq
+            assert request.payload["input"]["preview_id"] == preview.preview_id
             assert request.payload["effects"] == ("destructive", "write_workspace")
-            assert all(item.kind not in (ItemKind.MODEL_RESPONSE, ItemKind.TOOL_CALL) for item in items)
+            assert all(item.kind not in (ItemKind.MODEL_RESPONSE, ItemKind.TOOL_DISPATCH) for item in items)
             assert note.read_bytes() == b"after"
         finally:
             await controls.aclose()
@@ -117,7 +129,7 @@ def test_operator_rewind_reopens_an_approval_without_a_model(tmp_path: Path) -> 
             assert result.status is TurnStatus.COMPLETED
             items = reopened.store.read_turn_items(paused.turn_id)
             assert all(item.kind != ItemKind.MODEL_RESPONSE for item in items)
-            assert len([item for item in items if item.kind == ItemKind.TOOL_CALL]) == 1
+            assert len([item for item in items if item.kind == ItemKind.TOOL_DISPATCH]) == 1
             assert note.read_bytes() == b"before"
             assert [entry.trigger for entry in reopened.checkpoints()].count("rewind_anchor") == 1
         finally:
@@ -131,13 +143,31 @@ def test_cli_checkpoint_rewind_uses_ordinary_resume_without_model_credentials(tm
     note = cli.workspace / "note.txt"
     note.write_bytes(b"initial")
     script = tmp_path / "model.json"
-    script.write_text(json.dumps([
-        {"content": "", "tool_calls": [{"call_id": "baseline", "name": "read", "arguments": {"path": note.name}}]},
-        {"content": "", "tool_calls": [{
-            "call_id": "change", "name": "write", "arguments": {"path": "note.txt", "content": "modified"},
-        }]},
-        {"content": "done"},
-    ]), encoding="utf-8")
+    script.write_text(
+        json.dumps(
+            [
+                {
+                    "content": "",
+                    "tool_calls": [
+                        {"type": "tool_call", "call_id": "baseline", "name": "read", "input": {"path": note.name}}
+                    ],
+                },
+                {
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "type": "tool_call",
+                            "call_id": "change",
+                            "name": "write",
+                            "input": {"path": "note.txt", "content": "modified"},
+                        }
+                    ],
+                },
+                {"content": "done"},
+            ]
+        ),
+        encoding="utf-8",
+    )
     cli.run("run", "Edit the note", "--scripted", str(script), "--thread", "delivery")
     checkpoint, = json.loads(cli.run("checkpoint", "list", "--thread", "delivery", "--json"))
     checkpoint_id = checkpoint["checkpoint_id"]
@@ -149,7 +179,7 @@ def test_cli_checkpoint_rewind_uses_ordinary_resume_without_model_credentials(tm
     assert note.read_bytes() == b"modified"
     approval, = paused["approvals"]
     assert approval["targets"] == [{"kind": "path", "value": str(note.resolve())}]
-    assert approval["arguments"]["preview_id"] == preview["preview_id"]
+    assert approval["input"]["preview_id"] == preview["preview_id"]
     cli.run("resume", paused["turn_id"], "--allow", approval["call_id"])
     assert note.read_bytes() == b"initial"
 
@@ -169,15 +199,22 @@ def test_operator_commits_only_attributed_paths_with_explicit_approval(tmp_path:
     index = (tmp_path / ".git" / "index").read_bytes()
     head = _git(tmp_path, "rev-parse", "HEAD")
 
-    def frame(*calls: ModelToolCall) -> ModelResponse:
+    def frame(*calls: ToolCall) -> ModelResponse:
         return ModelResponse("" if calls else "done", calls, Usage(1, 1), "tool_calls" if calls else "stop")
 
     async def run() -> None:
-        session = open_session(tmp_path, ScriptedAdapter([
-            frame(ModelToolCall("read", "read", {"path": "note.txt"})),
-            frame(ModelToolCall("change", "write", {"path": "note.txt", "content": "agent change\n"})),
-            frame(),
-        ]), thread_id="delivery", enable_delivery=True)
+        session = open_session(
+            tmp_path,
+            ScriptedAdapter(
+                [
+                    frame(ToolCall("read", "read", {"path": "note.txt"})),
+                    frame(ToolCall("change", "write", {"path": "note.txt", "content": "agent change\n"})),
+                    frame(),
+                ]
+            ),
+            thread_id="delivery",
+            enable_delivery=True,
+        )
         try:
             source = await session.submit("Edit note.txt")
             assert source.status is TurnStatus.COMPLETED
@@ -199,7 +236,7 @@ def test_operator_commits_only_attributed_paths_with_explicit_approval(tmp_path:
             assert done.status is TurnStatus.COMPLETED
             items = controls.store.read_turn_items(done.turn_id)
             assert all(item.kind != ItemKind.MODEL_RESPONSE for item in items)
-            assert sum(item.kind == ItemKind.TOOL_CALL for item in items) == 1
+            assert sum(item.kind == ItemKind.TOOL_DISPATCH for item in items) == 1
         finally:
             await controls.aclose()
         assert _git(tmp_path, "show", "praxis/isolated:note.txt") == b"agent change\n"
@@ -220,13 +257,31 @@ def test_cli_commit_rejects_a_stale_preview_and_can_approve_a_fresh_one(tmp_path
     _git(root, "add", "note.txt")
     _git(root, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "base")
     script = tmp_path / "delivery-model.json"
-    script.write_text(json.dumps([
-        {"content": "", "tool_calls": [{"call_id": "read", "name": "read", "arguments": {"path": "note.txt"}}]},
-        {"content": "", "tool_calls": [{
-            "call_id": "edit", "name": "write", "arguments": {"path": "note.txt", "content": "agent\n"},
-        }]},
-        {"content": "done"},
-    ]), encoding="utf-8")
+    script.write_text(
+        json.dumps(
+            [
+                {
+                    "content": "",
+                    "tool_calls": [
+                        {"type": "tool_call", "call_id": "read", "name": "read", "input": {"path": "note.txt"}}
+                    ],
+                },
+                {
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "type": "tool_call",
+                            "call_id": "edit",
+                            "name": "write",
+                            "input": {"path": "note.txt", "content": "agent\n"},
+                        }
+                    ],
+                },
+                {"content": "done"},
+            ]
+        ),
+        encoding="utf-8",
+    )
     run = cli.run("run", "Edit note.txt", "--scripted", str(script), "--enable-delivery")
     source, = [line.split()[1] for line in run.splitlines() if line.startswith("turn: ")]
     options = ("--branch", "praxis/cli-edit", "--message", "CLI edit", "--json")
@@ -258,11 +313,14 @@ def test_verification_runs_on_candidate_and_keeps_products_private(
     scratch = tmp_path / "scratch"
     scratch.mkdir()
     monkeypatch.setattr(tempfile, "tempdir", str(scratch))
-    adapter = ScriptedAdapter([
-        ModelResponse("", (ModelToolCall("edit", "write", {"path": "note.txt", "content": "changed"}),),
-                      Usage(1, 1), "tool_calls"),
-        ModelResponse("done", (), Usage(1, 1), "stop"),
-    ])
+    adapter = ScriptedAdapter(
+        [
+            ModelResponse(
+                "", (ToolCall("edit", "write", {"path": "note.txt", "content": "changed"}),), Usage(1, 1), "tool_calls"
+            ),
+            ModelResponse("done", (), Usage(1, 1), "stop"),
+        ]
+    )
 
     async def run() -> None:
         session = open_session(workspace, adapter, thread_id="delivery")
@@ -292,7 +350,7 @@ def test_verification_runs_on_candidate_and_keeps_products_private(
             checked = await controls.resume(pending.turn_id, approval={approval.call_id: "allow"})
             events = controls.store.read_turn_items(checked.turn_id)
             receipt, = [item for item in events if item.kind == ItemKind.TOOL_RESULT]
-            metadata = receipt.payload["metadata"]
+            metadata = receipt.payload["evidence"]
             assert checked.status is TurnStatus.COMPLETED, (checked, receipt.payload)
             assert receipt.payload["status"] == "ok"
             assert metadata["exit_code"] == 0
@@ -316,9 +374,9 @@ def test_verification_runs_on_candidate_and_keeps_products_private(
                 item for item in controls.store.read_turn_items(stale.turn_id) if item.kind == ItemKind.TOOL_RESULT
             ]
             assert stale.status is TurnStatus.FAILED
-            assert stale_receipt.payload["error_code"] == "verification_stale"
-            assert stale_receipt.payload["metadata"]["exit_code"] == 0
-            assert stale_receipt.payload["metadata"]["observed_version"] != checkpoint.checkpoint_id
+            assert stale_receipt.payload["error"]["code"] == "verification_stale"
+            assert stale_receipt.payload["evidence"]["exit_code"] == 0
+            assert stale_receipt.payload["evidence"]["observed_version"] != checkpoint.checkpoint_id
             assert note.read_text() == "external save"
         finally:
             await controls.aclose()
@@ -338,10 +396,12 @@ def test_delivery_command_records_a_bundle_without_editing_the_workspace(tmp_pat
         f"! cat {shlex.quote(str(note.resolve()))} >/dev/null 2>&1 && "
         "printf 'agent update' > note.txt && printf product > product.txt"
     )
-    adapter = ScriptedAdapter([
-        ModelResponse("", (ModelToolCall("command", "bash", {"command": command}),), Usage(1, 1), "tool_calls"),
-        ModelResponse("done", (), Usage(1, 1), "stop"),
-    ])
+    adapter = ScriptedAdapter(
+        [
+            ModelResponse("", (ToolCall("command", "bash", {"command": command}),), Usage(1, 1), "tool_calls"),
+            ModelResponse("done", (), Usage(1, 1), "stop"),
+        ]
+    )
 
     async def run() -> None:
         session = open_session(workspace, adapter, thread_id="delivery", enable_delivery=True, mode="bypass")
@@ -354,7 +414,7 @@ def test_delivery_command_records_a_bundle_without_editing_the_workspace(tmp_pat
             result, = [item for item in events if item.kind == ItemKind.TOOL_RESULT]
             assert result.payload["status"] == "ok", result.payload
             receipt, = [item for item in events if item.kind == ItemKind.WORKSPACE_BUNDLE]
-            assert result.payload["metadata"]["bundle_id"] == receipt.payload["bundle_id"]
+            assert result.payload["evidence"]["bundle_id"] == receipt.payload["bundle_id"]
             assert receipt.payload["bundle_paths"] == ("note.txt", "product.txt")
             assert receipt.payload["preimages"]["product.txt"] is None
             assert receipt.payload["postimages"]["product.txt"] is not None
@@ -385,8 +445,8 @@ def test_delivery_command_records_a_bundle_without_editing_the_workspace(tmp_pat
             verified_receipt, = [
                 item for item in session.store.read_turn_items(verified.turn_id) if item.kind == ItemKind.TOOL_RESULT
             ]
-            assert verified_receipt.payload["metadata"]["version"] == selected_id
-            assert verified_receipt.payload["metadata"]["exit_code"] == 0
+            assert verified_receipt.payload["evidence"]["version"] == selected_id
+            assert verified_receipt.payload["evidence"]["exit_code"] == 0
             assert note.read_text() == "user's dirty note"
 
             pending = await session.apply_workspace_bundle(selected_id)

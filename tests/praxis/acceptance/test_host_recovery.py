@@ -14,7 +14,7 @@ import pytest
 
 from praxis.core import permission
 from praxis.core.locks import ThreadBusy, thread_execution_lock
-from praxis.interfaces.sdk import ItemKind, ModelResponse, ModelToolCall, ScriptedAdapter, Usage, open_session
+from praxis.interfaces.sdk import ItemKind, ModelResponse, ScriptedAdapter, ToolCall, Usage, open_session
 from praxis.protocol.permission import Decision
 from praxis.store.log import Store
 from praxis.store.turns import get_turn
@@ -24,7 +24,7 @@ import asyncio
 import sys
 from pathlib import Path
 
-from praxis.interfaces.sdk import ModelResponse, ModelToolCall, ScriptedAdapter, Usage, open_session
+from praxis.interfaces.sdk import ModelResponse, ToolCall, ScriptedAdapter, Usage, open_session
 
 workspace, ready = map(Path, sys.argv[1:])
 
@@ -40,7 +40,7 @@ async def main():
             async for event in super().stream(request):
                 yield event
 
-    spawn = ModelToolCall("spawn", "spawn_subagent",
+    spawn = ToolCall("spawn", "spawn_subagent",
                           {"task": "child worktree task", "workspace_mode": "write"})
     adapter = Adapter([
         ModelResponse("", (spawn,), Usage(1, 1), "tool_calls"),
@@ -218,7 +218,7 @@ def test_resume_claim_holds_one_flock_before_running_through_first_dispatch(
     monkeypatch.setattr(permission, "decide", lambda *args: Decision.ask("test approval"))
     scripted = ModelResponse(
         content="",
-        tool_calls=(ModelToolCall("write-1", "write", {"path": "out.txt", "content": "never"}),),
+        tool_calls=(ToolCall("write-1", "write", {"path": "out.txt", "content": "never"}),),
         usage=Usage(1, 1),
         finish_reason="tool_calls",
     )
@@ -256,7 +256,7 @@ def test_resume_claim_holds_one_flock_before_running_through_first_dispatch(
         stdout, stderr = winner.communicate(timeout=10)
         assert (winner.returncode, stdout.strip()) == (0, "completed"), stderr
         items = store.read_turn_items(paused.turn_id)
-        assert [item.payload["verdict"] for item in items if item.kind == ItemKind.APPROVAL_DECISION] == ["deny"]
+        assert [item.payload["decision"] for item in items if item.kind == ItemKind.APPROVAL_DECISION] == ["deny"]
         assert [item.payload["to"] for item in items if item.kind == ItemKind.TURN_STATUS] == [
             "paused",
             "running",

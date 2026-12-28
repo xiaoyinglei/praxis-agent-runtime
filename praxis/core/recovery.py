@@ -50,8 +50,7 @@ from typing import TYPE_CHECKING, Literal
 
 from praxis.core.agents import cascade_for_tx
 from praxis.core.budget import close_model_claims
-from praxis.core.compensation import close_unresolved
-from praxis.core.context import pair_tool_results
+from praxis.core.compensation import close_unresolved, unclosed_windows
 from praxis.core.execution import resolve_execution_location
 from praxis.core.locks import ThreadBusy, thread_execution_lock
 from praxis.core.statemachine import IllegalTransition, TurnStatus, transition
@@ -59,7 +58,7 @@ from praxis.process_identity import process_group_has_live_members
 from praxis.protocol.floor import command_job_roots, legacy_command_jobs_dir
 from praxis.protocol.items import Item, ItemKind
 from praxis.protocol.json import JsonValue
-from praxis.protocol.models import ModelToolCall
+from praxis.protocol.messages import ToolCall
 from praxis.protocol.sandbox import ProcessSignaler
 from praxis.store.log import append_items_tx, read_turn_items_tx, turn_has_item_tx
 from praxis.store.turns import Turn, get_turn, list_turns
@@ -544,65 +543,16 @@ class PendingCall:
     已 started 或非幂等的必须人工确认后才能重试。
     """
 
-    call: ModelToolCall
+    call: ToolCall
     started: bool
     idempotent: bool
 
 
 def classify_pending(items: Sequence[Item], tools: Mapping[str, Tool]) -> list[PendingCall]:
-    """从 items(一个 turn 的完整日志)提取最后一条 model_response 的待决调用。
-
-    规则:
-    - 只看**最后**一条 model_response(seq 最大)——更早轮次的调用已被模型
-      自己接管;
-    - 结果判据走 ``pair_tool_results`` 的声明窗口:只有配给**本条**
-      model_response 的 tool_result 才算已解决。同 turn 跨轮复用 call_id 时,
-      更早轮次的结果属于更早的声明窗口,不得吞掉本轮的调用(R-T7-1);
-    - started = 存在**本条声明之后**(seq 更大)的同 call_id tool_call item
-      ——更早轮次同 id 的 tool_call 不是本窗口的 dispatch;
-    - idempotent = tools[name].idempotent,未知工具按 False;
-    - 读路径零校验(B1):结构不符的条目静默跳过,绝不抛异常。
-    """
-    last_response: Item | None = None
-    for item in items:
-        if item.kind == ItemKind.MODEL_RESPONSE and (
-            last_response is None or item.seq >= last_response.seq
-        ):
-            last_response = item
-
-    if last_response is None:
-        return []
-    raw_calls = last_response.payload.get("tool_calls")
-    if not isinstance(raw_calls, (list, tuple)):
-        return []
-
-    paired, _orphans = pair_tool_results(items)
-    started_call_ids: set[str] = set()
-    for item in items:
-        if item.kind != ItemKind.TOOL_CALL or item.seq <= last_response.seq:
-            continue
-        call_id = item.payload.get("call_id")
-        if isinstance(call_id, str) and item.turn_id == last_response.turn_id:
-            started_call_ids.add(call_id)
-
-    pending: list[PendingCall] = []
-    for entry in raw_calls:
-        if not isinstance(entry, Mapping):
-            continue
-        call_id = entry.get("call_id")
-        name = entry.get("name")
-        if not isinstance(call_id, str) or not isinstance(name, str):
-            continue
-        if (last_response.turn_id, last_response.seq, call_id) in paired:
-            continue  # 本窗口已有结果(更早窗口的结果不算)
-        raw_arguments = entry.get("arguments")
-        arguments: Mapping[str, JsonValue] = raw_arguments if isinstance(raw_arguments, Mapping) else {}
-        tool = tools.get(name)
-        pending.append(
-            PendingCall(
-                call=ModelToolCall(call_id=call_id, name=name, arguments=arguments),
-                started=call_id in started_call_ids,
-                idempotent=tool.idempotent if tool is not None else False,
-            )
-        )
-    return pending
+    """Inspect the most recent model declaration using the shared history index."""
+    last = max((item.seq for item in items if item.kind == ItemKind.MODEL_RESPONSE), default=0)
+    return [
+        PendingCall(p.call, p.started, p.idempotent)
+        for p in unclosed_windows(items, tools)
+        if p.declaration_seq == last
+    ]

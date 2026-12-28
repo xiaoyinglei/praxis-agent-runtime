@@ -1,39 +1,14 @@
-"""子代理模型工具面五件套(Q4 裁决;设计 §5.13/§7.4;阶段4 T6)。
+"""Model-facing tools for child sessions and their isolated workspaces.
 
-五件:``spawn_subagent`` / ``wait_subagent`` / ``send_to_subagent`` /
-``cancel_subagent`` / ``integrate_child_workspace``。旧 ``task`` 同步壳
-(spawn+wait 复制)按"不留双实现"不带走——同步语义用 spawn+wait 两步表达。
-
-effects 裁决(不新增效果枚举值,YAGNI):
-- 四件编排声明 ``{}``——纯编排,子的副作用各自过子 session 的管道审批;
-  ``enable_subagents=True`` 时 composition 自动附加这四件的 **session 域
-  ToolRule allow**(预算份额与子限额才是闸门;对照旧表钉为有意差异)。
-  session 域 allow 只活在内存,绝不进 always 落盘。
-- ``integrate_child_workspace`` 声明 ``DESTRUCTIVE + WRITE_WORKSPACE``
-  (S5:破坏性副作用永不自动 allow,显式审批不可豁免);T8 实装
-  inspect/apply/discard:inspect → {paths, diff_preview(≤200_000 截断旗标),
-  sha 表}(大结果经管道 artifacts 写时外部化);apply → 子须终态 + preimage
-  复检,conflicts 非空 → 双方字节保留 + ``integrate_conflict``;discard 幂等。
-
-注入纪律(仿 EnvBuilder 先例):tools 不 import core——行为经
-``protocol.agents.SubagentSurface`` 结构签名触达,composition 以 provider
-闭包延迟绑定 ``SubagentManager``(manager 在 Session 之后构造,与 web
-authorizer 的 session_holder 同先例)。
-
-args 上限(旧 integrations/subagent.py:52-59 parity):task/context_summary
-≤20_000;wait timeout ≤60(manager 钳位同值)。错误码面:``grant_exhausted``
-(ChildGrantError)/``child_limit_reached``(ChildLimitError)/
-``child_not_found``(未知 child 的 ValueError)/``child_still_active``
-(ChildActiveError,integrate 三动作共用)/``integrate_conflict``(apply
-preimage 不一致,双方字节保留);其余异常(如终态子再 cancel、read_only 子
-integrate、provisioner 未接线)如实上抛,由管道唯一归一为 ``tool_error``
-(消息自解释,不发明第二套码)。
+Orchestration delegates to the child session's own permission and budget checks.
+Inspection reads a diff. Applying or discarding it requires explicit destructive access.
 """
 
 from __future__ import annotations
 
 import json
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
 
@@ -41,36 +16,34 @@ from praxis.protocol.agents import (
     ChildActiveError,
     ChildGrantError,
     ChildLimitError,
+    SubagentSurface,
     SurfaceProvider,
 )
 from praxis.protocol.budget import Limits, limits_payload
 from praxis.protocol.floor import floor_reason, host_private_paths
 from praxis.protocol.json import JsonValue
+from praxis.protocol.messages import ToolError
 from praxis.protocol.policy import path_access
 from praxis.protocol.sandbox import ToolExecContext
 from praxis.protocol.tools import (
     CancellationMode,
     InterruptBehavior,
     ResolvedUse,
-    ResultStatus,
     Tool,
-    ToolContentBlock,
     ToolDefinition,
     ToolEffect,
-    ToolResult,
+    ToolReturn,
     ToolTarget,
     json_schema_input,
 )
-from praxis.protocol.workspaces import DIFF_PREVIEW_LIMIT_BYTES, WorkspaceInspection, WorkspaceMode
+from praxis.protocol.workspaces import DIFF_PREVIEW_LIMIT_BYTES, ApplyResult, WorkspaceInspection, WorkspaceMode
 from praxis.tools.builtins.delivery import file_change_payload
 from praxis.tools.builtins.read_access import permission_sources
-from praxis.tools.builtins.results import PENDING_TOOL_CALL_ID
 
-# 旧 subagent.py:52-59 parity:task/context_summary 的有界字符上限。
 MAX_TASK_CHARS = 20_000
 MAX_CONTEXT_SUMMARY_CHARS = 20_000
 MAX_STEERING_CHARS = 20_000
-# wait 的最长等待(manager 钳位同值);工具超时须覆盖它。
+# The tool deadline must cover the longest wait accepted by the child manager.
 MAX_WAIT_TIMEOUT_SECONDS = 60.0
 
 _SPAWN_NAME = "spawn_subagent"
@@ -226,28 +199,14 @@ _validate_cancel = json_schema_input(_CANCEL_SCHEMA)
 _validate_integrate = json_schema_input(_INTEGRATE_SCHEMA)
 
 
-def _text_result(name: str, text: str, metadata: Mapping[str, JsonValue]) -> ToolResult:
-    return ToolResult(
-        tool_call_id=PENDING_TOOL_CALL_ID,
-        tool_name=name,
-        content=(ToolContentBlock(type="text", data={"text": text}),),
-        status=ResultStatus.OK,
-        metadata=metadata,
-    )
+def _text_result(name: str, text: str, metadata: Mapping[str, JsonValue]) -> ToolReturn:
+    return ToolReturn(output=text, evidence=metadata)
 
 
-def _error(name: str, code: str, message: str) -> ToolResult:
+def _error(name: str, code: str, message: str) -> ToolReturn:
     """固定有界错误结果(与 skills 激活错误同形状);消息进模型可见文本。"""
     bounded = message[:512]
-    return ToolResult(
-        tool_call_id=PENDING_TOOL_CALL_ID,
-        tool_name=name,
-        content=(ToolContentBlock(type="text", data={"text": f"{code}: {bounded}"}),),
-        status=ResultStatus.ERROR,
-        is_error=True,
-        error_code=code,
-        error_message=bounded,
-    )
+    return ToolReturn(error=ToolError(code, bounded))
 
 
 def _child_id(arguments: Mapping[str, JsonValue]) -> str:
@@ -279,19 +238,128 @@ def _sha_display(digest: str | None) -> str:
     return digest
 
 
-def create_agent_tools(
-    surface_provider: SurfaceProvider,
-    *,
-    cost_limit_available: bool = True,
-    record_bundle: Callable[[WorkspaceInspection, ToolExecContext], None] | None = None,
-) -> tuple[Tool, ...]:
-    """装配五件套(provider 延迟绑定 SubagentManager;composition 唯一调用点)。
+def _inspection_result(child_id: str, inspection: WorkspaceInspection) -> ToolReturn:
+    lines = [
+        f"workspace inspection for subagent {child_id}: "
+        f"{len(inspection.paths)} changed path(s), "
+        f"diff {inspection.diff_bytes} byte(s)",
+        "paths (preimage -> postimage sha256):",
+    ]
+    if inspection.bundle_id is not None:
+        lines.insert(1, f"bundle ID: {inspection.bundle_id}")
+    if inspection.bundle_artifact is not None:
+        lines.insert(2, f"bundle artifact: {inspection.bundle_artifact}")
+    if inspection.base_commit is not None:
+        lines.insert(1, f"base commit: {inspection.base_commit}")
+    if inspection.parent_conflicts:
+        lines.insert(-1, "Parent preimage conflicts (apply rechecks): "
+                     + json.dumps(inspection.parent_conflicts, ensure_ascii=False))
+    for path in inspection.paths:
+        pre = inspection.preimages.get(path)
+        post = inspection.postimages.get(path)
+        lines.append(
+            f"  {path}  {_sha_display(pre)} -> {_sha_display(post)}"
+        )
+    # M1:symlink 指向披露给审批人(untracked symlink 不进 diff 预览)。
+    for path, target in sorted(inspection.symlink_targets.items()):
+        lines.append(f"  symlink {path} -> {target}")
+    flag = (
+        f"truncated at {DIFF_PREVIEW_LIMIT_BYTES} bytes"
+        if inspection.diff_truncated
+        else "complete"
+    )
+    lines.append(f"diff preview ({flag}):")
+    lines.append(inspection.diff_preview)
+    return _text_result(
+        _INTEGRATE_NAME,
+        "\n".join(lines),
+        {
+            "child_thread_id": child_id,
+            "action": "inspect",
+            "paths": inspection.paths,
+            "preimages": dict(inspection.preimages),
+            "postimages": dict(inspection.postimages),
+            "diff_preview": inspection.diff_preview,
+            "diff_truncated": inspection.diff_truncated,
+            "diff_bytes": inspection.diff_bytes,
+            "symlink_targets": dict(inspection.symlink_targets),
+            "base_commit": inspection.base_commit,
+            "parent_conflicts": inspection.parent_conflicts,
+            "entry_ids": dict(inspection.entry_ids),
+            "bundle_id": inspection.bundle_id,
+            "bundle_artifact": inspection.bundle_artifact,
+        },
+    )
 
-    返回序稳定:spawn/wait/send/cancel/integrate(默认表尾追加,口径 15+5)。
-    """
 
-    async def spawn_run(arguments: Mapping[str, JsonValue], exec_ctx: ToolExecContext) -> ToolResult:
-        surface = surface_provider()
+def _application_result(child_id: str, result: ApplyResult) -> ToolReturn:
+    metadata: dict[str, JsonValue] = {
+        "child_thread_id": child_id,
+        "action": "apply",
+        "applied": tuple(result.applied),
+        "conflicts": tuple(result.conflicts),
+        "bundle_id": result.bundle_id,
+        "bundle_artifact": result.bundle_artifact,
+        "retained": dict(result.retained),
+        "file_changes": tuple(file_change_payload(change) for change in result.file_changes),
+    }
+    if result.conflicts:
+        listed = ", ".join(result.conflicts[:8])
+        message = (
+            f"preimage conflict on {len(result.conflicts)} path(s); "
+            f"{len(result.applied)} path(s) applied, conflicting versions preserved: {listed}"
+        )
+        bounded = message[:512]
+        return ToolReturn(
+            output=f"integrate_conflict: {bounded}\n"
+            f"Applied paths: {json.dumps(result.applied)}\n"
+            f"Retained versions: {json.dumps(dict(result.retained))}\n"
+            "Review the parent and preserved child diff. Inspect remaining paths separately "
+            "before retrying. Keep the child until conflicts are resolved.",
+            error=ToolError("integrate_conflict", bounded),
+            evidence=metadata,
+        )
+    return _text_result(
+        _INTEGRATE_NAME,
+        f"applied {len(result.applied)} path(s) from subagent {child_id} "
+        "into the parent workspace:\n" + "\n".join(f"  {path}" for path in result.applied),
+        metadata,
+    )
+
+
+type _PathCheck = Callable[[Path], bool]
+type _RecordBundle = Callable[[WorkspaceInspection, ToolExecContext], None]
+
+
+def _workspace_access(exec_ctx: ToolExecContext) -> tuple[_PathCheck | None, _PathCheck | None]:
+    permissions = exec_ctx.permissions
+    if permissions is None:
+        return None, None
+    parent = Path(permissions.workspace)
+    private_paths = host_private_paths()
+    sources = permission_sources(permissions, parent, private_paths=private_paths)
+
+    def read_allowed(relative: Path) -> bool:
+        # The bytes live in the child snapshot. The provisioner resolves child
+        # links itself and separately checks the live destination on apply.
+        target = parent / relative
+        return not floor_reason(target, write=False, private_paths=private_paths) and all(
+            path_access(source, target, resolve_links=False) for source in sources
+        )
+
+    def write_allowed(target: Path) -> bool:
+        return all(path_access(source, target, write=True) for source in sources)
+
+    return read_allowed, write_allowed
+
+
+@dataclass(frozen=True, slots=True)
+class _AgentActions:
+    surface_provider: SurfaceProvider
+    record_bundle: _RecordBundle | None
+
+    async def spawn(self, arguments: Mapping[str, JsonValue], exec_ctx: ToolExecContext) -> ToolReturn:
+        surface = self.surface_provider()
         raw_task = arguments.get("task")
         task = raw_task if isinstance(raw_task, str) else ""
         raw_summary = arguments.get("context_summary")
@@ -326,17 +394,21 @@ def create_agent_tools(
             },
         )
 
-    async def wait_run(arguments: Mapping[str, JsonValue], exec_ctx: ToolExecContext) -> ToolResult:
-        surface = surface_provider()
+    async def wait(self, arguments: Mapping[str, JsonValue], exec_ctx: ToolExecContext) -> ToolReturn:
+        surface = self.surface_provider()
         child_id = _child_id(arguments)
         raw_timeout = arguments.get("timeout", 10.0)
         timeout = float(raw_timeout) if isinstance(raw_timeout, (int, float)) else 10.0
         if arguments.get("scope") == "any":
             children = await surface.wait_any(timeout=timeout)
-            rows: tuple[JsonValue, ...] = tuple({
-                "child_thread_id": child.child_thread_id, "child_root_turn_id": child.child_root_turn_id,
-                "state": child.state,
-            } for child in children)
+            rows: tuple[JsonValue, ...] = tuple(
+                {
+                    "child_thread_id": child.child_thread_id,
+                    "child_root_turn_id": child.child_root_turn_id,
+                    "state": child.state,
+                }
+                for child in children
+            )
             return _text_result(_WAIT_NAME, json.dumps(rows), {"children": rows})
         try:
             status = await surface.wait(child_id, timeout=timeout)
@@ -378,8 +450,8 @@ def create_agent_tools(
             },
         )
 
-    async def send_run(arguments: Mapping[str, JsonValue], exec_ctx: ToolExecContext) -> ToolResult:
-        surface = surface_provider()
+    async def send(self, arguments: Mapping[str, JsonValue], exec_ctx: ToolExecContext) -> ToolReturn:
+        surface = self.surface_provider()
         child_id = _child_id(arguments)
         raw_message = arguments.get("message")
         message = raw_message if isinstance(raw_message, str) else ""
@@ -393,8 +465,8 @@ def create_agent_tools(
             {"child_thread_id": child_id},
         )
 
-    async def cancel_run(arguments: Mapping[str, JsonValue], exec_ctx: ToolExecContext) -> ToolResult:
-        surface = surface_provider()
+    async def cancel(self, arguments: Mapping[str, JsonValue], exec_ctx: ToolExecContext) -> ToolReturn:
+        surface = self.surface_provider()
         child_id = _child_id(arguments)
         try:
             convergence = surface.request_cancel(child_id)
@@ -408,193 +480,107 @@ def create_agent_tools(
             {"child_thread_id": child_id, "convergence": convergence},
         )
 
-    async def integrate_run(arguments: Mapping[str, JsonValue], exec_ctx: ToolExecContext) -> ToolResult:
-        """T8 交付管道:inspect/apply/discard 经 SubagentSurface 触达 provisioner。
-
-        审批/落库/外部化全在唯一管道(execute)——本函数只做动作分派与
-        结果形状;DESTRUCTIVE 显式审批由 decide 强制(S5),此处绝不豁免。
-        """
-        surface = surface_provider()
+    async def integrate(self, arguments: Mapping[str, JsonValue], exec_ctx: ToolExecContext) -> ToolReturn:
         child_id = _child_id(arguments)
-        raw_action = arguments.get("action")
-        action = raw_action if isinstance(raw_action, str) else ""
-        raw_paths = arguments.get("paths")
-        # 管道 args 经 freeze_json:序列是 tuple(非 list),两态都认。
-        paths: Sequence[str] | None = (
-            tuple(entry for entry in raw_paths if isinstance(entry, str))
-            if isinstance(raw_paths, (list, tuple))
-            else None
-        )
-        readable: Callable[[Path], bool] | None = None
-        writable: Callable[[Path], bool] | None = None
-        permissions = exec_ctx.permissions
-        if action in ("inspect", "apply") and permissions is not None:
-            parent = Path(permissions.workspace)
-            private_paths = host_private_paths()
-            sources = permission_sources(permissions, parent, private_paths=private_paths)
-
-            def read_allowed(relative: Path) -> bool:
-                # The bytes live in the child snapshot. The provisioner resolves child
-                # links itself and separately checks the live destination on apply.
-                target = parent / relative
-                return not floor_reason(target, write=False, private_paths=private_paths) and all(
-                    path_access(source, target, resolve_links=False) for source in sources
-                )
-
-            def write_allowed(target: Path) -> bool:
-                return all(path_access(source, target, write=True) for source in sources)
-
-            readable, writable = read_allowed, write_allowed
+        action = arguments.get("action")
+        surface = self.surface_provider()
         try:
+            if action == "discard":
+                if "paths" in arguments or "bundle_id" in arguments:
+                    return _error(
+                        _INTEGRATE_NAME,
+                        "invalid_discard_scope",
+                        "discard removes the entire child workspace and accepts no paths or bundle_id",
+                    )
+                surface.integrate_discard(child_id)
+                return _text_result(
+                    _INTEGRATE_NAME,
+                    f"discarded workspace snapshot of subagent {child_id} (idempotent: repeating discard is a no-op)",
+                    {"child_thread_id": child_id, "action": "discard", "coverage": "exact", "file_changes": ()},
+                )
+            paths = arguments.get("paths")
+            selected = tuple(x for x in paths if isinstance(x, str)) if isinstance(paths, (list, tuple)) else None
             if action == "inspect":
-                inspection = (
-                    surface.integrate_inspect(child_id, paths=paths) if readable is None
-                    else surface.integrate_inspect(child_id, paths=paths, read_allowed=readable)
-                )
-                if record_bundle is not None and exec_ctx.workspace_preimages is not None and inspection.paths:
-                    record_bundle(inspection, exec_ctx)
-                lines = [
-                    f"workspace inspection for subagent {child_id}: "
-                    f"{len(inspection.paths)} changed path(s), "
-                    f"diff {inspection.diff_bytes} byte(s)",
-                    "paths (preimage -> postimage sha256):",
-                ]
-                if inspection.bundle_id is not None:
-                    lines.insert(1, f"bundle ID: {inspection.bundle_id}")
-                if inspection.bundle_artifact is not None:
-                    lines.insert(2, f"bundle artifact: {inspection.bundle_artifact}")
-                if inspection.base_commit is not None:
-                    lines.insert(1, f"base commit: {inspection.base_commit}")
-                if inspection.parent_conflicts:
-                    lines.insert(-1, "Parent preimage conflicts (apply rechecks): "
-                                 + json.dumps(inspection.parent_conflicts, ensure_ascii=False))
-                for path in inspection.paths:
-                    pre = inspection.preimages.get(path)
-                    post = inspection.postimages.get(path)
-                    lines.append(
-                        f"  {path}  {_sha_display(pre)} -> {_sha_display(post)}"
-                    )
-                # M1:symlink 指向披露给审批人(untracked symlink 不进 diff 预览)。
-                for path, target in sorted(inspection.symlink_targets.items()):
-                    lines.append(f"  symlink {path} -> {target}")
-                flag = (
-                    f"truncated at {DIFF_PREVIEW_LIMIT_BYTES} bytes"
-                    if inspection.diff_truncated
-                    else "complete"
-                )
-                lines.append(f"diff preview ({flag}):")
-                lines.append(inspection.diff_preview)
-                return _text_result(
-                    _INTEGRATE_NAME,
-                    "\n".join(lines),
-                    {
-                        "child_thread_id": child_id,
-                        "action": "inspect",
-                        "paths": inspection.paths,
-                        "preimages": dict(inspection.preimages),
-                        "postimages": dict(inspection.postimages),
-                        "diff_preview": inspection.diff_preview,
-                        "diff_truncated": inspection.diff_truncated,
-                        "diff_bytes": inspection.diff_bytes,
-                        "symlink_targets": dict(inspection.symlink_targets),
-                        "base_commit": inspection.base_commit,
-                        "parent_conflicts": inspection.parent_conflicts,
-                        "entry_ids": dict(inspection.entry_ids),
-                        "bundle_id": inspection.bundle_id,
-                        "bundle_artifact": inspection.bundle_artifact,
-                    },
-                )
+                return self._inspect(surface, child_id, selected, exec_ctx)
             if action == "apply":
-                bundle_id = arguments.get("bundle_id")
-                if not isinstance(bundle_id, str):
-                    bundle_id = None
-                if exec_ctx.workspace_preimages is not None and bundle_id is None:
-                    return _error(_INTEGRATE_NAME, "bundle_preview_required", "inspect the selected child paths first")
-                if permissions is None and bundle_id is None and exec_ctx.workspace_write_fd is None:
-                    result = surface.integrate_apply(child_id, paths=paths)
-                else:
-                    result = surface.integrate_apply(
-                        child_id, paths=paths, bundle_id=bundle_id, workspace_fd=exec_ctx.workspace_write_fd,
-                        read_allowed=readable, write_allowed=writable,
-                    )
-                metadata: dict[str, JsonValue] = {
-                    "child_thread_id": child_id,
-                    "action": "apply",
-                    "applied": tuple(result.applied),
-                    "conflicts": tuple(result.conflicts),
-                    "bundle_id": result.bundle_id,
-                    "bundle_artifact": result.bundle_artifact,
-                    "retained": dict(result.retained),
-                    "file_changes": tuple(file_change_payload(change) for change in result.file_changes),
-                }
-                if result.conflicts:
-                    listed = ", ".join(result.conflicts[:8])
-                    message = (
-                        f"preimage conflict on {len(result.conflicts)} path(s); "
-                        f"{len(result.applied)} path(s) applied, conflicting versions preserved: {listed}"
-                    )
-                    bounded = message[:512]
-                    return ToolResult(
-                        tool_call_id=PENDING_TOOL_CALL_ID,
-                        tool_name=_INTEGRATE_NAME,
-                        content=(ToolContentBlock(type="text", data={"text": (
-                            f"integrate_conflict: {bounded}\n"
-                            f"Applied paths: {json.dumps(result.applied)}\n"
-                            f"Retained versions: {json.dumps(dict(result.retained))}\n"
-                            "Review the parent and preserved child diff. Inspect remaining paths separately "
-                            "before retrying. Keep the child until conflicts are resolved."
-                        )}),),
-                        status=ResultStatus.ERROR,
-                        is_error=True,
-                        error_code="integrate_conflict",
-                        error_message=bounded,
-                        metadata=metadata,
-                    )
-                return _text_result(
-                    _INTEGRATE_NAME,
-                    f"applied {len(result.applied)} path(s) from subagent {child_id} "
-                    "into the parent workspace:\n" + "\n".join(f"  {path}" for path in result.applied),
-                    metadata,
-                )
-            if paths is not None or "bundle_id" in arguments:
-                return _error(_INTEGRATE_NAME, "invalid_discard_scope",
-                              "discard removes the entire child workspace and accepts no paths or bundle_id")
-            surface.integrate_discard(child_id)
-            return _text_result(
-                _INTEGRATE_NAME,
-                f"discarded workspace snapshot of subagent {child_id} "
-                "(idempotent: repeating discard is a no-op)",
-                # Only the isolated checkout was removed. No source files
-                # in the parent need attribution for a subsequent Git preview.
-                {"child_thread_id": child_id, "action": "discard", "coverage": "exact", "file_changes": ()},
-            )
+                bundle = arguments.get("bundle_id")
+                return self._apply(surface, child_id, selected, bundle if isinstance(bundle, str) else None, exec_ctx)
+            return _error(_INTEGRATE_NAME, "invalid_input", "action must be inspect, apply or discard")
         except ChildActiveError as exc:
             return _error(_INTEGRATE_NAME, "child_still_active", str(exc))
         except ValueError as exc:
             if _unknown_child(exc):
                 return _error(_INTEGRATE_NAME, "child_not_found", str(exc))
-            raise  # read_only 子/坏路径等:如实上抛,管道唯一归一 tool_error
+            raise
 
-    def orchestration_use(arguments: Mapping[str, JsonValue]) -> ResolvedUse:
-        target = "scope:any" if arguments.get("scope") == "any" else _child_id(arguments)
-        return ResolvedUse(frozenset(), (ToolTarget(kind="subagent", value=target),))
-
-    def integrate_use(arguments: Mapping[str, JsonValue]) -> ResolvedUse:
-        effects = (
-            frozenset({ToolEffect.READ_WORKSPACE}) if arguments.get("action") == "inspect"
-            else frozenset({ToolEffect.DESTRUCTIVE, ToolEffect.WRITE_WORKSPACE})
+    def _inspect(
+        self,
+        surface: SubagentSurface,
+        child_id: str,
+        paths: Sequence[str] | None,
+        context: ToolExecContext,
+    ) -> ToolReturn:
+        readable, _ = _workspace_access(context)
+        inspection = (
+            surface.integrate_inspect(child_id, paths=paths)
+            if readable is None
+            else surface.integrate_inspect(child_id, paths=paths, read_allowed=readable)
         )
-        return ResolvedUse(
-            effects,
-            (ToolTarget(kind="subagent", value=_child_id(arguments)),),
-        )
+        if self.record_bundle is not None and context.workspace_preimages is not None and inspection.paths:
+            self.record_bundle(inspection, context)
+        return _inspection_result(child_id, inspection)
 
-    # Build the advertised contract and validator from the same session-local fields.
+    @staticmethod
+    def _apply(
+        surface: SubagentSurface,
+        child_id: str,
+        paths: Sequence[str] | None,
+        bundle_id: str | None,
+        context: ToolExecContext,
+    ) -> ToolReturn:
+        if context.workspace_preimages is not None and bundle_id is None:
+            return _error(_INTEGRATE_NAME, "bundle_preview_required", "inspect the selected child paths first")
+        if context.permissions is None and bundle_id is None and context.workspace_write_fd is None:
+            result = surface.integrate_apply(child_id, paths=paths)
+        else:
+            readable, writable = _workspace_access(context)
+            result = surface.integrate_apply(
+                child_id,
+                paths=paths,
+                bundle_id=bundle_id,
+                workspace_fd=context.workspace_write_fd,
+                read_allowed=readable,
+                write_allowed=writable,
+            )
+        return _application_result(child_id, result)
+
+
+def _orchestration_use(arguments: Mapping[str, JsonValue]) -> ResolvedUse:
+    target = "scope:any" if arguments.get("scope") == "any" else _child_id(arguments)
+    return ResolvedUse(frozenset(), (ToolTarget(kind="subagent", value=target),))
+
+
+def _integration_use(arguments: Mapping[str, JsonValue]) -> ResolvedUse:
+    effects = (
+        frozenset({ToolEffect.READ_WORKSPACE})
+        if arguments.get("action") == "inspect"
+        else frozenset({ToolEffect.DESTRUCTIVE, ToolEffect.WRITE_WORKSPACE})
+    )
+    return ResolvedUse(
+        effects,
+        (ToolTarget(kind="subagent", value=_child_id(arguments)),),
+    )
+
+
+def _spawn_tool(actions: _AgentActions, *, cost_limit_available: bool) -> Tool:
+    # The model and the validator must agree on whether a cost ceiling is available.
     spawn_properties = dict(_SPAWN_SCHEMA["properties"])
     if not cost_limit_available:
         del spawn_properties["max_cost_micros"]
     spawn_schema = {**_SPAWN_SCHEMA, "properties": spawn_properties}
-    spawn = Tool(
+    return Tool(
+        overflow_group="agents",
+        search_hint="delegate and manage workers 子代理",
         definition=ToolDefinition(
             name=_SPAWN_NAME,
             description=(
@@ -613,8 +599,8 @@ def create_agent_tools(
             ),
             input_schema=spawn_schema,
         ),
-        validate_input=json_schema_input(spawn_schema, normalize_integers=True),
-        run=spawn_run,
+        validate_input=json_schema_input(spawn_schema),
+        run=actions.spawn,
         static_effects=frozenset(),
         resolve_use=lambda arguments: ResolvedUse(frozenset(), ()),
         idempotent=False,
@@ -624,7 +610,12 @@ def create_agent_tools(
         timeout_seconds=60.0,
         max_model_output_bytes=64_000,
     )
-    wait = Tool(
+
+
+def _wait_tool(actions: _AgentActions) -> Tool:
+    return Tool(
+        overflow_group="agents",
+        search_hint="delegate and manage workers 子代理",
         definition=ToolDefinition(
             name=_WAIT_NAME,
             description=(
@@ -638,9 +629,9 @@ def create_agent_tools(
             input_schema=_WAIT_SCHEMA,
         ),
         validate_input=_validate_wait,
-        run=wait_run,
+        run=actions.wait,
         static_effects=frozenset(),
-        resolve_use=orchestration_use,
+        resolve_use=_orchestration_use,
         idempotent=True,
         concurrency_safe=True,
         cancellation_mode=CancellationMode.COOPERATIVE,
@@ -648,7 +639,12 @@ def create_agent_tools(
         timeout_seconds=65.0,
         max_model_output_bytes=64_000,
     )
-    send = Tool(
+
+
+def _send_tool(actions: _AgentActions) -> Tool:
+    return Tool(
+        overflow_group="agents",
+        search_hint="delegate and manage workers 子代理",
         definition=ToolDefinition(
             name=_SEND_NAME,
             description=(
@@ -658,9 +654,9 @@ def create_agent_tools(
             input_schema=_SEND_SCHEMA,
         ),
         validate_input=_validate_send,
-        run=send_run,
+        run=actions.send,
         static_effects=frozenset(),
-        resolve_use=orchestration_use,
+        resolve_use=_orchestration_use,
         idempotent=False,
         concurrency_safe=False,
         cancellation_mode=CancellationMode.COOPERATIVE,
@@ -668,7 +664,12 @@ def create_agent_tools(
         timeout_seconds=10.0,
         max_model_output_bytes=4_000,
     )
-    cancel = Tool(
+
+
+def _cancel_tool(actions: _AgentActions) -> Tool:
+    return Tool(
+        overflow_group="agents",
+        search_hint="delegate and manage workers 子代理",
         definition=ToolDefinition(
             name=_CANCEL_NAME,
             description=(
@@ -679,9 +680,9 @@ def create_agent_tools(
             input_schema=_CANCEL_SCHEMA,
         ),
         validate_input=_validate_cancel,
-        run=cancel_run,
+        run=actions.cancel,
         static_effects=frozenset(),
-        resolve_use=orchestration_use,
+        resolve_use=_orchestration_use,
         idempotent=True,
         concurrency_safe=False,
         cancellation_mode=CancellationMode.COOPERATIVE,
@@ -689,7 +690,12 @@ def create_agent_tools(
         timeout_seconds=10.0,
         max_model_output_bytes=4_000,
     )
-    integrate = Tool(
+
+
+def _integrate_tool(actions: _AgentActions) -> Tool:
+    return Tool(
+        overflow_group="agents",
+        search_hint="delegate and manage workers 子代理",
         definition=ToolDefinition(
             name=_INTEGRATE_NAME,
             description=(
@@ -705,9 +711,9 @@ def create_agent_tools(
             input_schema=_INTEGRATE_SCHEMA,
         ),
         validate_input=_validate_integrate,
-        run=integrate_run,
+        run=actions.integrate,
         static_effects=frozenset({ToolEffect.READ_WORKSPACE, ToolEffect.DESTRUCTIVE, ToolEffect.WRITE_WORKSPACE}),
-        resolve_use=integrate_use,
+        resolve_use=_integration_use,
         idempotent=False,
         concurrency_safe=False,
         cancellation_mode=CancellationMode.COOPERATIVE,
@@ -715,4 +721,20 @@ def create_agent_tools(
         timeout_seconds=60.0,
         max_model_output_bytes=256_000,
     )
-    return (spawn, wait, send, cancel, integrate)
+
+
+def create_agent_tools(
+    surface_provider: SurfaceProvider,
+    *,
+    cost_limit_available: bool = True,
+    record_bundle: _RecordBundle | None = None,
+) -> tuple[Tool, ...]:
+    """Expose child management and workspace integration in a stable order."""
+    actions = _AgentActions(surface_provider, record_bundle)
+    return (
+        _spawn_tool(actions, cost_limit_available=cost_limit_available),
+        _wait_tool(actions),
+        _send_tool(actions),
+        _cancel_tool(actions),
+        _integrate_tool(actions),
+    )

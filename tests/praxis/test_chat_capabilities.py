@@ -27,7 +27,7 @@ def test_selected_skill_is_a_durable_tool_call_before_the_first_model_response(w
             receipt = next(item for item in items if item.kind == ItemKind.TOOL_RESULT)
             response = next(item for item in items if item.kind == ItemKind.MODEL_RESPONSE)
             assert request.seq < receipt.seq < response.seq
-            assert receipt.payload["tool_name"] == "invoke_skill"
+            assert receipt.payload["name"] == "invoke_skill"
             assert receipt.payload["status"] == "ok"
             assert "HEDGEHOG" in str(receipt.payload)
             assert adapter.last_request is not None

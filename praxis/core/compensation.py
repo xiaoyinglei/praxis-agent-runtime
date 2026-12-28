@@ -1,30 +1,4 @@
-"""Praxis 唯一清算协议(阶段4 T4;B14 对称性/B29 全组清算;裁决 R-PF-2 两层结构)。
-
-终态(cancelled/complete 守卫)与恢复(resume 分类)共用这一份未决调用清算:
-检查所有声明窗口，并为每个未完成调用记录补偿。
-
-两层(R-PF-2:T11 只 import 判据层,不得另写窗口匹配):
-
-1. ``unclosed_windows(items, tools) -> list[UnresolvedCall]`` —— 纯判据:
-   枚举**所有**未闭合声明窗口的调用(含跨窗口孤儿声明,不限最后一条
-   model_response——与 ``recovery.classify_pending`` 的"最后窗口"语义职责分清)。
-   闭合判据唯一来源是 ``core.context.pair_tool_results``:键 =
-   ``(turn_id, 声明它的 model_response.seq, call_id)``,同 turn 跨轮复用 call_id
-   不互相覆盖;幂等判据 = pair 已配(补过结果的窗口第二次清算零产出)。
-2. ``close_unresolved(items, tools, *, text_for) -> (entries, unknown_ids)`` ——
-   在判据层上生成 tool_result entries:started(已有 tool_call item,副作用可能
-   已发生)→ outcome_unknown;未 started → not_executed。清算永不重放——
-   重放是 resume 决策矩阵(session)的事,不是终态清算的事。
-
-``text_result_entry`` 是会话层/管道合成 tool_result 的唯一形状助手(与管道
-落库字段约定一致,勿漂移);interrupted 文案逐字保留旧 session 常量(提取
-零行为变化),cancelled 文案独立(取消不是进程死亡)。
-
-读路径纪律(B1):畸形 payload 一律跳过、永不抛。窗口开闭严格度与
-``pair_tool_results`` 逐字对齐——部分畸形的 model_response 不开窗(其结果
-保持孤儿身份,由读侧 ``_UNPAIRED_TOOL_RESULT_NOTE`` 兜底投影;全组清算后
-该合成文本降为兜底而非常态)。
-"""
+"""Close unresolved calls without replay. Settle program children before their parent."""
 
 from __future__ import annotations
 
@@ -35,7 +9,7 @@ from typing import Final, Literal
 from praxis.protocol.call_history import call_history, pair_tool_results
 from praxis.protocol.items import Item, ItemKind
 from praxis.protocol.json import JsonValue
-from praxis.protocol.models import ModelToolCall
+from praxis.protocol.messages import ToolCall
 from praxis.protocol.tools import ResultStatus, Tool
 from praxis.store.log import ItemEntry
 
@@ -54,15 +28,7 @@ OUTCOME_UNKNOWN_TEXTS: Final[Mapping[str, str]] = {
 
 @dataclass(frozen=True, slots=True)
 class UnresolvedCall:
-    """一条未闭合声明窗口里的调用及其清算信息(纯判据产物,无副作用)。
-
-    - started:本窗口已经持久记录 tool_call，副作用可能已经发生;
-    - idempotent:tools 表给出的重放安全性(未知工具一律 False);
-    - declaration_seq:声明它的 model_response 的 seq(pipeline cancel 检查点
-      比较 ``cancel_request.seq > declaration_seq`` 用)。
-    """
-
-    call: ModelToolCall
+    call: ToolCall
     started: bool
     idempotent: bool
     declaration_seq: int
@@ -70,14 +36,6 @@ class UnresolvedCall:
 
 
 def unclosed_windows(items: Sequence[Item], tools: Mapping[str, Tool]) -> list[UnresolvedCall]:
-    """枚举所有未闭合声明窗口的调用(B29:全组、跨窗口,无早退)。
-
-    按 seq 升序单遍扫:model_response 开窗(同响应重复声明同 id 折叠进同一
-    窗口键,只产一条);tool_call 优先按其显式窗口归属,旧事实按最近声明
-    (与 pair_tool_results 的结果归属同纪律)。闭合判据 = pair_tool_results
-    的 paired 键集合——denied/not_executed/outcome_unknown 也算"有结果"。
-    输出按 (声明 seq, 声明顺序) 升序;纯函数、永不抛。
-    """
     history = call_history(items)
     unresolved: list[UnresolvedCall] = []
     for key, call in history.declarations.items():
@@ -89,7 +47,8 @@ def unclosed_windows(items: Sequence[Item], tools: Mapping[str, Tool]) -> list[U
             idempotent=tool.idempotent if tool is not None else False,
             declaration_seq=key[1], dispatch_item_id=history.dispatches.get(key),
         ))
-    return unresolved
+    programs = {i.seq for i in items if i.kind == ItemKind.PROGRAM_REQUEST}
+    return sorted(unresolved, key=lambda u: u.declaration_seq not in programs)
 
 
 def text_result_entry(
@@ -99,29 +58,24 @@ def text_result_entry(
     text: str,
     metadata: Mapping[str, JsonValue],
     *,
-    window_seq: int | None = None,
+    declaration_seq: int,
     dispatch_item_id: str | None = None,
+    resolves_seq: int | None = None,
 ) -> ItemEntry:
-    """合成 tool_result item 的唯一形状助手:与管道落库字段一致(勿漂移)。
-
-    原 session._text_result_entry 提取至此(形状逐字不变):清算/resume 对账
-    共用,不存在第二份 payload 约定。
-    """
     payload: dict[str, JsonValue] = {
-        "call_id": call_id,
-        "tool_name": tool_name,
-        "status": status.value,
-        "content": ({"type": "text", "data": {"text": text}},),
-        "is_error": status is ResultStatus.ERROR,
-        "error_code": "user_reconciled_failed" if status is ResultStatus.ERROR else None,
-        "error_message": text if status is ResultStatus.ERROR else None,
-        "truncated": False,
-        "metadata": dict(metadata),
+        "declaration_seq": declaration_seq, "call_id": call_id, "name": tool_name, "status": status.value
     }
-    if window_seq is not None:
-        payload["window_seq"] = window_seq
+    if status == ResultStatus.OK:
+        payload["output"] = text
+    else:
+        code = "user_reconciled_failed" if status == ResultStatus.ERROR else metadata.get("reason", status.value)
+        payload["error"] = {"code": code, "message": text}
+    if dispatch_item_id and metadata:
+        payload["evidence"] = metadata
+    if resolves_seq is not None:
+        payload["resolves_seq"] = resolves_seq
     if dispatch_item_id is not None:
-        payload["dispatch_item_id"] = dispatch_item_id
+        payload["dispatch_id"] = dispatch_item_id
     return ItemEntry(kind=ItemKind.TOOL_RESULT, payload=payload)
 
 
@@ -158,7 +112,7 @@ def close_unresolved(
         call = unresolved.call
         status, text = settlement_outcome(unresolved.started, text_for=text_for)
         entries.append(text_result_entry(
-            call.call_id, call.name, status, text, {}, window_seq=unresolved.declaration_seq,
+            call.call_id, call.name, status, text, {}, declaration_seq=unresolved.declaration_seq,
             dispatch_item_id=unresolved.dispatch_item_id,
         ))
         if unresolved.started:
@@ -166,17 +120,10 @@ def close_unresolved(
     return entries, unknown_ids
 
 
-def unknown_tool_results(items: Sequence[Item]) -> dict[str, list[tuple[int | None, Item]]]:
-    """Keep the latest outcome per declaration, including legacy orphan results."""
-    paired, orphans = pair_tool_results(items)
-    windows = {position: key[1] for key, (_seq, position) in paired.items()}
-    unknown: dict[str, list[tuple[int | None, Item]]] = {}
-    for position, item in enumerate(items):
-        if item.kind != ItemKind.TOOL_RESULT or item.payload.get("status") != ResultStatus.OUTCOME_UNKNOWN:
-            continue
-        call_id = item.payload.get("call_id")
-        if not isinstance(call_id, str):
-            continue
-        if position in windows or (item.turn_id, item.seq, call_id) in orphans:
-            unknown.setdefault(call_id, []).append((windows.get(position), item))
+def unknown_tool_results(items: Sequence[Item]) -> dict[str, list[tuple[int, Item]]]:
+    """Only an effective, dispatched unknown receipt can be reconciled."""
+    unknown: dict[str, list[tuple[int, Item]]] = {}
+    for (_, seq, cid), (_, index) in pair_tool_results(items).items():
+        if items[index].payload.get("status") == ResultStatus.OUTCOME_UNKNOWN:
+            unknown.setdefault(cid, []).append((seq, items[index]))
     return unknown

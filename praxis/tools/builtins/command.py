@@ -21,7 +21,7 @@
 6. 每路输出缓冲有硬上限(``MAX_STREAM_BUFFER_BYTES``,对齐旧
    ``_MAX_STREAM_BYTES=16_000``):超限后保留首尾并持续排空——不能停止读取,否则管道
    灌满反而阻塞子进程;超限计入 truncated。
-7. 非零退出码不是 is_error(命令确实执行了),exit_code 放 metadata。
+7. 命令完成后在 output 中返回文本、exit_code、timed_out 和 truncated。退出码可以非零。
 
 取消(MANAGED_PROCESS/CANCEL):run() 的**所有** await 阶段共用一个
 CancelledError 出口——SIGTERM 整组 → 有界退出宽限 → SIGKILL 整组(宽限期间被
@@ -33,7 +33,7 @@ CancelledError 出口——SIGTERM 整组 → 有界退出宽限 → SIGKILL 整
 后续进程可从同一工作区调用 ``manage_command`` 读取、等待或取消。
 前台和后台共用 ``process.CommandExecution`` 的退出、排空与整组信号原语。
 
-ToolResult 占位符约定同 filesystem.py:``tool_call_id="pending"``,管道替换。
+工具只返回 ToolReturn。执行管道绑定调用身份，并单独保存进程证据。
 """
 
 from __future__ import annotations
@@ -49,14 +49,14 @@ from praxis.protocol.json import JsonValue
 from praxis.protocol.sandbox import ToolExecContext
 from praxis.protocol.tools import (
     CancellationMode,
+    ExecutionError,
     InterruptBehavior,
     ResolvedUse,
     ResultStatus,
     Tool,
-    ToolContentBlock,
     ToolDefinition,
     ToolEffect,
-    ToolResult,
+    ToolReturn,
     ToolTarget,
     json_schema_input,
     normalize_process_network_domain,
@@ -64,7 +64,6 @@ from praxis.protocol.tools import (
 from praxis.tools.builtins.child_env import child_env, scratch_dir_for
 from praxis.tools.builtins.process import CommandExecution as CommandExecution
 from praxis.tools.builtins.process import CommandOutcome, bounded_preview
-from praxis.tools.builtins.results import PENDING_TOOL_CALL_ID
 
 if TYPE_CHECKING:
     from praxis.tools.builtins.command_sessions import CommandSessionHandle, CommandSessions
@@ -99,8 +98,8 @@ def _terminal_result(
     pid: int,
     pgid: int,
     redactions: tuple[str, ...] = (),
-) -> ToolResult:
-    """把命令终态投影成 bash 的 ToolResult(foreground 与 yield 窗口内退出共用)。"""
+) -> ToolReturn:
+    """把命令终态投影成 bash 的 ToolReturn(foreground 与 yield 窗口内退出共用)。"""
     for value in redactions:
         stdout = stdout.replace(value, "[redacted]")
         stderr = stderr.replace(value, "[redacted]")
@@ -117,16 +116,10 @@ def _terminal_result(
     error_message = (
         "command timed out and its process group was terminated" if timed_out else None
     )
-    return ToolResult(
-        tool_call_id=PENDING_TOOL_CALL_ID,
-        tool_name="bash",
-        content=(ToolContentBlock(type="text", data={"text": text}),),
-        status=ResultStatus.TIMEOUT if timed_out else ResultStatus.OK,
-        is_error=timed_out,
-        error_code="timeout" if timed_out else None,
-        error_message=error_message,
-        truncated=truncated,
-        metadata={
+    return ToolReturn(
+        output={"text": text, "exit_code": exit_code, "timed_out": timed_out, "truncated": truncated},
+        error=ExecutionError("timeout", error_message, ResultStatus.TIMEOUT) if error_message else None,
+        evidence={
             "exit_code": exit_code,
             "timed_out": timed_out,
             "pid": pid,
@@ -137,17 +130,13 @@ def _terminal_result(
     )
 
 
-def _error_result(*, code: str, message: str, session_id: str | None = None) -> ToolResult:
-    return ToolResult(
-        tool_call_id=PENDING_TOOL_CALL_ID,
-        tool_name="bash",
-        content=(ToolContentBlock(type="text", data={"text": f"{code}: {message}"}),),
-        status=ResultStatus.ERROR,
-        is_error=True,
-        error_code=code,
-        error_message=message,
-        metadata={"session_id": session_id} if session_id is not None else {},
-    )
+def _error_result(
+    *, status: ResultStatus = ResultStatus.ERROR, code: str, message: str, session_id: str | None = None
+) -> ToolReturn:
+    metadata = {"session_id": session_id} if session_id is not None else {}
+    if code == "command_session_lost":
+        metadata["state"] = "lost"
+    return ToolReturn(error=ExecutionError(code, message, status), evidence=metadata)
 
 
 _ISOLATED_COMMAND_HELP = (
@@ -159,9 +148,12 @@ _ISOLATED_COMMAND_HELP = (
 def _isolated_process_workspace(context: ToolExecContext) -> Path:
     """Select the candidate given to this already-approved dispatch."""
     if (
-        context.sandbox is None or context.resolved_use is None or not context.resolved_use.process_isolated
-        or context.process_workspace is None or context.process_checkpoint_id is None
-        or context.dispatch_item_id is None
+        context.sandbox is None
+        or context.resolved_use is None
+        or not context.resolved_use.process_isolated
+        or context.process_workspace is None
+        or context.process_checkpoint_id is None
+        or context.dispatch_id is None
     ):
         raise CommandSessionError("command_session_unavailable", "isolated command workspace was not prepared")
     return context.process_workspace
@@ -217,25 +209,30 @@ def create_bash_tool(
     async def spawn(argv: Sequence[str], env: Mapping[str, str] | None) -> CommandExecution:
         return await CommandExecution.spawn(argv=argv, cwd=workspace, env=env)
 
-    def terminal_handle_result(handle: CommandSessionHandle) -> ToolResult:
+    def terminal_handle_result(handle: CommandSessionHandle) -> ToolReturn:
         return _terminal_result(
             stdout=handle.stdout, stderr=handle.stderr, truncated=handle.truncated,
             timed_out=handle.timed_out, exit_code=handle.exit_code, pid=handle.pid, pgid=handle.pgid,
         )
 
-    def recover_result(dispatch_item_id: str) -> ToolResult | None:
+    def recover_result(dispatch_item_id: str) -> ToolReturn | None:
         handle = sessions.retained_result(dispatch_item_id) if sessions is not None else None
         if handle is None:
             return None
         result = terminal_handle_result(handle)
-        return replace(result, metadata={
-            **result.metadata, "recovered_from_worker": True, "session_id": handle.session_id,
-        })
+        return replace(
+            result,
+            evidence={
+                **result.evidence,
+                "recovered_from_worker": True,
+                "session_id": handle.session_id,
+            },
+        )
 
     async def run(
         arguments: Mapping[str, JsonValue],
         exec_ctx: ToolExecContext,
-    ) -> ToolResult:
+    ) -> ToolReturn:
         args = validate_input(arguments)
         command = cast("str", args["command"])
         timeout = cast("float", args.get("timeout_seconds", _DEFAULT_TIMEOUT_SECONDS))
@@ -268,60 +265,53 @@ def create_bash_tool(
                 )
             try:
                 handle = await sessions.start(
-                    argv, env=env, timeout_seconds=timeout,
+                    argv,
+                    env=env,
+                    timeout_seconds=timeout,
                     yield_time_seconds=yield_seconds if yield_seconds is not None else timeout + 15,
                     sandbox_scratch=spec.scratch_dir if spec and exec_ctx.handoff_sandbox else None,
                     handoff=exec_ctx.handoff_sandbox,
                     workspace_write_fd=None if isolated else exec_ctx.workspace_write_fd,
-                    dispatch_item_id=exec_ctx.dispatch_item_id,
+                    dispatch_item_id=exec_ctx.dispatch_id,
                     execution_workspace=execution_workspace if isolated else None,
                     process_checkpoint_id=exec_ctx.process_checkpoint_id if isolated else None,
                 )
             except asyncio.CancelledError:
-                if isolated and exec_ctx.dispatch_item_id is not None:
+                if isolated and exec_ctx.dispatch_id is not None:
                     with suppress(CommandSessionError):
-                        await sessions.cancel("cmd_" + exec_ctx.dispatch_item_id)
+                        await sessions.cancel("cmd_" + exec_ctx.dispatch_id)
                 raise
             except CommandSessionError as exc:
-                error = _error_result(code=exc.code, message=exc.message, session_id=exc.session_id)
-                return (
-                    replace(error, status=ResultStatus.OUTCOME_UNKNOWN)
-                    if isolated and exc.code == "command_outcome_unknown" else error
+                return _error_result(
+                    code=exc.code,
+                    message=exc.message,
+                    session_id=exc.session_id,
+                    status=ResultStatus.OUTCOME_UNKNOWN
+                    if isolated and exc.code == "command_outcome_unknown"
+                    else ResultStatus.ERROR,
                 )
             if handle.status != "running":
                 if handle.status == "lost":
-                    error = _error_result(
+                    return _error_result(
+                        status=ResultStatus.OUTCOME_UNKNOWN if isolated else ResultStatus.ERROR,
                         code="command_session_lost",
-                        message=f"command session {handle.session_id} lost its process before completion",
-                        session_id=handle.session_id if isolated else None,
-                    )
-                    return replace(error, status=ResultStatus.OUTCOME_UNKNOWN) if isolated else error
-                if isolated and handle.status == "cancelled":
-                    return replace(_error_result(
-                        code="command_cancelled", message="isolated command was cancelled",
+                        message=f"command session {handle.session_id} has no confirmed terminal outcome",
                         session_id=handle.session_id,
-                    ), status=ResultStatus.CANCELLED)
+                    )
+                if isolated and handle.status == "cancelled":
+                    return _error_result(
+                        status=ResultStatus.CANCELLED,
+                        code="command_cancelled",
+                        message="isolated command was cancelled",
+                        session_id=handle.session_id,
+                    )
                 result = terminal_handle_result(handle)
-                if exec_ctx.dispatch_item_id is not None:
-                    return replace(result, metadata={**result.metadata, "session_id": handle.session_id})
+                if exec_ctx.dispatch_id is not None:
+                    return replace(result, evidence={**result.evidence, "session_id": handle.session_id})
                 return result
-            return ToolResult(
-                tool_call_id=PENDING_TOOL_CALL_ID,
-                tool_name="bash",
-                content=(
-                    ToolContentBlock(
-                        type="text",
-                        data={
-                            "text": (
-                                f"command is running in background session {handle.session_id} "
-                                f"(pid {handle.pid}); use manage_command with this session_id "
-                                "to read, check status, wait, or cancel it"
-                            )
-                        },
-                    ),
-                ),
-                status=ResultStatus.OK,
-                metadata={
+            return ToolReturn(
+                output={"state": "running", "session_id": handle.session_id},
+                evidence={
                     "session_id": handle.session_id,
                     "pid": handle.pid,
                     "pgid": handle.pgid,

@@ -569,8 +569,8 @@ def _unsettled_tools(items: Sequence[Item], tools: Mapping[str, Tool]) -> bool:
     }
     if not unknown_seq:
         return False
-    paired, orphans = pair_tool_results(items)
-    return any(seq in unknown_seq for seq, _ in paired.values()) or any(seq in unknown_seq for _, seq, _ in orphans)
+    paired = pair_tool_results(items)
+    return any(seq in unknown_seq for seq, _ in paired.values())
 
 
 def _read_job(store: Store) -> tuple[str | None, dict[str, JsonValue]]:

@@ -1,20 +1,4 @@
-"""Task 14:审批窗口化——R-T7-2 真正闭合 + 子审批面同窗(设计 §5.4/§5.9)。
-
-绑定键升级:(call_id, args_digest, policy_revision) →
-**(window_seq, call_id, args_digest, policy_revision)**。window_seq = 声明该调用的
-model_response item 的 seq(模型路径);None = CLI/工具直调域(天然无跨窗继承面)。
-
-五测试矩阵(brief 钉死):
-① 主案:turn 内轮 1 用 call_0(digest A)获批并执行,轮 2 复用 call_0+digest A
-   → 必须重新 ask(R-T7-2 once 沿用自此关闭;B32 抑制升级 (window,call_id,digest));
-② 同窗重入(resume 审批后管道重跑)仍不重复 ask(K-2 零回退);
-③ 子审批:父不得有替子批通道(Session.resume thread 校验 + 子面端到端);
-④ policy_revision/digest/window 三维各单独漂移 → 全 re-ask(2³ 穷举);
-⑤ 旧库无 window 键历史 item → fail-closed 视作不匹配(读端 fail-open 只保护
-   渲染,决策面缺维=无效——与阶段 2 缺 revision 同纪律)。
-
-仓库无 pytest-asyncio:与 test_pipeline.py 同风格,asyncio.run 包装。
-"""
+"""Approval is bound to a committed declaration, input hash and current policy."""
 
 from __future__ import annotations
 
@@ -22,7 +6,6 @@ import asyncio
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
-from uuid import uuid4
 
 import pytest
 
@@ -31,12 +14,12 @@ from praxis.core.agents import ChildHandle, ChildStatus, SubagentManager
 from praxis.core.approvals import pending_approval_summaries
 from praxis.core.events import EventBus
 from praxis.core.pipeline import ExecCtx, execute
-from praxis.core.recovery import sweep
 from praxis.core.statemachine import TurnStatus, transition
 from praxis.interfaces.sdk import ScriptedAdapter, open_session
 from praxis.protocol.items import Item, ItemKind
 from praxis.protocol.json import JsonValue
-from praxis.protocol.models import ModelResponse, ModelToolCall, Usage
+from praxis.protocol.messages import ToolCall
+from praxis.protocol.models import ModelResponse, Usage
 from praxis.protocol.permission import Decision, PermissionContext
 from praxis.protocol.policy import PermissionPolicy
 from praxis.protocol.sandbox import ToolExecContext
@@ -46,16 +29,15 @@ from praxis.protocol.tools import (
     ResolvedUse,
     ResultStatus,
     Tool,
-    ToolCall,
-    ToolContentBlock,
     ToolDefinition,
     ToolEffect,
-    ToolResult,
+    ToolReturn,
     args_digest,
 )
 from praxis.store.log import ItemEntry, Store
 from praxis.store.turns import create_turn, get_turn
 from praxis.tools.builtins.filesystem import create_read_tool
+from tests.praxis.tool_facts import declare
 
 ARGS_A = {"path": "f.txt"}
 ARGS_B = {"path": "OTHER.txt"}
@@ -93,24 +75,19 @@ def _put_decision(
     ctx: ExecCtx,
     *,
     digest: str,
-    window_seq: int | None = WINDOW_1,
+    window_seq: int,
     revision: str | None = None,
-    verdict: str = "allow",
-    with_window: bool = True,
 ) -> None:
-    """模拟 Session._write_approval_decisions 落笔;with_window=False 构造 legacy 缺维 item。"""
     payload: dict[str, JsonValue] = {
         "call_id": "c1",
-        "verdict": verdict,
-        "args_digest": digest,
-        "destination": "once",
+        "request_seq": _requests(ctx)[-1].seq,
+        "decision": "allow",
+        "source": "user",
+        "input_hash": digest,
+        "declaration_seq": window_seq,
         "policy_revision": ctx.policy_revision if revision is None else revision,
     }
-    if with_window:
-        payload["window_seq"] = window_seq
-    ctx.store.append_items(
-        ctx.thread_id, ctx.turn_id, [ItemEntry(kind=ItemKind.APPROVAL_DECISION, payload=payload)]
-    )
+    ctx.store.append_items(ctx.thread_id, ctx.turn_id, [ItemEntry(ItemKind.APPROVAL_DECISION, payload)])
 
 
 def _resume(ctx: ExecCtx) -> None:
@@ -139,35 +116,35 @@ def test_cross_window_same_call_id_same_digest_reasks(
     """
     monkeypatch.setattr(permission, "decide", lambda *a: Decision.ask("test"))
     digest = args_digest(ARGS_A)
-    call_1 = ToolCall("c1", "read", dict(ARGS_A), window_seq=WINDOW_1)
+    call_1 = declare(ToolCall("c1", "read", dict(ARGS_A)), ctx)
     assert asyncio.run(execute(call_1, ctx)).status is ResultStatus.PAUSED
-    assert _requests(ctx)[0].payload["window_seq"] == WINDOW_1  # request 携带声明窗口
-    _put_decision(ctx, digest=digest, window_seq=WINDOW_1)
+    assert _requests(ctx)[0].payload["declaration_seq"] == call_1.declaration_seq  # request 携带声明窗口
+    _put_decision(ctx, digest=digest, window_seq=call_1.declaration_seq)
     _resume(ctx)
     assert asyncio.run(execute(call_1, ctx)).status is ResultStatus.OK
 
     # 轮 2:新声明窗口,同 call_id、同参数、同 revision——不得继承轮 1 批准。
-    call_2 = ToolCall("c1", "read", dict(ARGS_A), window_seq=WINDOW_2)
+    call_2 = declare(ToolCall("c1", "read", dict(ARGS_A)), ctx)
     assert asyncio.run(execute(call_2, ctx)).status is ResultStatus.PAUSED
     reqs = _requests(ctx)
     assert len(reqs) == 2  # B32 抑制升级 (window, call_id, digest):新窗口必须写新请求
-    assert reqs[0].payload["window_seq"] == WINDOW_1
-    assert reqs[1].payload["window_seq"] == WINDOW_2
-    assert reqs[1].payload["args_digest"] == digest
-    assert _kinds(ctx).count(ItemKind.TOOL_CALL) == 1  # 轮 2 未 dispatch
+    assert reqs[0].payload["declaration_seq"] == call_1.declaration_seq
+    assert reqs[1].payload["declaration_seq"] == call_2.declaration_seq
+    assert reqs[1].payload["input_hash"] == digest
+    assert _kinds(ctx).count(ItemKind.TOOL_DISPATCH) == 1  # 轮 2 未 dispatch
 
     # 轮 2 获批后在同窗执行恰好一次。
-    _put_decision(ctx, digest=digest, window_seq=WINDOW_2)
+    _put_decision(ctx, digest=digest, window_seq=call_2.declaration_seq)
     _resume(ctx)
     assert asyncio.run(execute(call_2, ctx)).status is ResultStatus.OK
-    assert _kinds(ctx).count(ItemKind.TOOL_CALL) == 2
+    assert _kinds(ctx).count(ItemKind.TOOL_DISPATCH) == 2
     assert len(_requests(ctx)) == 2  # 同窗重入不重复写请求
 
 
 def _resp(content: str, calls: tuple[tuple[str, str, dict[str, Any]], ...] = ()) -> ModelResponse:
     return ModelResponse(
         content=content,
-        tool_calls=tuple(ModelToolCall(call_id=c, name=n, arguments=a) for c, n, a in calls),
+        tool_calls=tuple(ToolCall(call_id=c, name=n, input=a) for c, n, a in calls),
         usage=Usage(input_tokens=1, output_tokens=1),
         finish_reason="tool_calls" if calls else "stop",
     )
@@ -203,15 +180,15 @@ def test_session_cross_window_reuse_reasks_end_to_end(
         reqs = [i for i in items if i.kind == ItemKind.APPROVAL_REQUEST]
         decisions = [i for i in items if i.kind == ItemKind.APPROVAL_DECISION]
         assert len(reqs) == 2 and len(decisions) == 1
-        assert reqs[0].payload["window_seq"] != reqs[1].payload["window_seq"]
-        assert decisions[0].payload["window_seq"] == reqs[0].payload["window_seq"]
-        assert sum(1 for i in items if i.kind == ItemKind.TOOL_CALL) == 1  # 只有轮 1 执行
+        assert reqs[0].payload["declaration_seq"] != reqs[1].payload["declaration_seq"]
+        assert decisions[0].payload["declaration_seq"] == reqs[0].payload["declaration_seq"]
+        assert sum(1 for i in items if i.kind == ItemKind.TOOL_DISPATCH) == 1  # 只有轮 1 执行
 
         third = asyncio.run(session.resume(first.turn_id, approval={"call_0": "allow"}))
         assert third.status is TurnStatus.COMPLETED and third.output == "all done"
         assert (workspace / "a.txt").read_text(encoding="utf-8") == "same-content"
         items = session.store.read_turn_items(first.turn_id)
-        assert sum(1 for i in items if i.kind == ItemKind.TOOL_CALL) == 2
+        assert sum(1 for i in items if i.kind == ItemKind.TOOL_DISPATCH) == 2
         assert sum(1 for i in items if i.kind == ItemKind.APPROVAL_DECISION) == 2
         assert session.result(first.turn_id).pending_approvals == ()
     finally:
@@ -227,13 +204,13 @@ def test_same_window_reentry_executes_without_reask(
     ctx: ExecCtx, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(permission, "decide", lambda *a: Decision.ask("test"))
-    call = ToolCall("c1", "read", dict(ARGS_A), window_seq=WINDOW_1)
+    call = declare(ToolCall("c1", "read", dict(ARGS_A)), ctx)
     assert asyncio.run(execute(call, ctx)).status is ResultStatus.PAUSED
-    _put_decision(ctx, digest=args_digest(ARGS_A), window_seq=WINDOW_1)
+    _put_decision(ctx, digest=args_digest(ARGS_A), window_seq=call.declaration_seq)
     _resume(ctx)
     assert asyncio.run(execute(call, ctx)).status is ResultStatus.OK
     assert len(_requests(ctx)) == 1
-    assert _kinds(ctx).count(ItemKind.TOOL_CALL) == 1
+    assert _kinds(ctx).count(ItemKind.TOOL_DISPATCH) == 1
 
 
 def test_same_window_ask_reentry_dedups_request(
@@ -241,32 +218,21 @@ def test_same_window_ask_reentry_dedups_request(
 ) -> None:
     """未批准的同窗重入仍幂等去重(K-2):不重复写 request。"""
     monkeypatch.setattr(permission, "decide", lambda *a: Decision.ask("test"))
-    call = ToolCall("c1", "read", dict(ARGS_A), window_seq=WINDOW_1)
+    call = declare(ToolCall("c1", "read", dict(ARGS_A)), ctx)
     assert asyncio.run(execute(call, ctx)).status is ResultStatus.PAUSED
     _resume(ctx)
     assert asyncio.run(execute(call, ctx)).status is ResultStatus.PAUSED
     assert len(_requests(ctx)) == 1
 
 
-def test_none_domain_repeated_call_reuses_approval(
-    ctx: ExecCtx, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """None = CLI/工具直调域:无声明窗口,天然无跨窗继承面——同域同 id 同 digest 沿用。"""
-    monkeypatch.setattr(permission, "decide", lambda *a: Decision.ask("test"))
-    call = ToolCall("c1", "read", dict(ARGS_A))  # window_seq 缺省 None
-    assert asyncio.run(execute(call, ctx)).status is ResultStatus.PAUSED
-    assert _requests(ctx)[0].payload["window_seq"] is None
-    _put_decision(ctx, digest=args_digest(ARGS_A), window_seq=None)
-    _resume(ctx)
-    assert asyncio.run(execute(call, ctx)).status is ResultStatus.OK
-    assert asyncio.run(execute(call, ctx)).status is ResultStatus.OK
-    assert len(_requests(ctx)) == 1
-    assert _kinds(ctx).count(ItemKind.TOOL_CALL) == 2
+def test_forged_arguments_cannot_reuse_an_open_declaration(ctx: ExecCtx) -> None:
+    from dataclasses import replace
 
-
-# ---------------------------------------------------------------------------
-# ③ 子审批面:父不得有替子批通道(thread 校验 + 子面端到端同窗绑定)
-# ---------------------------------------------------------------------------
+    call = declare(ToolCall("c1", "read", ARGS_A), ctx)
+    with pytest.raises(ValueError, match="does not match"):
+        asyncio.run(execute(replace(call, input=ARGS_B), ctx))
+    assert _kinds(ctx) == [ItemKind.OPERATOR_REQUEST]
+    assert asyncio.run(execute(call, ctx)).status is ResultStatus.OK
 
 
 def _toy(name: str, run: Any, *, effects: frozenset[ToolEffect] = frozenset()) -> Tool:
@@ -292,24 +258,14 @@ def test_parent_cannot_approve_child_turn(workspace: Path) -> None:
     handles: list[ChildHandle] = []
     statuses: list[ChildStatus] = []
 
-    async def spawn_run(arguments: Mapping[str, JsonValue], exec_ctx: ToolExecContext) -> ToolResult:
+    async def spawn_run(arguments: Mapping[str, JsonValue], exec_ctx: ToolExecContext) -> ToolReturn:
         handle = await holder[0].spawn("child task")
         handles.append(handle)
         statuses.append(await holder[0].wait(handle.child_thread_id, timeout=5.0))
-        return ToolResult(
-            tool_call_id="pending",
-            tool_name="spawn_probe",
-            content=(ToolContentBlock(type="text", data={"text": handle.child_thread_id}),),
-            status=ResultStatus.OK,
-        )
+        return ToolReturn(output=handle.child_thread_id)
 
-    async def ask_run(arguments: Mapping[str, JsonValue], exec_ctx: ToolExecContext) -> ToolResult:
-        return ToolResult(
-            tool_call_id="pending",
-            tool_name="ask_probe",
-            content=(ToolContentBlock(type="text", data={"text": "approved run"}),),
-            status=ResultStatus.OK,
-        )
+    async def ask_run(arguments: Mapping[str, JsonValue], exec_ctx: ToolExecContext) -> ToolReturn:
+        return ToolReturn(output="approved run")
 
     # NETWORK 无 url target → allow_rules 覆盖不成立 → fallback ask(子面暂停)。
     tools = [_toy("spawn_probe", spawn_run), _toy("ask_probe", ask_run, effects=frozenset({ToolEffect.NETWORK}))]
@@ -359,8 +315,8 @@ def test_parent_cannot_approve_child_turn(workspace: Path) -> None:
             )
             request = next(i for i in items if i.kind == ItemKind.APPROVAL_REQUEST)
             decision = next(i for i in items if i.kind == ItemKind.APPROVAL_DECISION)
-            assert request.payload["window_seq"] == declaration
-            assert decision.payload["window_seq"] == declaration  # 子审批绑定子自己的声明窗口
+            assert request.payload["declaration_seq"] == declaration
+            assert decision.payload["declaration_seq"] == declaration  # 子审批绑定子自己的声明窗口
             assert (await manager.wait(handle.child_thread_id, timeout=5.0)).state == "done"
         finally:
             await manager.aclose()
@@ -386,89 +342,27 @@ def test_drift_matrix_exhaustive(
 ) -> None:
     """三维各单独漂移及组合(8 例):只有全匹配才执行,任一漂移一律 re-ask。"""
     monkeypatch.setattr(permission, "decide", lambda *a: Decision.ask("test"))
+    call = declare(ToolCall("c1", "read", ARGS_A), ctx)
+    assert asyncio.run(execute(call, ctx)).status is ResultStatus.PAUSED
     _put_decision(
         ctx,
         digest=args_digest(ARGS_B if digest_drift else ARGS_A),
-        window_seq=WINDOW_2 if window_drift else WINDOW_1,
+        window_seq=call.declaration_seq + int(window_drift),
         revision="0" * 64 if revision_drift else None,
     )
-    call = ToolCall("c1", "read", dict(ARGS_A), window_seq=WINDOW_1)
+    _resume(ctx)
     result = asyncio.run(execute(call, ctx))
     if window_drift or digest_drift or revision_drift:
         assert result.status is ResultStatus.PAUSED
-        assert all(i.kind != ItemKind.TOOL_CALL for i in ctx.store.read_turn_items(ctx.turn_id))
+        assert all(i.kind != ItemKind.TOOL_DISPATCH for i in ctx.store.read_turn_items(ctx.turn_id))
     else:
         assert result.status is ResultStatus.OK
-        assert _kinds(ctx).count(ItemKind.TOOL_CALL) == 1
+        assert _kinds(ctx).count(ItemKind.TOOL_DISPATCH) == 1
 
 
 # ---------------------------------------------------------------------------
 # ⑤ legacy 缺 window 键:fail-closed(决策面缺维=无效;读端 fail-open 只保护渲染)
 # ---------------------------------------------------------------------------
-
-
-def test_legacy_decision_missing_window_fail_closed(
-    ctx: ExecCtx, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """旧库 decision 无 window_seq 键:即使 digest/revision 全匹配也作废 → re-ask。"""
-    monkeypatch.setattr(permission, "decide", lambda *a: Decision.ask("test"))
-    call = ToolCall("c1", "read", dict(ARGS_A), window_seq=WINDOW_1)
-    assert asyncio.run(execute(call, ctx)).status is ResultStatus.PAUSED
-    _put_decision(ctx, digest=args_digest(ARGS_A), with_window=False)
-    _resume(ctx)
-    assert asyncio.run(execute(call, ctx)).status is ResultStatus.PAUSED
-    assert all(i.kind != ItemKind.TOOL_CALL for i in ctx.store.read_turn_items(ctx.turn_id))
-    assert len(_requests(ctx)) == 1  # 同窗同 digest 同 revision:请求去重仍成立
-
-
-def test_legacy_decision_missing_window_invalid_in_none_domain(
-    ctx: ExecCtx, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """缺维=无效是无条件的:None 域调用也不得继承无 window 键的 legacy 批准。"""
-    monkeypatch.setattr(permission, "decide", lambda *a: Decision.ask("test"))
-    call = ToolCall("c1", "read", dict(ARGS_A))  # window_seq=None
-    assert asyncio.run(execute(call, ctx)).status is ResultStatus.PAUSED
-    _put_decision(ctx, digest=args_digest(ARGS_A), with_window=False)
-    _resume(ctx)
-    assert asyncio.run(execute(call, ctx)).status is ResultStatus.PAUSED
-    assert all(i.kind != ItemKind.TOOL_CALL for i in ctx.store.read_turn_items(ctx.turn_id))
-
-
-def test_legacy_request_missing_window_not_deduped_and_approvable(
-    ctx: ExecCtx, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """legacy request 无 window 键:不得被去重吞掉(否则新批准永远绑不上 → B32 同族卡死)。
-
-    re-ask 必须写出带 window 键的新 request;批准携带 window 后同窗执行成功。
-    """
-    monkeypatch.setattr(permission, "decide", lambda *a: Decision.ask("test"))
-    ctx.store.append_items(
-        ctx.thread_id,
-        ctx.turn_id,
-        [
-            ItemEntry(
-                kind=ItemKind.APPROVAL_REQUEST,
-                payload={
-                    "call_id": "c1",
-                    "tool_name": "read",
-                    "arguments": dict(ARGS_A),
-                    "effects": ("read_workspace",),
-                    "targets": (),
-                    "args_digest": args_digest(ARGS_A),
-                    "policy_revision": ctx.policy_revision,
-                },
-            )
-        ],
-    )
-    call = ToolCall("c1", "read", dict(ARGS_A))  # None 域
-    assert asyncio.run(execute(call, ctx)).status is ResultStatus.PAUSED
-    reqs = _requests(ctx)
-    assert len(reqs) == 2  # legacy 请求不算重复:新请求带 window 键
-    assert "window_seq" not in reqs[0].payload
-    assert reqs[1].payload["window_seq"] is None
-    _put_decision(ctx, digest=args_digest(ARGS_A), window_seq=None)
-    _resume(ctx)
-    assert asyncio.run(execute(call, ctx)).status is ResultStatus.OK
 
 
 def _approval_items(store: Store, entries: Sequence[ItemEntry]) -> list[Item]:
@@ -477,8 +371,8 @@ def _approval_items(store: Store, entries: Sequence[ItemEntry]) -> list[Item]:
     return store.read_turn_items("turn-x")
 
 
-def test_pending_summaries_legacy_decision_never_suppresses(store: Store) -> None:
-    """展示面同口径:缺 window 键的 legacy decision 不得抑制带窗请求(B32 同族防卡死)。"""
+def test_pending_summaries_unbound_decision_never_suppresses(store: Store) -> None:
+    """展示面同口径:无声明引用的 decision 不得抑制带窗请求(B32 同族防卡死)。"""
     revision = PermissionPolicy().revision
     digest = args_digest(ARGS_A)
     items = _approval_items(
@@ -488,19 +382,20 @@ def test_pending_summaries_legacy_decision_never_suppresses(store: Store) -> Non
                 kind=ItemKind.APPROVAL_REQUEST,
                 payload={
                     "call_id": "c1",
-                    "tool_name": "read",
-                    "args_digest": digest,
+                    "name": "read",
+                    "input_hash": digest,
                     "effects": ("read_workspace",),
                     "policy_revision": revision,
-                    "window_seq": WINDOW_1,
+                    "declaration_seq": WINDOW_1,
                 },
             ),
             ItemEntry(
                 kind=ItemKind.APPROVAL_DECISION,
                 payload={
                     "call_id": "c1",
-                    "verdict": "allow",
-                    "args_digest": digest,
+                    "decision": "allow",
+                    "source": "user",
+                    "input_hash": digest,
                     "destination": "once",
                     "policy_revision": revision,
                 },
@@ -522,33 +417,34 @@ def test_pending_summaries_window_drift_shows_new_request(store: Store) -> None:
                 kind=ItemKind.APPROVAL_REQUEST,
                 payload={
                     "call_id": "c1",
-                    "tool_name": "read",
-                    "args_digest": digest,
+                    "name": "read",
+                    "input_hash": digest,
                     "effects": ("read_workspace",),
                     "policy_revision": revision,
-                    "window_seq": WINDOW_1,
+                    "declaration_seq": WINDOW_1,
                 },
             ),
             ItemEntry(
                 kind=ItemKind.APPROVAL_DECISION,
                 payload={
                     "call_id": "c1",
-                    "verdict": "allow",
-                    "args_digest": digest,
+                    "decision": "allow",
+                    "source": "user",
+                    "input_hash": digest,
                     "destination": "once",
                     "policy_revision": revision,
-                    "window_seq": WINDOW_1,
+                    "declaration_seq": WINDOW_1,
                 },
             ),
             ItemEntry(
                 kind=ItemKind.APPROVAL_REQUEST,
                 payload={
                     "call_id": "c1",
-                    "tool_name": "read",
-                    "args_digest": digest,
+                    "name": "read",
+                    "input_hash": digest,
                     "effects": ("read_workspace",),
                     "policy_revision": revision,
-                    "window_seq": WINDOW_2,
+                    "declaration_seq": WINDOW_2,
                 },
             ),
         ],
@@ -563,90 +459,9 @@ def test_pending_summaries_window_drift_shows_new_request(store: Store) -> None:
             turn_id=i.turn_id,
             seq=i.seq,
             kind=i.kind,
-            payload={**i.payload, "window_seq": WINDOW_1} if i.kind == ItemKind.APPROVAL_REQUEST else i.payload,
+            payload={**i.payload, "declaration_seq": WINDOW_1} if i.kind == ItemKind.APPROVAL_REQUEST else i.payload,
             created_at=i.created_at,
         )
         for i in items
     ]
     assert pending_approval_summaries(same_window, policy_revision=revision) == ()
-
-
-def _model_response_entry(call_id: str, name: str, args: dict[str, Any]) -> ItemEntry:
-    return ItemEntry(
-        kind=ItemKind.MODEL_RESPONSE,
-        payload={
-            "content": "write it",
-            "tool_calls": ({"call_id": call_id, "name": name, "arguments": args},),
-            "usage": {"input_tokens": 1, "output_tokens": 1},
-            "finish_reason": "tool_calls",
-        },
-    )
-
-
-def test_session_legacy_items_reask_then_approvable(
-    workspace: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """⑤ 端到端:旧库 request+decision 均无 window 键(同 revision 同 digest)→
-    resume(confirm) 必须 re-ask 且待批可见;再批准后续跑成功(fail-closed 不卡死)。"""
-    monkeypatch.setattr(permission, "decide", lambda *a: Decision.ask("test"))
-    args = {"path": "f.txt", "content": "legacy window"}
-    digest = args_digest(args)
-    revision = PermissionPolicy().revision
-    session = open_session(workspace, ScriptedAdapter([_resp("all done")]))
-    try:
-        other = Store(workspace / ".praxis" / "praxis.sqlite")
-        try:
-            turn_id = f"dead-{uuid4().hex}"
-            create_turn(other, turn_id=turn_id, thread_id=session.thread_id, binding={})
-            other.append_items(
-                session.thread_id,
-                turn_id,
-                [
-                    _model_response_entry("c1", "write", args),
-                    ItemEntry(
-                        kind=ItemKind.APPROVAL_REQUEST,
-                        payload={
-                            "call_id": "c1",
-                            "tool_name": "write",
-                            "arguments": args,
-                            "effects": ("write_workspace",),
-                            "targets": (),
-                            "args_digest": digest,
-                            "policy_revision": revision,
-                        },
-                    ),
-                    ItemEntry(
-                        kind=ItemKind.APPROVAL_DECISION,
-                        payload={
-                            "call_id": "c1",
-                            "verdict": "allow",
-                            "args_digest": digest,
-                            "destination": "once",
-                            "policy_revision": revision,
-                        },
-                    ),
-                ],
-            )
-            assert turn_id in sweep(other, EventBus(), workspace)
-        finally:
-            other.close()
-
-        paused = asyncio.run(session.resume(turn_id, confirm=True))
-        assert paused.status is TurnStatus.PAUSED
-        assert [(p.call_id, p.args_digest) for p in paused.pending_approvals] == [("c1", digest)]
-        items = session.store.read_turn_items(turn_id)
-        reqs = [i for i in items if i.kind == ItemKind.APPROVAL_REQUEST]
-        assert len(reqs) == 2  # legacy 请求 + 带窗新请求
-        assert "window_seq" not in reqs[0].payload
-        declaration = next(i.seq for i in items if i.kind == ItemKind.MODEL_RESPONSE)
-        assert reqs[1].payload["window_seq"] == declaration
-
-        done = asyncio.run(session.resume(turn_id, approval={"c1": "allow"}))
-        assert done.status is TurnStatus.COMPLETED and done.output == "all done"
-        assert (workspace / "f.txt").read_text(encoding="utf-8") == "legacy window"
-        decisions = [
-            i.payload for i in session.store.read_turn_items(turn_id) if i.kind == ItemKind.APPROVAL_DECISION
-        ]
-        assert decisions[-1]["window_seq"] == declaration  # 新批准携带声明窗口
-    finally:
-        session.close()

@@ -137,7 +137,7 @@ def usage_component(payload: Mapping[str, JsonValue]) -> tuple[int, int, int] | 
 
 def billable_web_result(item: Item) -> bool:
     """一条 tool_result 是否证明 web 请求已占用配额(T15 预算拒绝豁免同口径)。"""
-    tool_name = item.payload.get("tool_name")
+    tool_name = item.payload.get("name")
     status = item.payload.get("status")
     return (
         isinstance(tool_name, str)
@@ -149,7 +149,7 @@ def billable_web_result(item: Item) -> bool:
 
 
 def browser_render(item: Item) -> bool | None:
-    metadata = item.payload.get("metadata")
+    metadata = item.payload.get("evidence")
     rendered = metadata.get("browser_render") if isinstance(metadata, Mapping) else None
     return rendered if isinstance(rendered, bool) else None
 

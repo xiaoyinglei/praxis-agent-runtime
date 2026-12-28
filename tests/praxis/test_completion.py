@@ -30,7 +30,8 @@ from praxis.protocol.completion import CompletionCI, CompletionPolicy, Completio
 from praxis.protocol.delivery import DeliveryConflictError
 from praxis.protocol.items import ItemKind
 from praxis.protocol.json import JsonValue
-from praxis.protocol.models import ModelResponse, ModelToolCall, Usage
+from praxis.protocol.messages import ToolCall
+from praxis.protocol.models import ModelResponse, Usage
 from praxis.protocol.operations import CheckObservation
 from praxis.store.channel_delivery import put_intent_tx
 from praxis.store.channel_outbox import get_outbox_tx, insert_outbox_tx, settle_outbox_tx
@@ -38,6 +39,7 @@ from praxis.store.channels import RegisteredSource
 from praxis.store.log import ItemEntry, Store
 from praxis.store.turns import create_turn
 from tests.praxis.test_channel_publication_ci import _DESTINATION, _SIGNING, _register, _repository, _run, _signed
+from tests.praxis.tool_facts import allow_permission
 
 _ROOT = "parent"
 _TURN = "source"
@@ -119,8 +121,10 @@ def test_sdk_completion_resumes_with_live_receipts_and_rejects_an_external_save(
                     assert not pending.pending_approvals
                     results = [item.payload for item in controls.items() if item.kind == ItemKind.TOOL_RESULT]
                     denied = results[-1]
-                    assert (denied["tool_name"], denied["error_code"], denied["error_message"]) == (
-                        "verify_changes", "permission_denied", "sandbox_unavailable",
+                    assert (denied["name"], denied["error"]["code"], denied["error"]["message"]) == (
+                        "verify_changes",
+                        "permission_denied",
+                        "sandbox_unavailable",
                     )
                     return
                 approval, = pending.pending_approvals
@@ -192,16 +196,53 @@ def _record(
     store: Store, turn: str, name: str, args: dict[str, JsonValue], metadata: dict[str, JsonValue], *,
     status: str = "ok", source: str = "builtin",
 ) -> None:
-    window, = store.append_items(_ROOT, turn, [ItemEntry(ItemKind.MODEL_RESPONSE, {
-        "tool_calls": ({"call_id": name, "name": name, "arguments": args},),
-    })])
-    call = store.append_items(_ROOT, turn, [ItemEntry(ItemKind.TOOL_CALL, {
-        "source": source, "call_id": name, "tool_name": name, "window_seq": window.seq, "arguments": args,
-    })])[0]
-    store.append_items(_ROOT, turn, [ItemEntry(ItemKind.TOOL_RESULT, {
-        "dispatch_item_id": call.item_id, "call_id": name, "tool_name": name, "window_seq": window.seq,
-        "status": status, "metadata": metadata,
-    })])
+    (window,) = store.append_items(
+        _ROOT,
+        turn,
+        [
+            ItemEntry(
+                ItemKind.MODEL_RESPONSE,
+                {
+                    "tool_calls": ({"type": "tool_call", "call_id": name, "name": name, "input": args},),
+                },
+            )
+        ],
+    )
+    call = store.append_items(
+        _ROOT,
+        turn,
+        [
+            ItemEntry(
+                ItemKind.TOOL_DISPATCH,
+                {
+                    "permission": allow_permission(),
+                    "source": source,
+                    "call_id": name,
+                    "name": name,
+                    "declaration_seq": window.seq,
+                    "input": args,
+                },
+            )
+        ],
+    )[0]
+    store.append_items(
+        _ROOT,
+        turn,
+        [
+            ItemEntry(
+                ItemKind.TOOL_RESULT,
+                {
+                    "dispatch_id": call.item_id,
+                    "call_id": name,
+                    "name": name,
+                    "declaration_seq": window.seq,
+                    "status": status,
+                    "evidence": metadata,
+                    **({"output": "done"} if status == "ok" else {"error": {"code": status, "message": "failed"}}),
+                },
+            )
+        ],
+    )
 
 
 def _verification(store: Store, turn: str, *, source_turn: str | None, status: str = "ok") -> None:
@@ -310,24 +351,65 @@ def committed_workspace(tmp_path: Path) -> Iterator[tuple[Store, Path, DeliveryJ
         branch, message = "praxis/delivery", "Delivery"
         preview = journal.preview(_TURN, branch, message)
         args = {"preview_id": preview.preview_id, "branch_name": branch, "message": message}
-        window, = store.append_items(_ROOT, _OTHER, [ItemEntry(ItemKind.MODEL_RESPONSE, {
-            "tool_calls": ({"call_id": "commit", "name": "commit_changes", "arguments": args},),
-        })])
-        call = store.append_items(_ROOT, _OTHER, [ItemEntry(ItemKind.TOOL_CALL, {
-            "source": "builtin", "call_id": "commit", "tool_name": "commit_changes", "window_seq": window.seq,
-            "arguments": args,
-        })])[0]
+        (window,) = store.append_items(
+            _ROOT,
+            _OTHER,
+            [
+                ItemEntry(
+                    ItemKind.MODEL_RESPONSE,
+                    {
+                        "tool_calls": (
+                            {"type": "tool_call", "call_id": "commit", "name": "commit_changes", "input": args},
+                        ),
+                    },
+                )
+            ],
+        )
+        call = store.append_items(
+            _ROOT,
+            _OTHER,
+            [
+                ItemEntry(
+                    ItemKind.TOOL_DISPATCH,
+                    {
+                        "permission": allow_permission(),
+                        "source": "builtin",
+                        "call_id": "commit",
+                        "name": "commit_changes",
+                        "declaration_seq": window.seq,
+                        "input": args,
+                    },
+                )
+            ],
+        )[0]
         with WorkspaceWriteLock(workspace) as lock:
             assert lock.try_acquire()
             result = journal.commit(lock.fd, _OTHER, call.item_id, preview.preview_id, branch, message)
         assert result.status == "committed"
         sha = result.intent.commit_sha
-        store.append_items(_ROOT, _OTHER, [ItemEntry(ItemKind.TOOL_RESULT, {
-            "dispatch_item_id": call.item_id, "call_id": "commit", "tool_name": "commit_changes",
-            "window_seq": window.seq, "status": "ok",
-            "metadata": {"workspace": str(workspace), "target_ref": preview.target_ref,
-                                         "commit_sha": sha, "preview_id": preview.preview_id},
-        })])
+        store.append_items(
+            _ROOT,
+            _OTHER,
+            [
+                ItemEntry(
+                    ItemKind.TOOL_RESULT,
+                    {
+                        "dispatch_id": call.item_id,
+                        "call_id": "commit",
+                        "name": "commit_changes",
+                        "declaration_seq": window.seq,
+                        "status": "ok",
+                        "output": "committed",
+                        "evidence": {
+                            "workspace": str(workspace),
+                            "target_ref": preview.target_ref,
+                            "commit_sha": sha,
+                            "preview_id": preview.preview_id,
+                        },
+                    },
+                )
+            ],
+        )
         yield store, workspace, journal, sha
     finally:
         store.close()
@@ -338,13 +420,37 @@ def test_only_unaccounted_writers_invalidate_a_delivery_candidate(
     committed_workspace: tuple[Store, Path, DeliveryJournal, str], writable: bool,
 ) -> None:
     store, _, journal, _ = committed_workspace
-    window, = store.append_items(_ROOT, _TURN, [ItemEntry(ItemKind.MODEL_RESPONSE, {
-        "tool_calls": ({"call_id": "process", "name": "bash", "arguments": {}},),
-    })])
-    store.append_items(_ROOT, _TURN, [ItemEntry(ItemKind.TOOL_CALL, {
-        "source": "builtin", "tool_name": "bash", "call_id": "process", "window_seq": window.seq,
-        "effects": ("execute_process",), "workspace_writable": writable, "arguments": {},
-    })])
+    (window,) = store.append_items(
+        _ROOT,
+        _TURN,
+        [
+            ItemEntry(
+                ItemKind.MODEL_RESPONSE,
+                {
+                    "tool_calls": ({"type": "tool_call", "call_id": "process", "name": "bash", "input": {}},),
+                },
+            )
+        ],
+    )
+    store.append_items(
+        _ROOT,
+        _TURN,
+        [
+            ItemEntry(
+                ItemKind.TOOL_DISPATCH,
+                {
+                    "permission": allow_permission(),
+                    "source": "builtin",
+                    "name": "bash",
+                    "call_id": "process",
+                    "declaration_seq": window.seq,
+                    "effects": ("execute_process",),
+                    "workspace_writable": writable,
+                    "input": {},
+                },
+            )
+        ],
+    )
     branch = "praxis/delivery"
     if writable:
         assert journal.completion_commit(_TURN, branch) is None
@@ -442,13 +548,27 @@ def test_completion_rechecks_a_signed_head_change_before_terminal_commit(
     ))
 
     async def run() -> None:
-        adapter = ScriptedAdapter([
-            ModelResponse("", (ModelToolCall("delivery-write", "write", {
-                "path": "delivery.txt", "content": "candidate\n",
-            }),), Usage(1, 1), "tool_calls"),
-            ModelResponse("ready for delivery", (), Usage(1, 1), "stop"),
-            ModelResponse("signed checks are green", (), Usage(1, 1), "stop"),
-        ])
+        adapter = ScriptedAdapter(
+            [
+                ModelResponse(
+                    "",
+                    (
+                        ToolCall(
+                            "delivery-write",
+                            "write",
+                            {
+                                "path": "delivery.txt",
+                                "content": "candidate\n",
+                            },
+                        ),
+                    ),
+                    Usage(1, 1),
+                    "tool_calls",
+                ),
+                ModelResponse("ready for delivery", (), Usage(1, 1), "stop"),
+                ModelResponse("signed checks are green", (), Usage(1, 1), "stop"),
+            ]
+        )
         source = open_session(
             tmp_path, adapter, thread_id="delivery-thread", completion_policy=policy, enable_delivery=True,
         )
@@ -536,9 +656,20 @@ def test_publication_needs_a_sent_exact_managed_outbox_receipt(
         target=GitTarget(repository="test/repo", remote="origin", branch="praxis/delivery", head_sha=sha),
         target_version=2, repository_id=committed[1].intent.preview.repository_id,
     )
-    call = store.append_items(_ROOT, _OTHER, [ItemEntry(ItemKind.TOOL_CALL, {
-        "source": "builtin", "tool_name": "push_delivery", "arguments": {"preview_id": intent.preview_id},
-    })])[0]
+    call = store.append_items(
+        _ROOT,
+        _OTHER,
+        [
+            ItemEntry(
+                ItemKind.TOOL_DISPATCH,
+                {
+                    "source": "builtin",
+                    "name": "push_delivery",
+                    "input": {"preview_id": intent.preview_id},
+                },
+            )
+        ],
+    )[0]
     store.transact(lambda conn: (
         put_intent_tx(conn, intent),
         insert_outbox_tx(
@@ -547,10 +678,22 @@ def test_publication_needs_a_sent_exact_managed_outbox_receipt(
             kind="push", text="", now=10, expires_at=20,
         ),
     ))
-    store.append_items(_ROOT, _OTHER, [ItemEntry(ItemKind.PUBLICATION_QUEUED, {
-        "workspace": str(workspace), "kind": "push", "operation_id": intent.operation_id,
-        "dispatch_item_id": call.item_id, "preview_id": intent.preview_id,
-    })])
+    store.append_items(
+        _ROOT,
+        _OTHER,
+        [
+            ItemEntry(
+                ItemKind.PUBLICATION_QUEUED,
+                {
+                    "workspace": str(workspace),
+                    "kind": "push",
+                    "operation_id": intent.operation_id,
+                    "dispatch_id": call.item_id,
+                    "preview_id": intent.preview_id,
+                },
+            )
+        ],
+    )
 
     def settle(state: OutboxState, remote_id: str | None = None) -> None:
         def write(conn):

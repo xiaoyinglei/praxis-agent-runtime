@@ -18,6 +18,7 @@ from praxis.adapters.models.ollama import OllamaAdapter
 from praxis.adapters.models.openai_compat import OpenAICompatAdapter
 from praxis.adapters.models.scripted import ScriptedAdapter, ScriptExhausted
 from praxis.adapters.models.tokenization import measure_request
+from praxis.protocol.messages import ToolCall, ToolResult
 from praxis.protocol.models import (
     ModelAdapter,
     ModelMessage,
@@ -27,7 +28,6 @@ from praxis.protocol.models import (
     ModelSpec,
     ModelStreamFinished,
     ModelTextDelta,
-    ModelToolCall,
     ModelToolCallDelta,
     Usage,
     assemble_model_events,
@@ -44,9 +44,7 @@ def _tool_response(
 ) -> ModelResponse:
     return ModelResponse(
         content=text,
-        tool_calls=tuple(
-            ModelToolCall(call_id=cid, name=name, arguments=args) for cid, name, args in calls
-        ),
+        tool_calls=tuple(ToolCall(call_id=cid, name=name, input=args) for cid, name, args in calls),
         usage=Usage(*usage),
         finish_reason=finish,
     )
@@ -225,8 +223,8 @@ def test_complete_parses_tool_calls() -> None:
     req = adapter.build_request([ModelMessage(role="user", content="hi")], [], ModelSettings())
     response = asyncio.run(adapter.complete(req))
     assert response.tool_calls == (
-        ModelToolCall(call_id="call_1", name="read_file", arguments={"path": "a.txt"}),
-        ModelToolCall(call_id="call_2", name="list_dir", arguments={}),
+        ToolCall(call_id="call_1", name="read_file", input={"path": "a.txt"}),
+        ToolCall(call_id="call_2", name="list_dir", input={}),
     )
     assert response.content == ""  # content 为 None → ""
     assert response.usage == Usage(11, 22)
@@ -337,9 +335,7 @@ def test_complete_drops_malformed_tool_call_arguments_without_raising() -> None:
     )
     req = adapter.build_request([ModelMessage(role="user", content="hi")], [], ModelSettings())
     response = asyncio.run(adapter.complete(req))
-    assert response.tool_calls == (
-        ModelToolCall(call_id="call_2", name="list_dir", arguments={}),
-    )
+    assert response.tool_calls == (ToolCall(call_id="call_2", name="list_dir", input={}),)
     assert "[invalid tool call arguments dropped: 1]" in response.content
 
 
@@ -427,7 +423,7 @@ def test_scripted_stream_round_trips_through_assembly() -> None:
     """剧本 → 事件帧 → 同一 assemble:脚本驱动的验收与生产共享装配路径。"""
     original = ModelResponse(
         content="hello",
-        tool_calls=(ModelToolCall(call_id="c1", name="read_file", arguments={"path": "a"}),),
+        tool_calls=(ToolCall(call_id="c1", name="read_file", input={"path": "a"}),),
         usage=Usage(3, 4),
         finish_reason="tool_calls",
         reasoning="thinking",
@@ -451,7 +447,7 @@ def test_scripted_stream_round_trips_through_assembly() -> None:
 def test_scripted_build_request_pins_deterministic_wire_json() -> None:
     """R-T2-3:scripted 也能被测量——同一输入必得同一份非空出站文本。"""
     adapter = ScriptedAdapter([_tool_response("go")])
-    call = ModelToolCall(call_id="c1", name="read_file", arguments={"path": "a"})
+    call = ToolCall(call_id="c1", name="read_file", input={"path": "a"})
     messages = [ModelMessage(role="assistant", content="", tool_calls=(call,))]
     tool = ToolDefinition(name="read_file", description="read", input_schema={"type": "object"})
     first = adapter.build_request(messages, [tool], ModelSettings())
@@ -516,12 +512,12 @@ def test_ollama_does_not_follow_redirects_even_with_opted_in_http_client() -> No
 
 
 def test_to_openai_messages_roles_and_tool_fields() -> None:
-    call = ModelToolCall(call_id="c1", name="read_file", arguments={"path": "a.txt"})
+    call = ToolCall(call_id="c1", name="read_file", input={"path": "a.txt"})
     messages = [
         ModelMessage(role="system", content="sys"),
         ModelMessage(role="user", content="hi"),
         ModelMessage(role="assistant", content="", tool_calls=(call,)),
-        ModelMessage(role="tool", content="result", tool_call_id="c1"),
+        ModelMessage(role="tool", result=ToolResult("c1", "result")),
     ]
     out = to_openai_messages(messages)
     assert out[0] == {"role": "system", "content": "sys"}
@@ -537,7 +533,7 @@ def test_to_openai_messages_roles_and_tool_fields() -> None:
     assert isinstance(out[2]["tool_calls"][0]["function"]["arguments"], str)
     assert json.loads(out[2]["tool_calls"][0]["function"]["arguments"]) == {"path": "a.txt"}
     assert out[3]["tool_call_id"] == "c1"
-    assert out[3]["content"] == "result"
+    assert json.loads(out[3]["content"]) == {"output": "result"}
 
 
 def test_to_openai_tools_thaws_input_schema() -> None:

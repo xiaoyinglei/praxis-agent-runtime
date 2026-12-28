@@ -887,15 +887,15 @@ def test_render_true_without_factory_is_render_unavailable() -> None:
     tool, backend = text_tool([DOM.encode()])
     result = run_tool(tool, {"render": True})
     assert result.status is ResultStatus.ERROR
-    assert result.error_code == "render_unavailable"
-    assert "agent plugin install browser" in result.error_message
+    assert result.error.code == "render_unavailable"
+    assert "agent plugin install browser" in result.error.message
     assert backend.connects == []  # 不可用即零网络
 
 
 def test_render_auto_without_factory_empty_html_is_render_unavailable() -> None:
     tool, _ = text_tool([EMPTY_HTML])
     result = run_tool(tool, {"render": "auto"})
-    assert result.error_code == "render_unavailable"
+    assert result.error.code == "render_unavailable"
 
 
 def test_render_false_never_touches_renderer() -> None:
@@ -904,8 +904,8 @@ def test_render_false_never_touches_renderer() -> None:
     result = run_tool(tool, {"render": False})
     assert result.status is ResultStatus.OK
     assert renderer.calls == []
-    assert "rendered" not in result.metadata  # 文本路径 metadata 形状不变(T12)
-    assert result.metadata["content_type"] == "text/html; charset=utf-8"
+    assert "rendered" not in result.evidence  # 文本路径 metadata 形状不变(T12)
+    assert result.evidence["content_type"] == "text/html; charset=utf-8"
 
 
 def test_render_default_is_false() -> None:
@@ -922,7 +922,7 @@ def test_auto_nonempty_html_stays_text() -> None:
     result = run_tool(tool, {"render": "auto"})
     assert result.status is ResultStatus.OK
     assert renderer.calls == []
-    assert "rendered marker" in result.text
+    assert "rendered marker" in result.output["text"]
 
 
 def test_auto_empty_html_renders_once_with_seeded_initial() -> None:
@@ -937,8 +937,8 @@ def test_auto_empty_html_renders_once_with_seeded_initial() -> None:
     assert seeded_url == URL
     assert initial is not None and initial.body == EMPTY_HTML  # 不第二次 HTTP 读取
     assert len(backend.connects) == 1
-    assert result.metadata["rendered"] is True
-    assert "line one" in result.text
+    assert result.evidence["rendered"] is True
+    assert "line one" in result.output["text"]
 
 
 def test_auto_empty_xhtml_renders() -> None:
@@ -953,7 +953,7 @@ def test_auto_empty_non_html_does_not_render() -> None:
     renderer = FakeRenderer()
     tool, _ = text_tool([b"   "], content_type="text/plain; charset=utf-8", renderer=renderer)
     result = run_tool(tool, {"render": "auto"})
-    assert result.error_code == "web_fetch_failed:web_content_empty"
+    assert result.error.code == "web_fetch_failed:web_content_empty"
     assert renderer.calls == []
 
 
@@ -961,7 +961,7 @@ def test_auto_unsupported_content_does_not_render() -> None:
     renderer = FakeRenderer()
     tool, _ = text_tool([b"\x00binary"], content_type="application/octet-stream", renderer=renderer)
     result = run_tool(tool, {"render": "auto"})
-    assert result.error_code == "web_fetch_failed:web_content_unsupported"
+    assert result.error.code == "web_fetch_failed:web_content_unsupported"
     assert renderer.calls == []
 
 
@@ -969,7 +969,7 @@ def test_auto_render_failure_after_empty_extraction_maps_error() -> None:
     renderer = FakeRenderer(error=PublicWebError("render_timeout", "Browser rendering exceeded its deadline."))
     tool, _ = text_tool([EMPTY_HTML], renderer=renderer)
     result = run_tool(tool, {"render": "auto"})
-    assert result.error_code == "web_fetch_failed:render_timeout"
+    assert result.error.code == "web_fetch_failed:render_timeout"
 
 
 def test_render_true_uses_renderer_without_initial_and_windows_text() -> None:
@@ -979,8 +979,8 @@ def test_render_true_uses_renderer_without_initial_and_windows_text() -> None:
     assert result.status is ResultStatus.OK
     assert renderer.calls == [(URL, None)]
     assert backend.connects == []  # render=true:文档抓取归渲染器,工具层零抓取
-    assert result.text == "2: line two"
-    metadata = result.metadata
+    assert result.output["text"] == "2: line two"
+    metadata = result.evidence
     assert metadata["rendered"] is True
     assert metadata["browser_render"] is True  # T15:T2 fold browser 维判据
     assert metadata["requests_used"] == 4
@@ -999,23 +999,23 @@ def test_render_budget_stopped_marks_result_truncated() -> None:
     tool, _ = text_tool([], renderer=renderer)
     result = run_tool(tool, {"render": True})
     assert result.status is ResultStatus.OK
-    assert result.truncated is True
-    assert result.metadata["budget_stopped"] is True
-    assert result.metadata["budget_aborted"] == 3
+    assert result.output["truncated"] is True
+    assert result.evidence["budget_stopped"] is True
+    assert result.evidence["budget_aborted"] == 3
 
 
 def test_render_denied_maps_denied() -> None:
     renderer = FakeRenderer(error=PublicWebError("denied", verdict="deny"))
     tool, _ = text_tool([], renderer=renderer)
     result = run_tool(tool, {"render": True})
-    assert result.error_code == "denied"
+    assert result.error.code == "denied"
 
 
 def test_render_unavailable_from_renderer_maps_directly() -> None:
     renderer = FakeRenderer(error=PublicWebError("render_unavailable", "Browser rendering is unavailable."))
     tool, _ = text_tool([], renderer=renderer)
     result = run_tool(tool, {"render": True})
-    assert result.error_code == "render_unavailable"
+    assert result.error.code == "render_unavailable"
 
 
 def test_render_schema_key_and_remaining_absent_keys() -> None:

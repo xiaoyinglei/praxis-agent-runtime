@@ -161,18 +161,20 @@ class CommandOutcome:
 
 
 async def finish_drain(task: asyncio.Task[None]) -> None:
-    """主进程已退出:再给 0.5s 收尾,超时即取消——后台孙进程不得绑架 EOF(B20)。"""
-    if task.done():
-        return
+    """Bound the wait for EOF from descendants, but always surface a failed log write."""
     try:
-        await asyncio.wait_for(asyncio.shield(task), _DRAIN_DEADLINE_SECONDS)
-    except TimeoutError:
-        task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await task
+        if not task.done():
+            await asyncio.wait({task}, timeout=_DRAIN_DEADLINE_SECONDS)
+        if task.done():
+            if not task.cancelled():
+                task.result()
+            return
     except asyncio.CancelledError:
         task.cancel()
         raise
+    task.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await task
 
 
 async def _reap_main_exit(proc: asyncio.subprocess.Process, kill_group: ProcessSignaler) -> None:

@@ -1,64 +1,10 @@
-"""Praxis 唯一工具管道(设计 §5.4;硬规则 3;findings S 类结构预防)。
+"""Execute each tool declaration through one durable admission path.
 
-模型调用、CLI、子代理、resume 一律经 ``execute()`` 执行工具——不存在第二条
-路径。审批按 item 记录(approval_request / approval_decision),结论与
-``args_digest`` + 声明窗口 ``window_seq`` 互相绑定:参数变化或跨窗复用
-call_id 即作废旧批准(重新 ask),杜绝"批准 A 参数、执行 B 参数"与
-"批准这一次、沿用下一次"(R-T7-2 闭合)。
-
-Session 持有 Turn 执行权及本地取消信号。一次工具批次持有本地任务和共享准入，
-每个调用通过 ExecCtx 读取已提交的取消、审批及声明窗口。派发与审批暂停在写事务内
-复核当前状态。原始事件与工具状态投影一起提交，进程重开后可直接使用该投影。
-
-execute 步骤序(与代码一一对应):
-1. 未知工具 / 输入校验失败 → 直接写 tool_result(error_code
-   ``unknown_tool``/``invalid_input``)返回——已有 result 即非 pending,
-   recovery 不会列它,故不写 tool_call item、不发 started/finished;
-1.5. T4 cancel 检查点:本 turn 已有 ``cancel_request(seq > 本调用最新声明
-   窗口)`` → 拒绝新 dispatch(不写任何 item;清算归 turn 收敛的
-   close_unresolved 单点)——幂等重入安全,批准重放绝不绕过 queued 取消;
-2. ``resolve_use`` + ``permission.decide``(经模块属性调用:唯一决策入口);
-   注入 hooks 时先在 decide 之前结算 PreToolUse(§5.14):started/settled item
-   按 ``hook_invocation_id`` 幂等折叠(审批重入不重复 spawn),非 allowed 的
-   hook 结论作为 HookDecision 进入唯一 decide——**hook allow 结构上无裁决,
-   规则/bypass/地板/沙箱依旧完全生效**;
-3. 审批重入(R5 硬化 + Task 14 窗口化):**新鲜 deny 是终局**,任何 bound
-   决策不得翻案;bound 决策仅在 args_digest 一致 **且** policy_revision 等于
-   当前 revision **且** window_seq 等于本调用声明窗口时有效(legacy item 缺
-   revision/缺 window 键 = 作废,fail-closed)→ 按 allow/deny 陈述;
-   不一致 → 作废,按新鲜决策处理(re-ask)——跨窗复用同 call_id+digest 不再
-   继承 once 批准(R-T7-2 闭合);
-4. ask → approval_request item(同 window+call_id+digest+revision 幂等,
-   不重复写)→ transition(PAUSED) → emit ApprovalRequested → 返回 PAUSED;
-5. deny → tool_result(DENIED, error_code ``permission_denied``);
-6. allow → 执行时地板守卫 → 编译所需沙箱 → 写 tool_call。web 工具族
-   (``WEB_TOOL_NAMES``)将窗口取消校验、家族预算准入与 tool_call 写入合为
-   一次提交。超限返回 ``web_request_budget_exceeded``，不写 tool_call。
-7. ``run_with_timeout``(移植旧 executor 超时/取消语义,任务全程被持有;
-   透传 ``ToolExecContext(sandbox=spec, permissions=ctx.permissions,
-   active_skill_ids=...)``——后者来自派发事务里的当前激活集合,供
-   ``materialize_skill_asset`` 做执行侧激活态事实查询)→
-   **finally: finalize_sandbox**
-   (commit/清理;超时/取消路径也执行;finalize 异常归一 tool_error,不炸穿);
-8. 占位符替换 + 超 ``max_model_output_bytes`` 的**写时外部化**(注入
-   ``artifacts`` 时:全文进内容寻址 artifact,item 只留头部+指针+摘要;
-   未注入则旧字节截断)→ tool_result item
-   → emit ToolFinished。
-   PostToolUse 在工具返回后、``_finalize`` 之前结算:结论只进
-   ``metadata["post_tool_hook"]``,绝不改 status/content、绝不阻断。
-
-沙箱编译/清理经注入进入 core(``SandboxCompiler``/``SandboxFinalizer`` 结构
-签名,adapters 结构匹配;core 不 import adapters——praxis_core_purity)。
-``compile_sandbox=None`` → 无沙箱直跑(单测路径;生产 composition 恒注入)。
-
-item payload 约定(Task 10/13/14 消费,勿漂移):content 块为
-``{"type": "text", "data": {"text": str}}``(镜像 ToolResult.text);
-arguments/effects/targets 为普通 JSON(thaw_json)。``tool.run`` 返回的
-``tool_call_id`` 是占位符 "pending"(praxis/tools 文档化约定),本管道在
-落库与返回前替换为真实 call id。
-
-已知限制(如实,移植自旧 executor 的注释):线程不可强杀——同步工具在
-超时/取消后必须等待其自然完成,由 ``_drain_task`` 持有到底。
+Preparation resolves the published tool, normalized arguments and effects.
+Permission checks and approvals bind those facts to the declaration window.
+Only a committed dispatch may start a runner or release another shared read.
+Workspace writes recheck targets under the lock and after any checkpoint.
+The final receipt links back to that dispatch, including for budgeted web calls.
 """
 
 from __future__ import annotations
@@ -67,13 +13,13 @@ import asyncio
 import inspect
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from contextlib import suppress
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from sqlite3 import Connection
 from typing import cast
 from uuid import uuid4
 
-from praxis.core import permission  # 唯一决策入口:经模块属性调用,测试 monkeypatch 此处
+from praxis.core import permission
 from praxis.core.budget import WEB_DISPATCH_ACCOUNTING, WEB_REQUEST_BUDGET_EXCEEDED, WEB_TOOL_NAMES, BudgetTracker
 from praxis.core.checkpoints import checkpoint_payload
 from praxis.core.compensation import settlement_outcome
@@ -81,10 +27,11 @@ from praxis.core.events import EventBus
 from praxis.core.instructions import instruction_scopes, project_instructions
 from praxis.core.locks import WorkspaceWriteLock
 from praxis.core.statemachine import TurnStatus, transition
-from praxis.core.tool_discovery import same_tool
+from praxis.core.tool_discovery import matches_published_revision, registration
+from praxis.core.tool_output import artifact_notice
 from praxis.protocol.budget_facts import BROWSER_TOOL_NAMES
 from praxis.protocol.events import ApprovalRequested, ToolFinished, ToolStarted
-from praxis.protocol.floor import floor_reason, host_private_paths
+from praxis.protocol.floor import host_private_paths
 from praxis.protocol.hooks import (
     HookEvent,
     HookOutcome,
@@ -94,37 +41,46 @@ from praxis.protocol.hooks import (
     hook_invocation_id,
 )
 from praxis.protocol.items import Item, ItemKind
-from praxis.protocol.json import JsonValue, thaw_json
+from praxis.protocol.json import JsonValue, canonical_json, thaw_json
+from praxis.protocol.messages import Missing, ToolCall, ToolError, ToolResult
 from praxis.protocol.permission import APPROVAL_MODE_KEY, Decision, HookDecision, PermissionContext
 from praxis.protocol.policy import resolve_policy
 from praxis.protocol.sandbox import SandboxRefusal, SandboxSpec, ToolExecContext, sandbox_workspace_writable
 from praxis.protocol.tools import (
+    BoundCall,
     CancellationMode,
+    ExecutionError,
     InterruptBehavior,
     ResolvedUse,
     ResultStatus,
     Tool,
-    ToolCall,
-    ToolContentBlock,
     ToolEffect,
-    ToolResult,
+    ToolReturn,
     ToolValidationError,
     args_digest,
 )
 from praxis.protocol.workspaces import CheckpointError, WorkspaceCheckpoint, WorkspaceCheckpoints
 from praxis.store.approval_state import has_approval_steering_tx
 from praxis.store.artifacts import ArtifactStore
-from praxis.store.log import ItemEntry, Store, append_items_tx, tool_pending_requests_tx, tool_state_tx
+from praxis.store.log import (
+    ItemEntry,
+    Store,
+    append_items_tx,
+    read_items_at_sequences_tx,
+    tool_pending_requests_tx,
+    tool_state_tx,
+)
+from praxis.store.tool_records import DECLARATIONS, snapshot
 from praxis.store.tool_state import (
     ToolState,
     read_active_skills_tx,
+    read_declared_call_tx,
     read_preimages_tx,
     read_tool_cancel_seq_tx,
     read_tool_hook_tx,
 )
 from praxis.store.turns import Turn
 
-PENDING_TOOL_CALL_ID = "pending"
 _MAX_ERROR_MESSAGE_CHARS = 512
 _MAX_SHARED_TOOL_CALLS = 10
 _SHARED_EFFECTS = frozenset({ToolEffect.READ_WORKSPACE, ToolEffect.EXECUTE_PROCESS})
@@ -139,11 +95,7 @@ type SandboxFinalizer = Callable[[SandboxSpec, Path], None]
 
 @dataclass(frozen=True)
 class ExecCtx:
-    """一次工具执行所需的全部环境:日志、总线、工作区、工具表、权限上下文、归属回合。
-
-    compile_sandbox/finalize_sandbox 缺省 None = 无沙箱(单测路径);
-    生产 composition 恒注入真实 compiler/finalizer。
-    """
+    """Runtime bindings shared by every tool in one declaration window."""
 
     store: Store
     bus: EventBus
@@ -155,28 +107,23 @@ class ExecCtx:
     policy_revision: str
     compile_sandbox: SandboxCompiler | None = None
     finalize_sandbox: SandboxFinalizer | None = None
-    # None = 不外部化(单测/裸管道):超限结果退回旧字节截断语义。
+    # Without a store, oversized results keep only a UTF-8-safe preview.
     artifacts: ArtifactStore | None = None
-    # None = 不接 hook(单测/裸管道):行为与未接线前逐字不变。
     hooks: HookSetup | None = None
-    # None = 无预算(单测/裸管道):16 处直构点默认值零改动。T3 透传持有面;
-    # web/browser 维与 tool_call 在同一事务准入。
+    # Web and browser quota is reserved in the dispatch transaction.
     budget: BudgetTracker | None = None
     authorize_dispatch: Callable[[Connection], None] | None = None
     refresh_permissions: Callable[[], PermissionContext] | None = None
     reconcile_workspace_writers: Callable[[int], bool] | None = None
     checkpoints: WorkspaceCheckpoints | None = None
     delivery_enabled: bool = False
-    deferred: frozenset[str] = frozenset()
-
-
-# ---------------------------------------------------------------------------
-# 序列化与结果构造(§payload 约定)
-# ---------------------------------------------------------------------------
+    discoverable_names: frozenset[str] = frozenset()
+    parent_dispatch: str | None = None
 
 
 def _bounded(message: str) -> str:
-    return " ".join(message.split())[:_MAX_ERROR_MESSAGE_CHARS]
+    text = " ".join(message.split())[:_MAX_ERROR_MESSAGE_CHARS]
+    return text.encode("utf-8", errors="replace").decode("utf-8")
 
 
 def _json_field(value: JsonValue) -> JsonValue:
@@ -185,16 +132,26 @@ def _json_field(value: JsonValue) -> JsonValue:
     return cast("JsonValue", thaw_json(value))
 
 
-def _text_block(text: str) -> ToolContentBlock:
-    return ToolContentBlock(type="text", data={"text": text})
+@dataclass(frozen=True, slots=True)
+class Receipt:
+    """The host binds results to a call. A pending approval has no tool result."""
 
+    call_id: str
+    name: str
+    status: ResultStatus
+    output: JsonValue | Missing = Missing.OUTPUT
+    error: ToolError | None = None
+    evidence: Mapping[str, JsonValue] = field(default_factory=dict)
 
-def _serialize_content(result: ToolResult) -> tuple[dict[str, JsonValue], ...]:
-    blocks: list[dict[str, JsonValue]] = []
-    for block in result.content:
-        entry: dict[str, JsonValue] = {"type": block.type, "data": _json_field(block.data)}
-        blocks.append(entry)
-    return tuple(blocks)
+    @classmethod
+    def bind(cls, call: ToolCall, value: ToolReturn) -> Receipt:
+        return cls(call.call_id, call.name, value.status, value.output, value.error, value.evidence)
+
+    def public(self) -> ToolResult:
+        if self.status == ResultStatus.PAUSED:
+            raise ValueError("pending approval has no result")
+        error = ToolError(self.error.code, self.error.message) if self.error else None
+        return ToolResult(self.call_id, self.output, error)
 
 
 def _effect_names(use: ResolvedUse) -> tuple[str, ...]:
@@ -205,149 +162,161 @@ def _target_dicts(use: ResolvedUse) -> tuple[dict[str, JsonValue], ...]:
     entries: list[dict[str, JsonValue]] = []
     for target in use.targets:
         entry: dict[str, JsonValue] = {"kind": target.kind, "value": target.value}
+        if target.lexical_path is not None:
+            entry["lexical_path"] = target.lexical_path
         entries.append(entry)
     return tuple(entries)
 
 
-def _error_result(
-    call: ToolCall, *, status: ResultStatus, error_code: str, message: str
-) -> ToolResult:
-    bounded = _bounded(message)
-    return ToolResult(
-        tool_call_id=call.tool_call_id,
-        tool_name=call.tool_name,
-        content=(_text_block(f"{error_code}: {bounded}"),),
-        status=status,
-        is_error=True,
-        error_code=error_code,
-        error_message=bounded,
-    )
-
-
-def _byte_truncated(result: ToolResult, encoded: bytes, limit: int) -> ToolResult:
-    """旧语义降级:保留 UTF-8 安全头部,重建单 text 块。"""
-    cut = encoded[:limit].decode("utf-8", errors="ignore")
-    return replace(result, content=(_text_block(cut),), truncated=True)
+def _error_result(call: BoundCall, *, status: ResultStatus, error_code: str, message: str) -> Receipt:
+    error = ToolError(error_code, _bounded(message) or error_code)
+    return Receipt(call.call_id, call.name, status, error=error)
 
 
 def _finalize(
-    raw: ToolResult,
+    raw: ToolReturn,
     *,
-    call: ToolCall,
+    call: BoundCall,
     tool: Tool,
     artifacts: ArtifactStore | None = None,
-) -> ToolResult:
-    """占位符替换 + 模型输出字节上限。
-
-    超限且注入 ``artifacts`` 时**写时外部化**(设计 §5.7;D10):全文进
-    内容寻址 artifact,item 只留头部片段 + 指针 + digest/字节数——全文只存一份
-    (B22)。头部预算 ``min(_ARTIFACT_HEAD_BYTES, limit - 指针长度 - 1)`` 保证它
-    严格短于全文(外部化条件即全文 > limit),因此完整正文绝不会随 item 落库。
-    未注入 ``artifacts``(单测/裸管道)时保留旧字节截断语义;``put`` 抛 OSError
-    (磁盘满/权限错)同样降级为截断,并标 ``artifact_unavailable=True``。
-    """
-    result = replace(raw, tool_call_id=call.tool_call_id, tool_name=call.tool_name)
-    encoded = result.text.encode("utf-8")
+) -> Receipt:
+    """Store oversized output once and return a bounded UTF-8 preview."""
+    # Artifact references are host-issued. Runner evidence cannot mint one.
+    if any(key.startswith("artifact_") for key in raw.evidence):
+        raw = replace(raw, evidence={k: v for k, v in raw.evidence.items() if not k.startswith("artifact_")})
+    if isinstance(raw.output, Missing):
+        return Receipt.bind(call, raw)
+    encoded = (raw.output if isinstance(raw.output, str) else canonical_json(raw.output)).encode()
     limit = tool.max_model_output_bytes
     if len(encoded) <= limit:
-        return result
-    if artifacts is None:
-        return _byte_truncated(result, encoded, limit)
-
-    try:
-        digest = artifacts.put(encoded)
-    except OSError:
-        # 磁盘满/权限错:如实降级为字节截断并在 metadata 标不可用,
-        # 绝不假装"已外部化"(否则模型拿到一个打不开的指针)。
-        degraded = _byte_truncated(result, encoded, limit)
-        degraded_metadata: dict[str, JsonValue] = dict(degraded.metadata)
-        degraded_metadata["artifact_unavailable"] = True
-        return replace(degraded, metadata=degraded_metadata)
-    note = (
-        f"\n[full output stored: artifact://{digest} "
-        f"({len(encoded)} bytes); read with read_artifact]"
-    )
-    # 头部预算先扣掉指针本身,尽量守住 max_model_output_bytes;且恒 < 全文
-    # (外部化条件 len(encoded) > limit ≥ 预算),全文不会随 item 落库。
-    head_budget = min(_ARTIFACT_HEAD_BYTES, max(0, limit - len(note.encode("utf-8")) - 1))
+        return Receipt.bind(call, raw)
+    evidence = dict(raw.evidence)
+    evidence["output_bytes"] = len(encoded)
+    evidence["output_truncated"] = True
+    note = "\n[output truncated]"
+    if len(note.encode()) > limit:
+        note = "…" if limit >= 3 else "." * limit
+    head_budget = limit - len(note.encode())
+    if artifacts is not None:
+        try:
+            digest = artifacts.put(encoded)
+        except OSError:
+            evidence["artifact_unavailable"] = True
+        else:
+            evidence.update(artifact_digest=digest, artifact_bytes=len(encoded))
+            notice = artifact_notice(digest, len(encoded))
+            if len(notice.encode()) <= limit:
+                note = notice
+            head_budget = min(_ARTIFACT_HEAD_BYTES, limit - len(note.encode()))
     head = encoded[:head_budget].decode("utf-8", errors="ignore")
-    metadata: dict[str, JsonValue] = dict(result.metadata)
-    metadata["artifact_digest"] = digest
-    metadata["artifact_bytes"] = len(encoded)
-    return replace(
-        result,
-        content=(_text_block(f"{head}{note}"),),
-        truncated=True,
-        metadata=metadata,
-    )
+    return Receipt.bind(call, replace(raw, output=head + note, evidence=evidence))
 
 
-# ---------------------------------------------------------------------------
-# item 写入(append-only;返回即所写)
-# ---------------------------------------------------------------------------
+@dataclass(frozen=True, slots=True)
+class _PreparedCall:
+    """The same validated arguments and resolved effects drive approval and dispatch."""
+
+    call: BoundCall
+    tool: Tool
+    input: Mapping[str, JsonValue]
+    use: ResolvedUse
+    digest: str
 
 
-def _call_entry(
-    call: ToolCall, tool: Tool, use: ResolvedUse, args: Mapping[str, JsonValue], digest: str
-) -> ItemEntry:
+def _call_entry(prepared: _PreparedCall) -> ItemEntry:
+    call, tool, use = prepared.call, prepared.tool, prepared.use
     payload: dict[str, JsonValue] = {
-        "call_id": call.tool_call_id,
-        "tool_name": tool.definition.name,
-        "arguments": _json_field(args),
+        "declaration_seq": call.declaration_seq,
+        "call_id": call.call_id,
+        "name": tool.definition.name,
+        "input": _json_field(prepared.input),
         "effects": _effect_names(use),
         "targets": _target_dicts(use),
-        "args_digest": digest,
+        "input_hash": prepared.digest,
         "idempotent": tool.idempotent,
         "source": tool.source.value,
     }
-    if call.window_seq is not None:
-        payload["window_seq"] = call.window_seq
-    return ItemEntry(kind=ItemKind.TOOL_CALL, payload=payload)
+    return ItemEntry(kind=ItemKind.TOOL_DISPATCH, payload=payload)
 
 
 def tool_result_entry(
-    result: ToolResult, *, web_dispatch: bool = False, window_seq: int | None = None,
+    result: Receipt,
+    *,
+    declaration_seq: int,
+    web_dispatch: bool = False,
     dispatch_item_id: str | None = None,
 ) -> ItemEntry:
     payload: dict[str, JsonValue] = {
-        "call_id": result.tool_call_id,
-        "tool_name": result.tool_name,
+        "declaration_seq": declaration_seq,
+        "call_id": result.call_id,
+        "name": result.name,
         "status": result.status.value,
-        "content": _serialize_content(result),
-        "is_error": result.is_error,
-        "error_code": result.error_code,
-        "error_message": result.error_message,
-        "truncated": result.truncated,
-        "metadata": _json_field(result.metadata),
+        **result.public().value(),
     }
+    if dispatch_item_id is not None and result.evidence:
+        payload["evidence"] = result.evidence
     if web_dispatch:
         payload[WEB_DISPATCH_ACCOUNTING] = True
-    if window_seq is not None:
-        payload["window_seq"] = window_seq
     if dispatch_item_id is not None:
-        payload["dispatch_item_id"] = dispatch_item_id
+        payload["dispatch_id"] = dispatch_item_id
     return ItemEntry(kind=ItemKind.TOOL_RESULT, payload=payload)
 
 
+def _policy_snapshot(ctx: ExecCtx) -> dict[str, object]:
+    permissions = ctx.permissions
+    return {
+        "policy": permissions.policy.model_dump(mode="json"),
+        "mode": permissions.mode,
+        "ceilings": [p.model_dump(mode="json") for p in permissions.ceilings],
+        "session": [r.model_dump(mode="json") for r in permissions.session_rules],
+        "once": [r.model_dump(mode="json") for r in permissions.once_rules],
+        "always": [r.model_dump(mode="json") for r in permissions.always_rules],
+        "external_read_dirs": permissions.external_read_dirs,
+        "desktop_approval": permissions.desktop_approval,
+    }
+
+
 def _append_result_item(
-    ctx: ExecCtx, result: ToolResult, *, window_seq: int | None = None, dispatch_item_id: str | None = None,
+    ctx: ExecCtx,
+    result: Receipt,
+    *,
+    declaration_seq: int,
+    dispatch_item_id: str | None = None,
+    access: ResolvedUse | None = None,
+    approval_seq: int | None = None,
+    instruction_scopes: tuple[str, ...] | None = None,
 ) -> None:
     entry = tool_result_entry(
-        result, web_dispatch=ctx.budget is not None and result.tool_name in WEB_TOOL_NAMES,
-        window_seq=window_seq, dispatch_item_id=dispatch_item_id,
+        result,
+        web_dispatch=ctx.budget is not None and result.name in WEB_TOOL_NAMES,
+        declaration_seq=declaration_seq,
+        dispatch_item_id=dispatch_item_id,
     )
-    ctx.store.append_items(ctx.thread_id, ctx.turn_id, [entry])
+
+    def commit(conn: Connection) -> None:
+        fields: dict[str, JsonValue] = {}
+        if result.status == ResultStatus.DENIED:
+            fields["permission"] = {
+                "decision": "deny",
+                "policy_version": snapshot(conn, _policy_snapshot(ctx)),
+                "reason": result.error.message if result.error else "Permission denied",
+                **({"approval_seq": approval_seq} if approval_seq is not None else {}),
+            }
+            if access is not None:
+                fields["access"] = {"effects": _effect_names(access), "targets": _target_dicts(access)}
+        if instruction_scopes is not None:
+            fields["instruction_scopes"] = instruction_scopes
+        receipt = replace(entry, payload={**entry.payload, **fields})
+        (written,) = append_items_tx(conn, ctx.thread_id, ctx.turn_id, [receipt])
+        window = read_declared_call_tx(conn, ctx.turn_id, result.call_id, declaration_seq)
+        if window is None or window.result_seq != written.seq:
+            raise ValueError("result does not close the active tool dispatch")
+
+    ctx.store.transact(commit)
 
 
-# ---------------------------------------------------------------------------
-# hook 两执行点(设计 §5.14;3B 笔记 §4)
-#
-# 结算归位:core 写 started/settled item、协议层 fold 投影、adapters 只 spawn
-# 进程。幂等身份 = ``hook_invocation_id(turn_id, event, name, digest)``:
-# 审批重入时已 settled 的调用直接复用结论,**不重复 spawn**。
-# ---------------------------------------------------------------------------
-
-# PostToolUse 只观察:多个 hook 时在 metadata 里保留最严重的那条摘要。
+# Each hook has a durable invocation ID. Approval retries reuse settled hooks.
+# Keep the most severe post-hook observation without rewriting the tool outcome.
 _POST_SEVERITY: dict[str, int] = {
     "allowed": 0,
     "observed": 1,
@@ -375,27 +344,24 @@ def _matching_hook_specs(
 
 def _hook_request(
     ctx: ExecCtx,
-    call: ToolCall,
+    call: BoundCall,
     tool_name: str,
     use: ResolvedUse,
     args: Mapping[str, JsonValue],
     invocation_id: str,
     event: HookEvent,
 ) -> dict[str, JsonValue]:
-    """HookRequest 的 JSON 兼容形状。
-
-    R-T5-1:PostToolUse 有意**不含** ``source_item_id``——结果 item 在此刻尚未
-    提交,旧实现的"源 item"在 praxis 结算序里不存在;T21 对照表钉住该差异。
-    """
+    """PostToolUse observes the result before the final receipt has an item ID."""
     return {
         "event": event,
         "invocation_id": invocation_id,
         "thread_id": ctx.thread_id,
         "turn_id": ctx.turn_id,
         "workspace": str(ctx.workspace.expanduser().resolve()),
-        "tool_call_id": call.tool_call_id,
-        "tool_name": tool_name,
-        "arguments": _json_field(args),
+        "declaration_seq": call.declaration_seq,
+        "call_id": call.call_id,
+        "name": tool_name,
+        "input": _json_field(args),
         "effects": _effect_names(use),
         "input_revision": ctx.policy_revision,
     }
@@ -489,19 +455,11 @@ async def settle_hook(
 
 
 async def _pre_hook_decisions(
-    ctx: ExecCtx,
-    hooks: HookSetup,
-    call: ToolCall,
-    tool: Tool,
-    use: ResolvedUse,
-    args: Mapping[str, JsonValue],
-    digest: str,
+    ctx: ExecCtx, hooks: HookSetup, prepared: _PreparedCall,
 ) -> tuple[HookDecision, ...]:
-    """PreToolUse 裁决映射:非 allowed 一律 deny;allowed 结构上无裁决。
-
-    allow 不进入 ``PermissionContext.hook_decisions``——没有任何"hook 放行"
-    可以豁免规则/bypass/地板/沙箱;hook 只能收紧。
-    """
+    """Pre-hooks can narrow permission. An allowed hook never grants permission."""
+    call, tool, use = prepared.call, prepared.tool, prepared.use
+    args, digest = prepared.input, prepared.digest
     decisions: list[HookDecision] = []
     for spec in _matching_hook_specs(hooks, "PreToolUse", tool.definition.name, use.effects):
         invocation_id = hook_invocation_id(ctx.turn_id, "PreToolUse", spec.name, digest)
@@ -523,14 +481,12 @@ async def _pre_hook_decisions(
 async def _apply_post_hooks(
     ctx: ExecCtx,
     hooks: HookSetup,
-    call: ToolCall,
-    tool: Tool,
-    use: ResolvedUse,
-    args: Mapping[str, JsonValue],
-    digest: str,
-    raw: ToolResult,
-) -> ToolResult:
-    """PostToolUse 只观察:结论进 metadata,绝不改 status/content,绝不阻断。"""
+    prepared: _PreparedCall,
+    raw: ToolReturn,
+) -> ToolReturn:
+    """Post-hooks only contribute metadata to the raw receipt."""
+    call, tool, use = prepared.call, prepared.tool, prepared.use
+    args, digest = prepared.input, prepared.digest
     summary: HookOutcome | None = None
     for spec in _matching_hook_specs(hooks, "PostToolUse", tool.definition.name, use.effects):
         invocation_id = hook_invocation_id(ctx.turn_id, "PostToolUse", spec.name, digest)
@@ -542,77 +498,40 @@ async def _apply_post_hooks(
             summary = outcome
     if summary is None:
         return raw
-    metadata: dict[str, JsonValue] = dict(raw.metadata)
+    metadata: dict[str, JsonValue] = dict(raw.evidence)
     metadata["post_tool_hook"] = {
         "status": summary.status,
         "feedback": _bounded(summary.feedback),
     }
-    return replace(raw, metadata=metadata)
-
-
-# ---------------------------------------------------------------------------
-# 审批重入(摘要绑定)
-# ---------------------------------------------------------------------------
+    return replace(raw, evidence=metadata)
 
 
 def _decision_reason(item: Item) -> str:
     reason = item.payload.get("reason")
     if isinstance(reason, str) and reason:
         return reason
-    return f"approval_decision {item.payload.get('verdict')} bound to args digest"
+    return f"approval_decision {item.payload.get('decision')} bound to args digest"
 
 
-def _bound_decision_valid(bound: Item, digest: str, policy_revision: str, window_seq: int | None) -> bool:
-    """R5(b) + Task 14:digest / 批准时刻 policy_revision / 声明窗口三维绑定,缺一不可。
-
-    revision 从 approval_decision item 读取(Session 落笔时 stamp);legacy item
-    缺 revision → None != 当前 revision → 作废(fail-closed,重新 ask)。
-    window_seq 同理:缺键 = 无效(即使调用处于 None 域),等值才放行。
-    """
+def _bound_decision_valid(bound: Item, digest: str, policy_revision: str, declaration_seq: int) -> bool:
+    """Require the original argument digest, policy revision and declaration window, including on replay."""
     return (
-        bound.payload.get("args_digest") == digest
+        bound.payload.get("input_hash") == digest
         and bound.payload.get("policy_revision") == policy_revision
-        and "window_seq" in bound.payload
-        and bound.payload["window_seq"] == window_seq
+        and "declaration_seq" in bound.payload
+        and bound.payload["declaration_seq"] == declaration_seq
     )
-
-
-def _execution_floor_reason(use: ResolvedUse) -> str:
-    """R5(c) 执行时地板守卫:allow 之后、tool_call/dispatch 之前的最后一道地板。
-
-    与 decide 第 4 步同一调用模式(protocol/floor.py 单一数据源,双候选):
-    词法(floor_reason 内部 expanduser+abspath)与真实(non-strict resolve())
-    任一命中即拒——symlink 不转移地板豁免。write 旗标 = WRITE_WORKSPACE 或
-    DESTRUCTIVE ∈ effects。ask 规则 + 地板目标 → 批准 → 此处仍 deny:
-    地板在任何入口都不可批准。"" = 全部通过。
-    """
-    write = ToolEffect.WRITE_WORKSPACE in use.effects or ToolEffect.DESTRUCTIVE in use.effects
-    private_paths = host_private_paths()
-    for target in use.targets:
-        for value in target.policy_paths():
-            candidates = [Path(value)]
-            try:
-                candidates.append(Path(value).expanduser().resolve())
-            except (OSError, RuntimeError, ValueError):
-                pass  # The lexical path still needs to be checked.
-            for candidate in candidates:
-                reason = floor_reason(candidate, write=write, private_paths=private_paths)
-                if reason:
-                    return reason
-    return ""
 
 
 def _pause_for_approval(
     ctx: ExecCtx,
-    call: ToolCall,
-    tool: Tool,
-    use: ResolvedUse,
-    args: Mapping[str, JsonValue],
-    digest: str,
+    prepared: _PreparedCall,
     *,
     decision: Decision,
     invalidated: bool = False,
-) -> ToolResult:
+) -> Receipt:
+    call, tool, use = prepared.call, prepared.tool, prepared.use
+    args, digest = prepared.input, prepared.digest
     reviewable = decision.reviewable and (
         bool(use.network_domains) or (
             tool.definition.name in WEB_TOOL_NAMES and ToolEffect.NETWORK in use.effects
@@ -635,17 +554,21 @@ def _pause_for_approval(
             ):
                 return item.seq
         payload: dict[str, JsonValue] = {
-            "call_id": call.tool_call_id,
-            "tool_name": tool.definition.name,
-            "arguments": _json_field(args),
+            "call_id": call.call_id,
+            "name": tool.definition.name,
+            "input": _json_field(args),
             "effects": _effect_names(use),
             "targets": targets,
-            "args_digest": digest,
+            "input_hash": digest,
             "policy_revision": ctx.policy_revision,
-            "permission_reason": decision.reason,
+            "permission": {
+                "decision": "ask",
+                "reason": decision.reason or "Approval required",
+                "policy_version": snapshot(conn, _policy_snapshot(ctx)),
+            },
             "reviewable": reviewable,
             APPROVAL_MODE_KEY: ctx.permissions.mode,
-            "window_seq": call.window_seq,
+            "declaration_seq": call.declaration_seq,
         }
         if invalidated:
             payload["reason"] = "stale_revision"
@@ -665,42 +588,28 @@ def _pause_for_approval(
     ctx.bus.emit(
         ApprovalRequested(
             turn_id=ctx.turn_id,
-            call_id=call.tool_call_id,
+            call_id=call.call_id,
             tool_name=tool.definition.name,
             args_digest=digest,
         )
     )
-    return ToolResult(
-        tool_call_id=call.tool_call_id,
-        tool_name=tool.definition.name,
-        status=ResultStatus.PAUSED,
-    )
+    return Receipt(call.call_id, call.name, ResultStatus.PAUSED)
 
 
-# ---------------------------------------------------------------------------
-# cancel 检查点(T4:dispatch 前;幂等重入安全)
-# ---------------------------------------------------------------------------
-
-
-def _tool_state(ctx: ExecCtx, call: ToolCall) -> ToolState:
+def _tool_state(ctx: ExecCtx, call: BoundCall) -> ToolState:
     return ctx.store.snapshot(lambda conn: tool_state_tx(conn, ctx.turn_id, ctx.thread_id, call))
 
 
-def _cancel_refusal(ctx: ExecCtx, state: ToolState, call: ToolCall) -> ToolResult | None:
+def _cancel_refusal(ctx: ExecCtx, state: ToolState, call: BoundCall) -> Receipt | None:
     return _cancelled_call(state, call)
 
 
-def _cancelled_call(state: ToolState, call: ToolCall) -> ToolResult | None:
+def _cancelled_call(state: ToolState, call: BoundCall) -> Receipt | None:
     declaration = state.declaration
     if declaration is None or declaration.window_seq >= state.cancel_seq:
         return None
     status, text = settlement_outcome(declaration.dispatch_item_id is not None, text_for="cancelled")
-    return ToolResult(
-        tool_call_id=call.tool_call_id,
-        tool_name=call.tool_name,
-        content=(_text_block(text),),
-        status=status,
-    )
+    return _error_result(call, status=status, error_code=status.value, message=text)
 
 
 @dataclass(frozen=True)
@@ -714,52 +623,55 @@ class _ToolAwaitingReconciliationError(RuntimeError):
     """Dispatch was deferred while a preceding outcome is unresolved."""
 
 
-def _supports_shared_execution(ctx: ExecCtx, tool: Tool, use: ResolvedUse) -> bool:
+def _has_execution_hooks(ctx: ExecCtx, prepared: _PreparedCall) -> bool:
+    if ctx.hooks is None:
+        return False
+    name, effects = prepared.call.name, prepared.use.effects
+    return bool(
+        _matching_hook_specs(ctx.hooks, "PreToolUse", name, effects)
+        or _matching_hook_specs(ctx.hooks, "PostToolUse", name, effects)
+    )
+
+
+def _supports_shared_execution(ctx: ExecCtx, prepared: _PreparedCall) -> bool:
+    tool, use = prepared.tool, prepared.use
     if not tool.concurrency_safe or not use.effects <= _SHARED_EFFECTS:
         return False
     if tool.cancellation_mode is CancellationMode.REMOTE_BEST_EFFORT:
         return False
     if ToolEffect.EXECUTE_PROCESS in use.effects and not use.process_read_only:
         return False
-    return ctx.hooks is None or not (
-        _matching_hook_specs(ctx.hooks, "PreToolUse", tool.definition.name, use.effects)
-        or _matching_hook_specs(ctx.hooks, "PostToolUse", tool.definition.name, use.effects)
-    )
+    return not _has_execution_hooks(ctx, prepared)
 
 
-def reconciliation_safe(call: ToolCall, ctx: ExecCtx) -> bool:
+def _reconciliation_safe(ctx: ExecCtx, prepared: _PreparedCall) -> bool:
     """Only replay declared local reads while a prior outcome is unresolved."""
-    tool = ctx.tools.get(call.tool_name)
-    if tool is None or not tool.idempotent:
-        return False
-    try:
-        use = tool.resolve_use(tool.validate_input(call.arguments))
-    except (ToolValidationError, ValueError, OSError, TypeError):
-        return False
-    return use.effects <= {ToolEffect.READ_WORKSPACE} and (
-        ctx.hooks is None or not (
-            _matching_hook_specs(ctx.hooks, "PreToolUse", call.tool_name, use.effects)
-            or _matching_hook_specs(ctx.hooks, "PostToolUse", call.tool_name, use.effects)
-        )
+    return (
+        prepared.tool.idempotent
+        and prepared.use.effects <= {ToolEffect.READ_WORKSPACE}
+        and not _has_execution_hooks(ctx, prepared)
     )
 
 
 async def execute_batch(
-    calls: Iterable[ToolCall], ctx: ExecCtx, *, verify_authority: Callable[[], None],
+    calls: Iterable[BoundCall],
+    ctx: ExecCtx,
+    *,
+    verify_authority: Callable[[], None],
     reconciliation_pending: bool = False,
-) -> list[ToolResult]:
+) -> list[Receipt]:
     """Admit in declaration order, keeping an exclusive barrier between shared groups."""
-    tasks: list[asyncio.Task[ToolResult | None]] = []
-    running: set[asyncio.Task[ToolResult | None]] = set()
+    tasks: list[asyncio.Task[Receipt | None]] = []
+    running: set[asyncio.Task[Receipt | None]] = set()
 
-    def observe(task: asyncio.Task[ToolResult | None]) -> ToolResult | None:
+    def observe(task: asyncio.Task[Receipt | None]) -> Receipt | None:
         nonlocal reconciliation_pending
         result = task.result()
         if result is not None and result.status is ResultStatus.OUTCOME_UNKNOWN:
             reconciliation_pending = True
         return result
 
-    async def execute_one(call: ToolCall, admission: _BatchAdmission) -> ToolResult | None:
+    async def execute_one(call: BoundCall, admission: _BatchAdmission) -> Receipt | None:
         try:
             return await execute(call, ctx, admission=admission)
         except _ToolAwaitingReconciliationError:
@@ -792,8 +704,6 @@ async def execute_batch(
 
     try:
         for call in calls:
-            if reconciliation_pending and not reconciliation_safe(call, ctx):
-                continue
             if monitor is None:
                 monitor = asyncio.create_task(watch_cancel())
             if len(running) == _MAX_SHARED_TOOL_CALLS:
@@ -832,108 +742,170 @@ async def execute_batch(
 
 
 def _request_changed(
-    ctx: ExecCtx, call: ToolCall, tool: Tool, use: ResolvedUse,
-) -> ToolResult | None:
-    basis = call.request_basis
+    ctx: ExecCtx,
+    call: BoundCall,
+    tool: Tool,
+    use: ResolvedUse,
+) -> Receipt | None:
+    basis = call.request
     if basis is None:
         return None
     scopes = instruction_scopes(ctx.workspace, use)
     _, current = project_instructions(ctx.workspace, ctx.tools.get("read"), ctx.permissions, scopes)
-    published = basis.get("instructions")
+    published = basis.get("instruction_versions")
     seen = basis.get("through_seq")
-    if (same_tool(basis, tool) and isinstance(published, Mapping)
-            and {key: value for key, value in published.items() if key in scopes} == current
-            and type(seen) is int and not ctx.store.snapshot(
-                lambda conn: has_approval_steering_tx(conn, ctx.thread_id, ctx.turn_id, seen),
-            )):
+    if (
+        matches_published_revision(basis, tool)
+        and isinstance(published, Mapping)
+        and {key: value for key, value in published.items() if key in scopes} == current
+        and type(seen) is int
+        and not ctx.store.snapshot(
+            lambda conn: has_approval_steering_tx(conn, ctx.thread_id, ctx.turn_id, seen),
+        )
+    ):
         return None
     status, _ = settlement_outcome(call.retry_of is not None, text_for="interrupted")
-    result = ToolResult(
-        call.tool_call_id, call.tool_name,
-        (_text_block("Request changed. Review current instructions, input and tool definitions before retrying."),),
-        status=status, metadata={"reason": "request_changed", "instruction_scopes": tuple(current)},
+    result = _error_result(
+        call,
+        status=status,
+        error_code="request_changed",
+        message="Request changed. Review current instructions, input and tool definitions before retrying.",
     )
     _append_result_item(
-        ctx, result, window_seq=call.window_seq,
+        ctx,
+        result,
+        declaration_seq=call.declaration_seq,
         dispatch_item_id=call.retry_of.item_id if call.retry_of else None,
+        instruction_scopes=tuple(current),
     )
     return result
 
 
-async def execute(
-    call: ToolCall, ctx: ExecCtx, *, admission: _BatchAdmission | None = None,
-) -> ToolResult:
-    """Return a ToolResult, or propagate revoked turn authority before dispatch."""
-    tool = ctx.tools.get(call.tool_name)
+def _prepare_call(call: BoundCall, ctx: ExecCtx) -> _PreparedCall | Receipt:
+    """Reject absent or hidden tools before entering extension validation."""
+    tool = ctx.tools.get(call.name)
     if tool is None:
-        result = _error_result(
-            call, status=ResultStatus.ERROR, error_code="unknown_tool",
-            message=f"unknown tool: {call.tool_name}",
+        return _error_result(
+            call,
+            status=ResultStatus.ERROR,
+            error_code="unknown_tool",
+            message=f"unknown tool: {call.name}",
         )
-        _append_result_item(ctx, result, window_seq=call.window_seq)
-        return result
-
-    if call.request_basis is not None and call.tool_name in ctx.deferred:
-        published = call.request_basis.get("published")
-        if isinstance(published, Mapping) and call.tool_name not in published:
-            result = _error_result(
-                call, status=ResultStatus.ERROR, error_code="tool_not_loaded",
-                message="Use discover_tools and wait for the definition in the next request before calling this tool.",
+    if call.request is not None:
+        published = call.request.get("tool_versions")
+        if not isinstance(published, Mapping) or call.name not in published:
+            if denied := permission.tool_denial(tool, ctx.permissions):
+                return _error_result(
+                    call, status=ResultStatus.DENIED, error_code="permission_denied", message=denied.reason,
+                )
+            status, _ = settlement_outcome(False, text_for="failed")
+            return _error_result(
+                call,
+                status=status,
+                error_code="tool_not_loaded",
+                message=(
+                    "Use discover_tools and wait for the next request to publish the definition."
+                    if call.name in ctx.discoverable_names else "This tool was not published in this request."
+                ),
             )
-            _append_result_item(ctx, result, window_seq=call.window_seq)
-            return result
-
     try:
-        args = tool.validate_input(call.arguments)
-        use = tool.resolve_use(args)
+        arguments = tool.validate_input(call.input)
+        use = tool.resolve_use(arguments)
+        if not use.effects <= tool.static_effects:
+            raise ValueError("resolved effects exceed tool registration")
+        if ctx.parent_dispatch is not None and (
+            use.effects != {ToolEffect.READ_WORKSPACE}
+            or not use.targets
+            or any(
+                target.kind != "path" or any(not Path(p).is_relative_to(ctx.workspace) for p in target.policy_paths())
+                for target in use.targets
+            )
+        ):
+            return _error_result(
+                call,
+                status=ResultStatus.DENIED,
+                error_code="permission_denied",
+                message="Program calls may only read authorized workspace targets.",
+            )
     except (ToolValidationError, ValueError, OSError, TypeError) as exc:
-        # resolve_use 的越界围栏(checked_path)同样归入 invalid_input:
-        # 未形成 use 就不存在"已决策未执行"的中间态,直接落 result。
-        # checked_path 对嵌入 NUL / ENAMETOOLONG 等畸形路径抛的是 ValueError/OSError;
-        # 这里统一收口,否则单个畸形参数就能炸穿 turn(B10 家族)。
-        # 非校验异常带类型名前缀:工具实现里的编码 bug 不伪装成用户输入错误。
+        # Target resolution can reject malformed paths before an effect is known.
         message = (
             f"{exc.path}: {exc.message}"
             if isinstance(exc, ToolValidationError)
             else f"{type(exc).__name__}: {_bounded(str(exc))}"
         )
-        result = _error_result(
-            call, status=ResultStatus.ERROR, error_code="invalid_input",
-            message=message,
-        )
-        _append_result_item(ctx, result, window_seq=call.window_seq)
-        return result
+        return _error_result(call, status=ResultStatus.ERROR, error_code="invalid_input", message=message)
+    return _PreparedCall(call, tool, arguments, use, args_digest(arguments))
 
-    shared = admission if admission is not None and _supports_shared_execution(ctx, tool, use) else None
+
+def _bind_declaration(ctx: ExecCtx, call: BoundCall) -> BoundCall:
+    """Only the committed declaration determines input, version grants and origin."""
+
+    def read(conn: Connection) -> Item:
+        window = read_declared_call_tx(conn, ctx.turn_id, call.call_id, call.declaration_seq, open_only=True)
+        if window is None or window.dispatch_item_id != (call.retry_of.item_id if call.retry_of else None):
+            raise ValueError("no matching open declaration for dispatch")
+        items = read_items_at_sequences_tx(conn, ctx.thread_id, (call.declaration_seq,))
+        if not items or items[0].kind not in DECLARATIONS or items[0].turn_id != ctx.turn_id:
+            raise ValueError("missing tool declaration")
+        return items[0]
+
+    origin = ctx.store.snapshot(read)
+    payload = origin.payload
+    if (origin.kind == ItemKind.PROGRAM_REQUEST) != (ctx.parent_dispatch is not None) or (
+        payload.get("parent_dispatch_id") != ctx.parent_dispatch
+    ):
+        raise ValueError("tool declaration belongs to a different program")
+    basis = payload.get("request")
+    blocks = payload.get("tool_calls")
+    if not isinstance(basis, Mapping) or not isinstance(blocks, tuple):
+        raise ValueError("invalid tool declaration")
+    matches = [b for b in blocks if isinstance(b, Mapping) and b.get("call_id") == call.call_id]
+    if len(matches) != 1 or canonical_json(matches[0]) != canonical_json(call.block()):
+        raise ValueError("tool invocation does not match its declaration")
+    return replace(call, request=basis)
+
+
+async def execute(
+    call: BoundCall,
+    ctx: ExecCtx,
+    *,
+    admission: _BatchAdmission | None = None,
+) -> Receipt:
+    """Prepare once, then authorize after the relevant shared or exclusive barrier."""
+    call = _bind_declaration(ctx, call)
+    prepared = _prepare_call(call, ctx)
+    if isinstance(prepared, Receipt):
+        if admission is not None and admission.reconciliation_pending():
+            raise _ToolAwaitingReconciliationError
+        return _settle_refusal(ctx, call, prepared)
+
+    shared = admission if admission is not None and _supports_shared_execution(ctx, prepared) else None
     if admission is not None:
         if shared is None:
             await admission.wait_for_earlier()
-        if admission.reconciliation_pending() and not reconciliation_safe(call, ctx):
+        if admission.reconciliation_pending() and not _reconciliation_safe(ctx, prepared):
             raise _ToolAwaitingReconciliationError
 
-    digest = args_digest(args)
+    tool, use = prepared.tool, prepared.use
     state = _tool_state(ctx, call)
 
-    # T4 cancel 检查点:先于 hook/decide/审批——取消中的 turn 不再启动新执行,
-    # 也不写 approval_request/tool_call(收敛与清算归 turn 循环步边界)。
     refusal = _cancel_refusal(ctx, state, call)
     if refusal is not None:
         return refusal
 
-    # 步序 2 的 hook 扩展:PreToolUse 在唯一 decide 之前结算;allow 不产生裁决,
-    # 因此规则/bypass/地板/沙箱对该调用仍然完全有效(allow 丝毫不豁免)。
     try:
         ctx = _refresh_permissions(ctx)
     except (OSError, ValueError) as exc:
         return _record_error(ctx, call, "permission_denied", str(exc), status=ResultStatus.DENIED)
-    if call.request_basis and permission.tool_visible(tool, ctx.permissions):
+    if call.request and permission.tool_visible(tool, ctx.permissions):
         if stale := _request_changed(ctx, call, tool, use):
             return stale
     bound, invalidation = _approval_state(ctx, call, tool, use, state)
     decisions: tuple[HookDecision, ...] | None = None
     if ctx.hooks is not None and invalidation is None:
-        decisions = await _pre_hook_decisions(ctx, ctx.hooks, call, tool, use, args, digest)
-    decision = _dispatch_decision(ctx, call, tool, use, digest, bound, invalidation, decisions)
+        decisions = await _pre_hook_decisions(ctx, ctx.hooks, prepared)
+    decision = _dispatch_decision(ctx, prepared, bound, invalidation, decisions)
     if not decision.is_allow:
         if decision.is_ask and shared is not None:
             await shared.wait_for_earlier()
@@ -941,11 +913,20 @@ async def execute(
             refusal = _cancel_refusal(ctx, state, call)
             if refusal is not None:
                 return refusal
-        return _record_refusal(ctx, call, tool, use, args, digest, decision, invalidation is not None)
+        return _record_refusal(ctx, prepared, decision, invalidation is not None)
 
-    if not _workspace_writer(ctx, use):
-        return await _dispatch(ctx, call, tool, use, args, digest, state, admission=shared)
+    if not tool.program_versions and _workspace_writer(ctx, use):
+        return await _execute_write(ctx, prepared, decisions)
+    return await _dispatch(ctx, prepared, state, reason=decision.reason, admission=shared)
 
+
+async def _execute_write(
+    ctx: ExecCtx,
+    prepared: _PreparedCall,
+    decisions: tuple[HookDecision, ...] | None,
+) -> Receipt:
+    """Acquire exclusive ownership before rechecking mutable targets and capturing the checkpoint."""
+    call = prepared.call
     try:
         with WorkspaceWriteLock(ctx.workspace) as lock:
             while not lock.try_acquire():
@@ -963,14 +944,19 @@ async def execute(
                 if not reconciled:
                     raise OSError("could not confirm a prior workspace command has stopped")
 
-            ctx, state, refusal = _check_owned_write(ctx, call, tool, use, args, digest, decisions)
+            ctx, state, refusal = _check_owned_write(ctx, prepared, decisions)
             if refusal is not None:
                 return refusal
             checkpoint: WorkspaceCheckpoint | None = None
             if ctx.checkpoints is not None:
-                capture = asyncio.create_task(asyncio.to_thread(
-                    ctx.checkpoints.snapshot, lock.fd, trigger="pre_write", origin_id=uuid4().hex,
-                ))
+                capture = asyncio.create_task(
+                    asyncio.to_thread(
+                        ctx.checkpoints.snapshot,
+                        lock.fd,
+                        trigger="pre_write",
+                        origin_id=uuid4().hex,
+                    )
+                )
                 try:
                     checkpoint = await asyncio.shield(capture)
                 except asyncio.CancelledError:
@@ -980,18 +966,27 @@ async def execute(
                 except (CheckpointError, OSError) as exc:
                     return _record_error(ctx, call, "checkpoint_unavailable", str(exc))
                 # Policy and targets can change during the asynchronous Git capture.
-                ctx, state, refusal = _check_owned_write(ctx, call, tool, use, args, digest, decisions)
+                ctx, state, refusal = _check_owned_write(ctx, prepared, decisions)
                 if refusal is not None:
                     return refusal
-            return await _dispatch(ctx, call, tool, use, args, digest, state, write_fd=lock.fd, checkpoint=checkpoint)
+            return await _dispatch(
+                ctx,
+                prepared,
+                state,
+                reason="Write permission rechecked under workspace lock",
+                write_fd=lock.fd,
+                checkpoint=checkpoint,
+            )
     except OSError as exc:
         return _record_error(ctx, call, "workspace_write_unavailable", str(exc))
 
 
 def _check_owned_write(
-    ctx: ExecCtx, call: ToolCall, tool: Tool, use: ResolvedUse, args: Mapping[str, JsonValue],
-    digest: str, decisions: tuple[HookDecision, ...] | None,
-) -> tuple[ExecCtx, ToolState, ToolResult | None]:
+    ctx: ExecCtx,
+    prepared: _PreparedCall,
+    decisions: tuple[HookDecision, ...] | None,
+) -> tuple[ExecCtx, ToolState, Receipt | None]:
+    call, tool, use = prepared.call, prepared.tool, prepared.use
     state = _tool_state(ctx, call)
     refusal = _cancel_refusal(ctx, state, call)
     if refusal is not None:
@@ -1001,18 +996,33 @@ def _check_owned_write(
     except (OSError, ValueError) as exc:
         return ctx, state, _record_error(ctx, call, "permission_denied", str(exc), status=ResultStatus.DENIED)
     try:
-        fresh_use = tool.resolve_use(args)
+        fresh_use = tool.resolve_use(prepared.input)
     except (ToolValidationError, ValueError, OSError, TypeError, RuntimeError) as exc:
         return ctx, state, _record_error(ctx, call, "invalid_input", str(exc))
     if fresh_use != use:
-        return ctx, state, _record_error(
-            ctx, call, "permission_denied", "write target changed before dispatch", status=ResultStatus.DENIED,
+        return (
+            ctx,
+            state,
+            _record_error(
+                ctx,
+                call,
+                "permission_denied",
+                "write target changed before dispatch",
+                status=ResultStatus.DENIED,
+            ),
         )
     bound, invalidation = _approval_state(ctx, call, tool, use, state)
-    decision = _dispatch_decision(ctx, call, tool, use, digest, bound, invalidation, decisions)
+    decision = _dispatch_decision(ctx, prepared, bound, invalidation, decisions)
     if not decision.is_allow:
-        return ctx, state, _record_refusal(
-            ctx, call, tool, use, args, digest, decision, invalidation is not None,
+        return (
+            ctx,
+            state,
+            _record_refusal(
+                ctx,
+                prepared,
+                decision,
+                invalidation is not None,
+            ),
         )
     return ctx, state, None
 
@@ -1045,14 +1055,16 @@ def _workspace_writer(ctx: ExecCtx, use: ResolvedUse) -> bool:
 
 
 def _approval_state(
-    ctx: ExecCtx, call: ToolCall, tool: Tool, use: ResolvedUse, state: ToolState,
+    ctx: ExecCtx,
+    call: BoundCall,
+    tool: Tool,
+    use: ResolvedUse,
+    state: ToolState,
 ) -> tuple[Item | None, str | None]:
     bound = state.approval
     if bound is not None and bound.payload.get("tool_binding") != tool.approval_binding:
         return bound, "approval invalidated by a tool revision"
-    if state.approval_stale or (
-        bound is not None and bound.payload.get("policy_revision") != ctx.policy_revision
-    ):
+    if state.approval_stale or (bound is not None and bound.payload.get("policy_revision") != ctx.policy_revision):
         return bound, "approval invalidated by a policy revision"
     web = tool.definition.name in WEB_TOOL_NAMES and ToolEffect.NETWORK in use.effects
     automatic = bound is not None and bound.payload.get("source") == "model"
@@ -1062,15 +1074,16 @@ def _approval_state(
             lambda conn: has_approval_steering_tx(conn, ctx.thread_id, ctx.turn_id, cursor)
         ):
             return bound, "approval invalidated because user instructions changed"
-    if bound is not None and (automatic or use.network_domains or (
-        bound.payload.get("verdict") == "allow" and (web or _potential_writer(ctx, use))
-    )):
+    if bound is not None:
         request = state.approval_request
         if request is None or request.kind != ItemKind.APPROVAL_REQUEST:
-            if web or automatic or use.network_domains:
-                return bound, "approval invalidated because the bound request is missing"
-        elif request.payload.get("targets") != _target_dicts(use) or (
-            automatic and request.payload.get("effects") != _effect_names(use)
+            return bound, "approval invalidated because the bound request is missing"
+        if (
+            request.payload.get("targets") != _target_dicts(use)
+            or request.payload.get("effects") != _effect_names(use)
+            or request.payload.get("name") != call.name
+            or request.payload.get("declaration_seq") != call.declaration_seq
+            or request.payload.get("call_id") != call.call_id
         ):
             target_type = "network" if web or use.network_domains else "tool"
             return bound, f"approval invalidated because the {target_type} target changed"
@@ -1078,58 +1091,95 @@ def _approval_state(
 
 
 def _approved_web_targets(
-    ctx: ExecCtx, call: ToolCall, tool: Tool, use: ResolvedUse, digest: str, state: ToolState,
+    ctx: ExecCtx,
+    call: BoundCall,
+    tool: Tool,
+    use: ResolvedUse,
+    digest: str,
+    state: ToolState,
 ) -> frozenset[str]:
     if tool.definition.name not in WEB_TOOL_NAMES or ToolEffect.NETWORK not in use.effects:
         return frozenset()
     bound, invalidation = _approval_state(ctx, call, tool, use, state)
     if (
-        invalidation is None and bound is not None and bound.payload.get("verdict") == "allow"
-        and _bound_decision_valid(bound, digest, ctx.policy_revision, call.window_seq)
+        invalidation is None
+        and bound is not None
+        and bound.payload.get("decision") == "allow"
+        and _bound_decision_valid(bound, digest, ctx.policy_revision, call.declaration_seq)
     ):
         return frozenset(target.value for target in use.targets if target.kind == "url")
     return frozenset()
 
 
 def _dispatch_decision(
-    ctx: ExecCtx, call: ToolCall, tool: Tool, use: ResolvedUse, digest: str, bound: Item | None,
-    invalidation: str | None, decisions: tuple[HookDecision, ...] | None,
+    ctx: ExecCtx,
+    prepared: _PreparedCall,
+    bound: Item | None,
+    invalidation: str | None,
+    decisions: tuple[HookDecision, ...] | None,
 ) -> Decision:
     permissions = ctx.permissions if decisions is None else replace(ctx.permissions, hook_decisions=decisions)
-    decision = permission.decide(tool, use, permissions)
+    decision = permission.decide(prepared.tool, prepared.use, permissions)
     if decision.is_deny:
         return decision
     if invalidation is not None:
         return Decision.deny(invalidation) if ctx.permissions.mode == "never" else Decision.ask(invalidation)
-    if bound is not None and _bound_decision_valid(bound, digest, ctx.policy_revision, call.window_seq):
-        verdict = bound.payload.get("verdict")
+    if bound is not None and _bound_decision_valid(
+        bound,
+        prepared.digest,
+        ctx.policy_revision,
+        prepared.call.declaration_seq,
+    ):
+        verdict = bound.payload.get("decision")
         if bound.payload.get("source") == "model" and decision.is_ask and not decision.reviewable:
             return decision
         if verdict == "allow":
             return Decision.allow("approval_decision: args digest bound")
         if verdict == "deny":
-            return Decision.deny(_decision_reason(bound))
+            return Decision.deny(_decision_reason(bound), approval_seq=bound.seq)
     return decision
 
 
-def _record_refusal(
-    ctx: ExecCtx, call: ToolCall, tool: Tool, use: ResolvedUse, args: Mapping[str, JsonValue],
-    digest: str, decision: Decision, invalidated: bool,
-) -> ToolResult:
-    if decision.is_ask:
-        return _pause_for_approval(
-            ctx, call, tool, use, args, digest, decision=decision, invalidated=invalidated,
-        )
-    return _record_error(ctx, call, "permission_denied", decision.reason, status=ResultStatus.DENIED)
+def _record_refusal(ctx: ExecCtx, prepared: _PreparedCall, decision: Decision, invalidated: bool) -> Receipt:
+    if decision.is_ask and ctx.parent_dispatch is None:
+        return _pause_for_approval(ctx, prepared, decision=decision, invalidated=invalidated)
+    return _record_error(
+        ctx, prepared.call, "permission_denied", decision.reason, status=ResultStatus.DENIED,
+        access=prepared.use, approval_seq=decision.approval_seq,
+    )
 
 
 def _record_error(
-    ctx: ExecCtx, call: ToolCall, code: str, message: str, *, status: ResultStatus = ResultStatus.ERROR,
-) -> ToolResult:
+    ctx: ExecCtx,
+    call: BoundCall,
+    code: str,
+    message: str,
+    *,
+    status: ResultStatus = ResultStatus.ERROR,
+    access: ResolvedUse | None = None,
+    approval_seq: int | None = None,
+) -> Receipt:
     result = _error_result(call, status=status, error_code=code, message=message)
-    _append_result_item(ctx, result, window_seq=call.window_seq)
-    return result
+    return _settle_refusal(ctx, call, result, access, approval_seq=approval_seq)
 
+
+def _settle_refusal(
+    ctx: ExecCtx,
+    call: BoundCall,
+    result: Receipt,
+    access: ResolvedUse | None = None,
+    *,
+    approval_seq: int | None = None,
+) -> Receipt:
+    # Declining a retry does not settle the outcome of the original dispatch.
+    prior = call.retry_of
+    if prior is not None:
+        result = replace(result, status=ResultStatus.OUTCOME_UNKNOWN)
+    _append_result_item(
+        ctx, result, declaration_seq=call.declaration_seq, access=access, approval_seq=approval_seq,
+        dispatch_item_id=prior.item_id if prior else None,
+    )
+    return result
 
 
 class _ApprovalAuthorizationChangedError(RuntimeError):
@@ -1137,43 +1187,291 @@ class _ApprovalAuthorizationChangedError(RuntimeError):
 
 
 class _ToolDispatchCancelledError(RuntimeError):
-    def __init__(self, result: ToolResult) -> None:
+    def __init__(self, result: Receipt) -> None:
         self.result = result
 
 
-async def _dispatch(
-    ctx: ExecCtx, call: ToolCall, tool: Tool, use: ResolvedUse, args: Mapping[str, JsonValue],
-    digest: str, state: ToolState, *, write_fd: int | None = None, checkpoint: WorkspaceCheckpoint | None = None,
-    admission: _BatchAdmission | None = None,
-) -> ToolResult:
-    # R5(c):执行时地板守卫(含 bound-allow 重入)——命中即 DENIED,
-    # 不写 tool_call item、不 dispatch。
-    floor_hit = _execution_floor_reason(use)
-    if floor_hit:
-        result = _error_result(
-            call, status=ResultStatus.DENIED, error_code="permission_denied",
-            message=f"floor: {floor_hit}",
-        )
-        _append_result_item(ctx, result, window_seq=call.window_seq)
-        return result
-
-    # 沙箱编译先于 tool_call item:拒绝即结果(ERROR/sandbox_refused),未 dispatch。
-    # 只对 EXECUTE_PROCESS 编译——read/write 进程内工具不消费沙箱(R9);
-    # 不可用已在 decide 第 7 步 deny,此处 compile_sandbox=None 为单测路径。
-    spec: SandboxSpec | None = None
+def _compile_sandbox(ctx: ExecCtx, prepared: _PreparedCall) -> SandboxSpec | Receipt | None:
+    """Apply the execution floor even on resume. A refusal precedes any dispatch record."""
+    call, use = prepared.call, prepared.use
+    if denial := permission.safety_floor(prepared.tool, use, ctx.permissions):
+        return _record_error(ctx, call, "permission_denied", denial.reason, status=ResultStatus.DENIED, access=use)
+    if prepared.tool.program_versions:
+        return None  # The worker installs a stricter deny-all policy before accepting input.
     if use.network_domains and (ctx.compile_sandbox is None or ctx.finalize_sandbox is None):
         return _record_error(ctx, call, "sandbox_refused", "scoped process network requires a managed sandbox")
-    if ctx.compile_sandbox is not None and ToolEffect.EXECUTE_PROCESS in use.effects:
-        try:
-            spec = ctx.compile_sandbox(ctx.permissions, use, ctx.workspace)
-        except SandboxRefusal as exc:
-            result = _error_result(
-                call, status=ResultStatus.ERROR, error_code="sandbox_refused", message=exc.reason,
-            )
-            _append_result_item(ctx, result, window_seq=call.window_seq)
-            return result
+    if ctx.compile_sandbox is None or ToolEffect.EXECUTE_PROCESS not in use.effects:
+        return None
+    try:
+        return ctx.compile_sandbox(ctx.permissions, use, ctx.workspace)
+    except SandboxRefusal as exc:
+        return _record_error(ctx, call, "sandbox_refused", exc.reason)
 
-    finalize_failure: str | None = None
+
+def _dispatch_entry(
+    ctx: ExecCtx,
+    prepared: _PreparedCall,
+    state: ToolState,
+    write_fd: int | None,
+    checkpoint: WorkspaceCheckpoint | None,
+) -> ItemEntry | Receipt:
+    """Capture recovery data under the write lock, matching the original intent on retry."""
+    call, tool = prepared.call, prepared.tool
+    entry = _call_entry(prepared)
+    payload: dict[str, JsonValue] = {**entry.payload, "workspace_writable": write_fd is not None}
+    intent = None
+    if tool.program_versions:
+        payload["sandbox"] = tool.config_snapshot
+    if tool.prepare_write is not None and write_fd is not None:
+        try:
+            intent = tool.prepare_write(prepared.input, prepared.use, write_fd)
+        except (OSError, ValueError) as exc:
+            return _record_error(ctx, call, "write_conflict", str(exc))
+    prior = call.retry_of
+    if prior is not None:
+        if (
+            intent is None
+            or intent != prior.payload.get("recovery")
+            or prepared.digest != prior.payload.get("input_hash")
+            or prior.turn_id != ctx.turn_id
+            or prior.payload.get("source") != tool.source.value
+            or prior.payload.get("name") != call.name
+            or prior.payload.get("declaration_seq") != call.declaration_seq
+            or prior.payload.get("call_id") != call.call_id
+            or state.declaration is None
+            or state.declaration.dispatch_item_id != prior.item_id
+        ):
+            result = _error_result(
+                call,
+                status=ResultStatus.OUTCOME_UNKNOWN,
+                error_code="write_conflict",
+                message="original write conditions changed, verify the current file before continuing",
+            )
+            _append_result_item(ctx, result, declaration_seq=call.declaration_seq, dispatch_item_id=prior.item_id)
+            return result
+        payload["retry_of"] = prior.item_id
+    if intent is not None:
+        payload["recovery"] = intent
+    if checkpoint is not None:
+        payload["checkpoint"] = checkpoint_payload(checkpoint)
+    return replace(entry, payload=payload)
+
+
+def _authorize_dispatch_tx(conn: Connection, ctx: ExecCtx, call: BoundCall, state: ToolState) -> None:
+    """Check the current declaration, approval and user input inside the append transaction."""
+    if ctx.authorize_dispatch is not None:
+        ctx.authorize_dispatch(conn)
+    if (
+        ctx.parent_dispatch is not None
+        and not conn.execute(
+            "SELECT 1 FROM tool_windows WHERE turn_id=? AND dispatch_item_id=? AND result_seq IS NULL",
+            (ctx.turn_id, ctx.parent_dispatch),
+        ).fetchone()
+    ):
+        raise _ApprovalAuthorizationChangedError
+    current = tool_state_tx(conn, ctx.turn_id, ctx.thread_id, call)
+    if refusal := _cancelled_call(current, call):
+        raise _ToolDispatchCancelledError(refusal)
+    if call.request is not None:
+        seen = call.request.get("through_seq")
+        if type(seen) is not int or has_approval_steering_tx(conn, ctx.thread_id, ctx.turn_id, seen):
+            raise _ApprovalAuthorizationChangedError
+    bound = state.approval
+    if (
+        current.declaration is None
+        or current.declaration.tool_name != call.name
+        or current.declaration.dispatch_item_id != (call.retry_of.item_id if call.retry_of else None)
+    ):
+        raise ValueError("no matching open declaration for dispatch")
+    if current.approval != bound or current.approval_stale != state.approval_stale:
+        raise _ApprovalAuthorizationChangedError
+    if bound is not None and bound.payload.get("source") == "model":
+        cursor = bound.payload.get("authorization_seq")
+        if type(cursor) is not int or has_approval_steering_tx(conn, ctx.thread_id, ctx.turn_id, cursor):
+            raise _ApprovalAuthorizationChangedError
+
+
+@dataclass(frozen=True, slots=True)
+class _CommittedDispatch:
+    item_id: str
+    active_skills: Mapping[str, str | None]
+    preimages: Mapping[str, tuple[str, int]] | None
+
+
+def _commit_dispatch(
+    ctx: ExecCtx,
+    prepared: _PreparedCall,
+    state: ToolState,
+    entry: ItemEntry,
+) -> _CommittedDispatch | Receipt:
+    """Read execution facts and commit the dispatch with any web budget reservation."""
+    call, tool, use = prepared.call, prepared.tool, prepared.use
+    active_skills: dict[str, str | None] = {}
+    preimages: dict[str, tuple[str, int]] | None = None
+
+    def authorize(conn: Connection) -> None:
+        nonlocal active_skills, preimages
+        _authorize_dispatch_tx(conn, ctx, call, state)
+        active_skills = read_active_skills_tx(conn, ctx.turn_id)
+        if ctx.delivery_enabled or (tool.source == "builtin" and (call.name == "read" or "recovery" in entry.payload)):
+            paths = tuple(target.value for target in use.targets if target.kind == "path")
+            preimages = read_preimages_tx(conn, ctx.turn_id, paths)
+
+    def commit(conn: Connection) -> str:
+        authorize(conn)
+        return append_items_tx(conn, ctx.thread_id, ctx.turn_id, [entry])[0].item_id
+
+    if ctx.budget is None or call.name not in WEB_TOOL_NAMES:
+        dispatch_id = ctx.store.transact(commit)
+    else:
+
+        def permitted(_current: Sequence[Item]) -> bool:
+            if refusal := _cancel_refusal(ctx, _tool_state(ctx, call), call):
+                raise _ToolDispatchCancelledError(refusal)
+            return True
+
+        admission = ctx.budget.commit_web_dispatch(
+            entry,
+            browser=ToolEffect.EXECUTE_PROCESS in use.effects or call.name in BROWSER_TOOL_NAMES,
+            permitted=permitted,
+            authorize_dispatch=authorize,
+        )
+        if not admission.allowed:
+            reason = (
+                f"this turn's {admission.dimension} budget is exhausted"
+                if admission.dimension is not None
+                else "web budget changed during admission"
+            )
+            return _record_error(ctx, call, WEB_REQUEST_BUDGET_EXCEEDED, reason)
+        if admission.dispatch_item_id is None:
+            raise RuntimeError("missing web dispatch")
+        dispatch_id = admission.dispatch_item_id
+
+    ctx.bus.emit(ToolStarted(turn_id=ctx.turn_id, call_id=call.call_id, tool_name=call.name))
+    return _CommittedDispatch(dispatch_id, active_skills, preimages)
+
+
+def _execution_context(
+    ctx: ExecCtx,
+    prepared: _PreparedCall,
+    dispatch: _CommittedDispatch,
+    entry: ItemEntry,
+    *,
+    write_fd: int | None,
+    checkpoint: WorkspaceCheckpoint | None,
+    sandbox: SandboxSpec | None,
+    handoff_sandbox: Callable[[], None],
+) -> ToolExecContext:
+    def begin_write() -> None:
+        # This commit precedes any filesystem effect of a conditional dispatch.
+        ctx.store.append_items(
+            ctx.thread_id,
+            ctx.turn_id,
+            [
+                ItemEntry(ItemKind.WRITE_STARTED, {"dispatch_id": dispatch.item_id}),
+            ],
+        )
+
+    def record_staged(version: tuple[int, ...]) -> None:
+        ctx.store.append_items(
+            ctx.thread_id,
+            ctx.turn_id,
+            [
+                ItemEntry(ItemKind.WRITE_PREPARED, {"dispatch_id": dispatch.item_id, "version": version}),
+            ],
+        )
+
+    async def program_call(name: str, arguments: Mapping[str, JsonValue]) -> Mapping[str, JsonValue]:
+        versions = prepared.tool.program_versions
+        child = ctx.tools.get(name)
+        if (
+            not versions
+            or child is None
+            or child.source != "builtin"
+            or name not in versions
+            or child.program_versions
+            or child.static_effects != frozenset({ToolEffect.READ_WORKSPACE})
+        ):
+            raise PermissionError("program grant changed")
+        child_registration = registration(child)
+        call_id = uuid4().hex
+        basis: dict[str, JsonValue] = {
+            "tool_versions": versions,
+            "instruction_versions": (prepared.call.request or {}).get("instruction_versions", {}),
+        }
+
+        def declare(conn: Connection) -> int:
+            row = conn.execute(
+                "SELECT 1 FROM tool_windows WHERE turn_id=? AND dispatch_item_id=? AND result_seq IS NULL",
+                (ctx.turn_id, dispatch.item_id),
+            ).fetchone()
+            seen = (prepared.call.request or {}).get("through_seq")
+            if (
+                not row
+                or read_tool_cancel_seq_tx(conn, ctx.turn_id)
+                or type(seen) is not int
+                or has_approval_steering_tx(conn, ctx.thread_id, ctx.turn_id, seen)
+            ):
+                raise PermissionError("program is no longer active")
+            # The child can be absent from the model catalog, including on a denial.
+            # Record its exact version atomically with the program request.
+            if snapshot(conn, child_registration) != versions[name]:
+                raise PermissionError("program grant changed")
+            through = conn.execute("SELECT max(seq) FROM items WHERE thread_id=?", (ctx.thread_id,)).fetchone()[0]
+            basis["through_seq"] = through
+            declaration = ItemEntry(
+                ItemKind.PROGRAM_REQUEST,
+                {
+                    "parent_dispatch_id": dispatch.item_id,
+                    "request": basis,
+                    "tool_calls": ({"type": "tool_call", "call_id": call_id, "name": name, "input": arguments},),
+                },
+            )
+            return append_items_tx(conn, ctx.thread_id, ctx.turn_id, [declaration])[0].seq
+
+        seq = ctx.store.transact(declare)
+        child_ctx = replace(ctx, parent_dispatch=dispatch.item_id, discoverable_names=frozenset())
+        result = await execute(BoundCall(call_id, name, arguments, seq, request=basis), child_ctx)
+        return result.public().value()
+
+    recovery = entry.payload.get("recovery")
+    intent = recovery if isinstance(recovery, Mapping) else None
+    return ToolExecContext(
+        program_call=program_call if prepared.tool.program_versions else None,
+        write_intent=intent,
+        record_staged=record_staged if intent is not None else None,
+        begin_write=begin_write if intent is not None else None,
+        sandbox=sandbox,
+        permissions=ctx.permissions,
+        active_skill_ids=frozenset(dispatch.active_skills),
+        active_skill_fingerprints=dispatch.active_skills,
+        workspace_write_fd=write_fd,
+        resolved_use=prepared.use,
+        dispatch_id=dispatch.item_id,
+        turn_id=ctx.turn_id,
+        workspace=ctx.workspace,
+        timeout_seconds=prepared.tool.timeout_seconds,
+        workspace_preimages=dispatch.preimages,
+        process_checkpoint_id=checkpoint.checkpoint_id if checkpoint is not None else None,
+        handoff_sandbox=handoff_sandbox if sandbox is not None and sandbox.backend == "seatbelt" else None,
+    )
+
+
+async def _dispatch(
+    ctx: ExecCtx,
+    prepared: _PreparedCall,
+    state: ToolState,
+    *,
+    reason: str,
+    write_fd: int | None = None,
+    checkpoint: WorkspaceCheckpoint | None = None,
+    admission: _BatchAdmission | None = None,
+) -> Receipt:
+    """Commit before starting the runner. Finalize its sandbox before recording the outcome."""
+    call, tool, use = prepared.call, prepared.tool, prepared.use
+    sandbox = _compile_sandbox(ctx, prepared)
+    if isinstance(sandbox, Receipt):
+        return sandbox
     handed_off = False
 
     def handoff_sandbox() -> None:
@@ -1181,206 +1479,102 @@ async def _dispatch(
         handed_off = True
 
     try:
-        entry = _call_entry(call, tool, use, args, digest)
-        intent = None
-        if tool.prepare_write is not None and write_fd is not None:
-            try:
-                intent = tool.prepare_write(args, use, write_fd)
-            except (OSError, ValueError) as exc:
-                return _record_error(ctx, call, "write_conflict", str(exc))
-        prior = call.retry_of
-        if prior is not None:
-            if (
-                intent is None or intent != prior.payload.get("recovery")
-                or digest != prior.payload.get("args_digest") or prior.turn_id != ctx.turn_id
-                or prior.payload.get("source") != tool.source.value
-                or prior.payload.get("tool_name") != call.tool_name
-                or prior.payload.get("window_seq") != call.window_seq
-                or prior.payload.get("call_id") != call.tool_call_id
-                or state.declaration is None or state.declaration.dispatch_item_id != prior.item_id
-            ):
-                result = _error_result(
-                    call, status=ResultStatus.OUTCOME_UNKNOWN, error_code="write_conflict",
-                    message="original write conditions changed, verify the current file before continuing",
-                )
-                _append_result_item(ctx, result, window_seq=call.window_seq, dispatch_item_id=prior.item_id)
-                return result
-            entry = replace(entry, payload={**entry.payload, "retry_of": prior.item_id})
-        if intent is not None:
-            entry = replace(entry, payload={**entry.payload, "recovery": intent})
-        entry = replace(entry, payload={**entry.payload, "workspace_writable": write_fd is not None})
-        if checkpoint is not None:
-            entry = replace(entry, payload={**entry.payload, "checkpoint": checkpoint_payload(checkpoint)})
+        entry = _dispatch_entry(ctx, prepared, state, write_fd, checkpoint)
+        if isinstance(entry, Receipt):
+            return entry
         if ctx.refresh_permissions is not None and _refresh_permissions(ctx).permissions != ctx.permissions:
             return _record_error(
-                ctx, call, "permission_denied", "permissions changed before dispatch", status=ResultStatus.DENIED,
+                ctx,
+                call,
+                "permission_denied",
+                "permissions changed before dispatch",
+                status=ResultStatus.DENIED,
             )
         # A hook, writer lease or checkpoint may have yielded since the initial check.
         if write_fd is not None or ctx.hooks is not None:
             if stale := _request_changed(ctx, call, tool, use):
                 return stale
-        active_skills: dict[str, str | None] = {}
-        preimages: dict[str, tuple[str, int]] | None = None
-        bound = state.approval
-
-        def authorize(conn: Connection) -> None:
-            nonlocal active_skills, preimages
-            if ctx.authorize_dispatch is not None:
-                ctx.authorize_dispatch(conn)
-            current = tool_state_tx(conn, ctx.turn_id, ctx.thread_id, call)
-            if refusal := _cancelled_call(current, call):
-                raise _ToolDispatchCancelledError(refusal)
-            if call.request_basis is not None:
-                seen = call.request_basis.get("through_seq")
-                if type(seen) is not int or has_approval_steering_tx(conn, ctx.thread_id, ctx.turn_id, seen):
-                    raise _ApprovalAuthorizationChangedError
-            if current.approval != bound or current.approval_stale != state.approval_stale:
-                raise _ApprovalAuthorizationChangedError
-            if bound is not None and bound.payload.get("source") == "model":
-                cursor = bound.payload.get("authorization_seq")
-                if type(cursor) is not int or has_approval_steering_tx(conn, ctx.thread_id, ctx.turn_id, cursor):
-                    raise _ApprovalAuthorizationChangedError
-            active_skills = read_active_skills_tx(conn, ctx.turn_id)
-            if ctx.delivery_enabled or (
-                tool.source == "builtin" and (tool.definition.name == "read" or intent is not None)
-            ):
-                preimages = read_preimages_tx(
-                    conn, ctx.turn_id, tuple(target.value for target in use.targets if target.kind == "path"),
-                )
-
-        dispatch_item_id: str | None = None
-        if ctx.budget is not None and tool.definition.name in WEB_TOOL_NAMES:
-            dispatch_refusal: ToolResult | None = None
-
-            def permitted(_current: Sequence[Item]) -> bool:
-                nonlocal dispatch_refusal
-                dispatch_refusal = _cancel_refusal(ctx, _tool_state(ctx, call), call)
-                return dispatch_refusal is None
-
-            web_admission = ctx.budget.commit_web_dispatch(
-                entry, browser=ToolEffect.EXECUTE_PROCESS in use.effects or call.tool_name in BROWSER_TOOL_NAMES,
-                window_seq=call.window_seq, permitted=permitted, authorize_dispatch=authorize,
-            )
-            if dispatch_refusal is not None:
-                return dispatch_refusal
-            if not web_admission.allowed:
-                result = _error_result(
-                    call, status=ResultStatus.ERROR, error_code=WEB_REQUEST_BUDGET_EXCEEDED,
-                    message=(f"this turn's {web_admission.dimension} budget is exhausted"
-                             if web_admission.dimension is not None else "web budget changed during admission"),
-                )
-                _append_result_item(ctx, result, window_seq=call.window_seq)
-                return result
-        else:
-            def commit(conn: Connection) -> str:
-                authorize(conn)
-                return append_items_tx(conn, ctx.thread_id, ctx.turn_id, [entry])[0].item_id
-
-            dispatch_item_id = ctx.store.transact(commit)
-        ctx.bus.emit(
-            ToolStarted(turn_id=ctx.turn_id, call_id=call.tool_call_id, tool_name=tool.definition.name)
+        policy = _policy_snapshot(ctx)
+        policy_version = ctx.store.transact(lambda conn: snapshot(conn, policy))
+        grant: dict[str, JsonValue] = {
+            "decision": "allow",
+            "reason": reason or "Allowed by policy",
+            "policy_version": policy_version,
+        }
+        if state.approval is not None:
+            grant["approval_seq"] = state.approval.seq
+        entry = replace(entry, payload={**entry.payload, "permission": grant})
+        dispatch = _commit_dispatch(ctx, prepared, state, entry)
+        if isinstance(dispatch, Receipt):
+            return dispatch
+        execution = _execution_context(
+            ctx,
+            prepared,
+            dispatch,
+            entry,
+            write_fd=write_fd,
+            checkpoint=checkpoint,
+            sandbox=sandbox,
+            handoff_sandbox=handoff_sandbox,
         )
-        def begin_write() -> None:
-            # This commit precedes any filesystem effect of a conditional dispatch.
-            if dispatch_item_id is None:
-                raise RuntimeError("missing write dispatch")
-            ctx.store.append_items(ctx.thread_id, ctx.turn_id, [
-                ItemEntry(ItemKind.WRITE_STARTED, {"dispatch_item_id": dispatch_item_id}),
-            ])
-
-        def record_staged(version: tuple[int, ...]) -> None:
-            ctx.store.append_items(ctx.thread_id, ctx.turn_id, [
-                ItemEntry(ItemKind.WRITE_PREPARED, {"dispatch_item_id": dispatch_item_id, "version": version}),
-            ])
-
-        exec_context = ToolExecContext(
-                write_intent=intent,
-                record_staged=record_staged if intent is not None else None,
-                begin_write=begin_write if intent is not None else None,
-                sandbox=spec,
-                permissions=ctx.permissions,
-                active_skill_ids=frozenset(active_skills),
-                active_skill_fingerprints=active_skills,
-                workspace_write_fd=write_fd,
-                resolved_use=use,
-                dispatch_item_id=dispatch_item_id,
-                turn_id=ctx.turn_id,
-                workspace_preimages=preimages,
-                process_checkpoint_id=checkpoint.checkpoint_id if checkpoint is not None else None,
-                handoff_sandbox=(
-                    handoff_sandbox if spec is not None and spec.backend == "seatbelt" else None
-                ),
-        )
-        with permission.web_approval_scope(_approved_web_targets(ctx, call, tool, use, digest, state)):
+        targets = _approved_web_targets(ctx, call, tool, use, prepared.digest, state)
+        with permission.web_approval_scope(targets):
             if admission is not None:
                 admission.shared_dispatch.set_result(None)
-            raw = await run_with_timeout(tool, args, exec_context)
+            raw = await run_with_timeout(tool, prepared.input, execution)
     except _ToolDispatchCancelledError as exc:
         return exc.result
     except _ApprovalAuthorizationChangedError:
         if admission is not None:
             await admission.wait_for_earlier()
-        current = _tool_state(ctx, call)
-        refusal = _cancel_refusal(ctx, current, call)
-        if refusal is not None:
+        if refusal := _cancel_refusal(ctx, _tool_state(ctx, call), call):
             return refusal
         if stale := _request_changed(ctx, call, tool, use):
             return stale
         return _record_refusal(
-            ctx, call, tool, use, args, digest,
-            Decision.ask("approval invalidated because user instructions changed"), True,
+            ctx,
+            prepared,
+            Decision.ask("approval invalidated because user instructions changed"),
+            True,
         )
     finally:
-        # commit/清理在超时/取消路径也执行;异常归一为 tool_error,绝不炸穿管道。
-        if (not handed_off or use.network_domains) and spec is not None and ctx.finalize_sandbox is not None:
+        if (not handed_off or use.network_domains) and sandbox is not None and ctx.finalize_sandbox is not None:
             try:
-                ctx.finalize_sandbox(spec, ctx.workspace)
-            except Exception as exc:  # noqa: BLE001 — finalize 异常一律归一
-                finalize_failure = str(exc)
-    if finalize_failure is not None:
-        raw = _synthetic_result(
-            tool, status=ResultStatus.ERROR, error_code="tool_error",
-            message=f"sandbox finalize failed: {finalize_failure}",
-        )
-    # PostToolUse 在工具返回后、_finalize/result item 之前:只写观察摘要,
-    # status/content 逐字不变,绝不阻断(旧 observed 语义)。
+                ctx.finalize_sandbox(sandbox, ctx.workspace)
+            except Exception as exc:  # noqa: BLE001 — record cleanup failure on the dispatched tool
+                raw = _synthetic_result(
+                    tool,
+                    status=ResultStatus.ERROR,
+                    error_code="tool_error",
+                    message=f"sandbox finalize failed: {exc}",
+                )
+
     if ctx.hooks is not None:
-        raw = await _apply_post_hooks(
-            ctx, ctx.hooks, call, tool, use, args, digest, raw
+        raw = await _apply_post_hooks(ctx, ctx.hooks, prepared, raw)
+    result = (
+        Receipt.bind(call, raw)
+        if ctx.parent_dispatch
+        else _finalize(
+            raw,
+            call=call,
+            tool=tool,
+            artifacts=ctx.artifacts,
         )
-    result = _finalize(raw, call=call, tool=tool, artifacts=ctx.artifacts)
-    _append_result_item(ctx, result, window_seq=call.window_seq, dispatch_item_id=dispatch_item_id)
-    ctx.bus.emit(
-        ToolFinished(turn_id=ctx.turn_id, call_id=call.tool_call_id, status=result.status.value)
     )
+    _append_result_item(ctx, result, declaration_seq=call.declaration_seq, dispatch_item_id=dispatch.item_id)
+    ctx.bus.emit(ToolFinished(turn_id=ctx.turn_id, call_id=call.call_id, status=result.status.value))
     return result
 
 
-# ---------------------------------------------------------------------------
-# 超时与取消(旧 executor :1564-1657 语义移植;record/continuation/progress 分支删除)
-# ---------------------------------------------------------------------------
-
-
-def _synthetic_result(tool: Tool, *, status: ResultStatus, error_code: str, message: str) -> ToolResult:
-    """管道自造结果(run_with_timeout 层面还没有 call_id):用占位符,execute 再替换。"""
-    bounded = _bounded(message)
-    return ToolResult(
-        tool_call_id=PENDING_TOOL_CALL_ID,
-        tool_name=tool.definition.name,
-        content=(_text_block(f"{error_code}: {bounded}"),),
-        status=status,
-        is_error=True,
-        error_code=error_code,
-        error_message=bounded,
-    )
+def _synthetic_result(tool: Tool, *, status: ResultStatus, error_code: str, message: str) -> ToolReturn:
+    return ToolReturn(error=ExecutionError(error_code, _bounded(message) or error_code, status))
 
 
 async def _drain_task[T](task: asyncio.Future[T]) -> T:
-    """Keep terminal work owned until it stops, including repeated cancellation.
+    """Keep owning a task through repeated caller cancellation.
 
-    移植旧 executor 的核心持有循环:shield 让 owned 任务不受本任务取消波及;
-    每次被取消都检查 owned 是否真已 cancelled——是则如实上抛,否则继续持有。
-    这是"重复 cancel 不失控"的全部原因,不得简化。
+    Only propagate cancellation of the owned task itself. Its process, thread
+    or cleanup work must finish before Turn recovery can take over.
     """
     while True:
         try:
@@ -1390,14 +1584,12 @@ async def _drain_task[T](task: asyncio.Future[T]) -> T:
                 raise
 
 
-async def _call_runner(
-    tool: Tool, arguments: Mapping[str, JsonValue], exec_ctx: ToolExecContext
-) -> ToolResult:
-    """调用 tool.run,把业务异常归一为 tool_error 结果(CancelledError 永远上抛)。"""
+async def _call_runner(tool: Tool, arguments: Mapping[str, JsonValue], exec_ctx: ToolExecContext) -> ToolReturn:
+    """Run sync or async tools, retaining ownership of a worker thread through cancellation."""
     try:
         if inspect.iscoroutinefunction(tool.run):
             # iscoroutinefunction 的 TypeGuard 把返回粗化为 Coroutine[..., Any],cast 归位。
-            return cast("ToolResult", await tool.run(arguments, exec_ctx))
+            return cast("ToolReturn", await tool.run(arguments, exec_ctx))
         # 同步工具:线程不可杀——worker task + shield,被取消时 drain 到线程真正结束。
         worker = asyncio.create_task(asyncio.to_thread(tool.run, arguments, exec_ctx))
         try:
@@ -1413,24 +1605,26 @@ async def _call_runner(
         return _synthetic_result(tool, status=ResultStatus.ERROR, error_code="tool_error", message=str(exc))
 
 
-async def run_with_timeout(
-    tool: Tool, arguments: Mapping[str, JsonValue], exec_ctx: ToolExecContext
-) -> ToolResult:
-    """执行工具并实施 timeout_seconds / interrupt_behavior(唯一实现,execute 专用)。
+async def run_with_timeout(tool: Tool, arguments: Mapping[str, JsonValue], exec_ctx: ToolExecContext) -> ToolReturn:
+    """Own the runner through timeout and cancellation.
 
-    语义(逐条对齐旧 executor):
-    - 正常完成 → 工具真实结果;
-    - 超时 FINISH_CURRENT → drain 到工具真正结束,交付真实结果(如实等待);
-    - 超时 CANCEL → task.cancel() + drain(持有),返回 TIMEOUT 结果;
-    - 外部 CancelledError → 持有工具任务直到停止,再原样上抛——
-      tool_result 由谁写、回合转什么状态,是回合循环(Task 13)的决定;
-    - tool.run 抛异常 → ERROR/tool_error(在 _call_runner 归一)。
+    FINISH_CURRENT waits for its real outcome. Cancellable runners are stopped
+    and drained before returning a timeout. Owner cancellation propagates to
+    the Turn only after cleanup.
     """
     task = asyncio.create_task(_call_runner(tool, arguments, exec_ctx))
     try:
         done, _pending = await asyncio.wait({task}, timeout=tool.timeout_seconds)
         if task in done:
-            return task.result()
+            value = task.result()
+            if not isinstance(value, ToolReturn):
+                return _synthetic_result(
+                    tool,
+                    status=ResultStatus.ERROR,
+                    error_code="invalid_return",
+                    message="runner must return ToolReturn",
+                )
+            return value
         if tool.interrupt_behavior is InterruptBehavior.FINISH_CURRENT:
             # 线程/协程都杀不掉正在做的收尾:等它真正完成,交付真实结果。
             return await _drain_task(task)

@@ -26,7 +26,7 @@ from praxis.core.compensation import (
     unclosed_windows,
 )
 from praxis.protocol.items import Item, ItemKind
-from praxis.protocol.models import ModelToolCall
+from praxis.protocol.messages import ToolCall
 from praxis.protocol.tools import (
     CancellationMode,
     InterruptBehavior,
@@ -35,20 +35,21 @@ from praxis.protocol.tools import (
     Tool,
     ToolDefinition,
     ToolEffect,
-    ToolResult,
+    ToolReturn,
 )
 from praxis.store.log import ItemEntry, Store
+from tests.praxis.tool_facts import allow_permission
 
 # 旧 session._NOT_EXECUTED_TEXT / _OUTCOME_UNKNOWN_TEXT 逐字(提取零行为变化)。
-_LEGACY_NOT_EXECUTED = "[not executed: turn interrupted before dispatch]"
-_LEGACY_OUTCOME_UNKNOWN = "[outcome unknown: process died during execution]"
+_EXPECTED_NOT_EXECUTED = "[not executed: turn interrupted before dispatch]"
+_EXPECTED_OUTCOME_UNKNOWN = "[outcome unknown: process died during execution]"
 
 
 def _tool(name: str, *, idempotent: bool) -> Tool:
     return Tool(
         definition=ToolDefinition(name=name, description=f"{name} toy", input_schema={"type": "object"}),
         validate_input=lambda arguments: arguments,
-        run=lambda arguments, exec_ctx: ToolResult(tool_call_id="pending", tool_name=name),
+        run=lambda arguments, exec_ctx: ToolReturn(output=""),
         static_effects=frozenset({ToolEffect.READ_WORKSPACE}),
         resolve_use=lambda arguments: ResolvedUse(effects=frozenset({ToolEffect.READ_WORKSPACE}), targets=()),
         idempotent=idempotent,
@@ -79,24 +80,22 @@ def _item(seq: int, kind: str, payload: Mapping[str, object], *, turn_id: str = 
 
 
 def _call(call_id: str, name: str, arguments: Mapping[str, object] | None = None) -> dict[str, object]:
-    return {"call_id": call_id, "name": name, "arguments": arguments or {}}
+    return {"type": "tool_call", "call_id": call_id, "name": name, "input": arguments or {}}
 
 
 def _response(seq: int, calls: object) -> Item:
     return _item(seq, ItemKind.MODEL_RESPONSE.value, {"content": "", "tool_calls": calls})
 
 
-def _tool_call(seq: int, call_id: str, name: str) -> Item:
-    return _item(seq, ItemKind.TOOL_CALL.value, {"call_id": call_id, "tool_name": name, "arguments": {}})
+def _tool_call(seq: int, call_id: str, name: str, decl: int = 1) -> Item:
+    return _item(seq, ItemKind.TOOL_DISPATCH, {"permission": allow_permission(), "call_id": call_id, "name": name, "input": {}, "declaration_seq": decl})
 
 
-def _tool_result(seq: int, call_id: str, name: str, status: str = "ok") -> Item:
-    return _item(seq, ItemKind.TOOL_RESULT.value, {"call_id": call_id, "tool_name": name, "status": status})
-
-
-# ---------------------------------------------------------------------------
-# B29 全组清算:第 1 个缺结果不得早退(ownership.py:181-190 病灶回归)
-# ---------------------------------------------------------------------------
+def _tool_result(seq: int, call_id: str, name: str, decl: int = 1, dispatch: int | None = None) -> Item:
+    fields = {"status": "error", "error": {"code": "invalid_input", "message": "invalid"}}
+    if dispatch is not None:
+        fields = {"dispatch_id": f"item-{dispatch}", "status": "ok", "output": "confirmed"}
+    return _item(seq, ItemKind.TOOL_RESULT, {"call_id": call_id, "name": name, "declaration_seq": decl, **fields})
 
 
 def test_b29_first_missing_result_does_not_abort_group() -> None:
@@ -139,7 +138,7 @@ def test_cross_window_orphan_declarations_also_settled() -> None:
     items = [
         _response(1, [_call("c1", "read_file")]),
         _response(3, [_call("c2", "write_file")]),
-        _tool_call(4, "c2", "write_file"),
+        _tool_call(4, "c2", "write_file", 3),
     ]
     unresolved = unclosed_windows(items, _TOOLS)
     assert [(u.call.call_id, u.started, u.declaration_seq) for u in unresolved] == [
@@ -171,10 +170,10 @@ def test_compensation_closes_only_the_unresolved_earlier_declaration() -> None:
         _response(1, [_call("c1", "write_file")]),
         _tool_call(2, "c1", "write_file"),
         _response(3, [_call("c1", "read_file")]),
-        _tool_result(4, "c1", "read_file"),
+        _tool_result(4, "c1", "read_file", 3),
     ]
     (entry,), _ = close_unresolved(items, _TOOLS, text_for="interrupted")
-    assert entry.payload["window_seq"] == 1
+    assert entry.payload["declaration_seq"] == 1
     assert unclosed_windows([*items, _item(5, entry.kind, entry.payload)], _TOOLS) == []
 
 
@@ -183,8 +182,8 @@ def test_late_receipt_closes_only_its_declared_window() -> None:
         _response(1, [_call("c1", "write_file")]),
         _tool_call(2, "c1", "write_file"),
         _response(3, [_call("c1", "write_file")]),
-        _tool_call(4, "c1", "write_file"),
-        _item(5, ItemKind.TOOL_RESULT, {"call_id": "c1", "status": "ok", "window_seq": 1}),
+        _tool_call(4, "c1", "write_file", 3),
+        _tool_result(5, "c1", "write_file", 1, 2),
     ]
     (pending,) = unclosed_windows(items, _TOOLS)
     assert (pending.declaration_seq, pending.dispatch_item_id) == (3, "item-4")
@@ -194,8 +193,8 @@ def test_late_dispatch_keeps_its_declared_window() -> None:
     items = [
         _response(1, [_call("same", "write_file")]),
         _response(3, [_call("same", "write_file")]),
-        _item(4, ItemKind.TOOL_RESULT, {"call_id": "same", "status": "ok", "window_seq": 3}),
-        _item(5, ItemKind.TOOL_CALL, {"call_id": "same", "tool_name": "write_file", "window_seq": 1}),
+        _tool_result(4, "same", "write_file", 3),
+        _item(5, ItemKind.TOOL_DISPATCH, {"permission": allow_permission(), "call_id": "same", "name": "write_file", "declaration_seq": 1}),
     ]
     pending, = unclosed_windows(items, _TOOLS)
     assert (pending.declaration_seq, pending.started, pending.dispatch_item_id) == (1, True, "item-5")
@@ -206,18 +205,17 @@ def test_started_attribution_is_per_window() -> None:
     items = [
         _response(1, [_call("c1", "read_file")]),
         _tool_call(2, "c1", "read_file"),
-        _tool_result(3, "c1", "read_file"),
+        _tool_result(3, "c1", "read_file", 1, 2),
         _response(4, [_call("c1", "read_file")]),
     ]
     unresolved = unclosed_windows(items, _TOOLS)
     assert [(u.declaration_seq, u.started) for u in unresolved] == [(4, False)]
 
 
-def test_duplicate_declaration_in_one_response_yields_one_entry() -> None:
-    """同一响应重复声明同 id 折叠进同一窗口键——清算一条(投影侧为第二次声明补合成)。"""
+def test_duplicate_declaration_in_one_response_opens_no_window() -> None:
     items = [_response(1, [_call("c1", "read_file"), _call("c1", "read_file")])]
     entries, unknown = close_unresolved(items, _TOOLS, text_for="cancelled")
-    assert len(entries) == 1 and unknown == []
+    assert entries == [] and unknown == []
 
 
 def test_unknown_tool_is_non_idempotent() -> None:
@@ -247,7 +245,9 @@ def _response_entry(calls: tuple[dict[str, object], ...]) -> ItemEntry:
 
 
 def _tool_call_entry(call_id: str, name: str) -> ItemEntry:
-    return ItemEntry(kind=ItemKind.TOOL_CALL, payload={"call_id": call_id, "tool_name": name, "arguments": {}})
+    return ItemEntry(
+        kind=ItemKind.TOOL_DISPATCH, payload={"permission": allow_permission(), "call_id": call_id, "name": name, "input": {}, "declaration_seq": 1}
+    )
 
 
 def test_frozen_store_shapes_round_trip(store: Store) -> None:
@@ -260,14 +260,16 @@ def test_frozen_store_shapes_round_trip(store: Store) -> None:
     assert isinstance(items[0].payload["tool_calls"], tuple)
     unresolved = unclosed_windows(items, _TOOLS)
     assert [(u.call.call_id, u.started) for u in unresolved] == [("c1", True)]
-    assert unresolved[0].call == ModelToolCall(call_id="c1", name="write_file", arguments={})
+    assert unresolved[0].call == ToolCall(call_id="c1", name="write_file", input={})
 
 
 def test_mappingproxy_payload_accepted() -> None:
-    frozen = MappingProxyType({"call_id": "c1", "name": "read_file", "arguments": MappingProxyType({"path": "x"})})
+    frozen = MappingProxyType(
+        {"type": "tool_call", "call_id": "c1", "name": "read_file", "input": MappingProxyType({"path": "x"})}
+    )
     items = [_response(1, (frozen,))]
     unresolved = unclosed_windows(items, _TOOLS)
-    assert unresolved[0].call == ModelToolCall(call_id="c1", name="read_file", arguments={"path": "x"})
+    assert unresolved[0].call == ToolCall(call_id="c1", name="read_file", input={"path": "x"})
 
 
 # ---------------------------------------------------------------------------
@@ -299,23 +301,22 @@ def test_second_settlement_after_entries_appended_is_empty(store: Store) -> None
 # ---------------------------------------------------------------------------
 
 
-def test_interrupted_texts_are_legacy_verbatim() -> None:
-    """提取零行为变化:interrupted 文案与旧 session 常量逐字一致。"""
-    assert NOT_EXECUTED_TEXTS["interrupted"] == _LEGACY_NOT_EXECUTED
-    assert OUTCOME_UNKNOWN_TEXTS["interrupted"] == _LEGACY_OUTCOME_UNKNOWN
+def test_interrupted_errors_distinguish_dispatched_calls() -> None:
+    assert NOT_EXECUTED_TEXTS["interrupted"] == _EXPECTED_NOT_EXECUTED
+    assert OUTCOME_UNKNOWN_TEXTS["interrupted"] == _EXPECTED_OUTCOME_UNKNOWN
     items = [
         _response(1, [_call("c1", "write_file"), _call("c2", "read_file")]),
         _tool_call(2, "c1", "write_file"),
     ]
     entries, _ = close_unresolved(items, _TOOLS, text_for="interrupted")
-    texts = [e.payload["content"][0]["data"]["text"] for e in entries]  # type: ignore[index]
-    assert texts == [_LEGACY_OUTCOME_UNKNOWN, _LEGACY_NOT_EXECUTED]
+    texts = [e.payload["error"]["message"] for e in entries]  # type: ignore[index]
+    assert texts == [_EXPECTED_OUTCOME_UNKNOWN, _EXPECTED_NOT_EXECUTED]
 
 
 def test_cancelled_texts_are_distinct() -> None:
     assert "cancelled" in NOT_EXECUTED_TEXTS["cancelled"]
     assert "cancelled" in OUTCOME_UNKNOWN_TEXTS["cancelled"]
-    assert NOT_EXECUTED_TEXTS["cancelled"] != _LEGACY_NOT_EXECUTED
+    assert NOT_EXECUTED_TEXTS["cancelled"] != _EXPECTED_NOT_EXECUTED
 
 
 def test_entry_shape_matches_pipeline_convention() -> None:
@@ -323,18 +324,16 @@ def test_entry_shape_matches_pipeline_convention() -> None:
     entries, _ = close_unresolved(items, _TOOLS, text_for="cancelled")
     payload = entries[0].payload
     assert entries[0].kind == ItemKind.TOOL_RESULT
-    assert payload["call_id"] == "c1" and payload["tool_name"] == "read_file"
+    assert payload["call_id"] == "c1" and payload["name"] == "read_file"
     assert payload["status"] == ResultStatus.NOT_EXECUTED.value
-    assert payload["is_error"] is False
-    assert payload["error_code"] is None and payload["error_message"] is None
-    assert payload["truncated"] is False
-    assert payload["metadata"] == {}
-    assert payload["content"] == ({"type": "text", "data": {"text": NOT_EXECUTED_TEXTS["cancelled"]}},)
+    assert payload["error"] == {"code": "not_executed", "message": NOT_EXECUTED_TEXTS["cancelled"]}
+    assert payload["declaration_seq"] == 1
+    assert not set(payload) & {"output", "evidence", "dispatch_id"}
 
 
 def test_unresolved_call_is_frozen() -> None:
     uc = UnresolvedCall(
-        call=ModelToolCall(call_id="c", name="n", arguments={}), started=False, idempotent=False, declaration_seq=1
+        call=ToolCall(call_id="c", name="n", input={}), started=False, idempotent=False, declaration_seq=1
     )
     with pytest.raises(FrozenInstanceError):
         uc.started = True  # type: ignore[misc]
@@ -349,12 +348,8 @@ def test_settlement_outcome_matrix_both_contexts() -> None:
     """started → outcome_unknown / 未 started → not_executed;两种终态语境文案
     与 close_unresolved 逐字同源(session resume 矩阵与 pipeline cancel 检查点
     都消费这一份,不得另写第二份映射)。"""
-    assert settlement_outcome(False, text_for="interrupted") == (
-        ResultStatus.NOT_EXECUTED, _LEGACY_NOT_EXECUTED
-    )
-    assert settlement_outcome(True, text_for="interrupted") == (
-        ResultStatus.OUTCOME_UNKNOWN, _LEGACY_OUTCOME_UNKNOWN
-    )
+    assert settlement_outcome(False, text_for="interrupted") == (ResultStatus.NOT_EXECUTED, _EXPECTED_NOT_EXECUTED)
+    assert settlement_outcome(True, text_for="interrupted") == (ResultStatus.OUTCOME_UNKNOWN, _EXPECTED_OUTCOME_UNKNOWN)
     assert settlement_outcome(False, text_for="cancelled") == (
         ResultStatus.NOT_EXECUTED, NOT_EXECUTED_TEXTS["cancelled"]
     )
@@ -373,5 +368,5 @@ def test_close_unresolved_consumes_the_same_matrix() -> None:
     for call_id, started in (("c1", True), ("c2", False)):
         status, text = settlement_outcome(started, text_for="cancelled")
         assert by_id[call_id]["status"] == status.value
-        assert by_id[call_id]["content"][0]["data"]["text"] == text  # type: ignore[index]
+        assert by_id[call_id]["error"]["message"] == text  # type: ignore[index]
     assert unknown == ["c1"]

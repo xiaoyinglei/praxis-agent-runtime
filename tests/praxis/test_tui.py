@@ -17,9 +17,9 @@ from praxis.interfaces.sdk import (
     ItemKind,
     Limits,
     ModelResponse,
-    ModelToolCall,
     PermissionPolicy,
     ScriptedAdapter,
+    ToolCall,
     ToolRule,
     TurnResult,
     TurnStatus,
@@ -67,7 +67,7 @@ def test_operator_output_brings_the_exact_preview_id_before_long_metadata() -> N
 
 
 def test_chat_only_records_the_selected_approval_epoch(workspace: Path) -> None:
-    call = ModelToolCall("write-1", "write", {"path": "note.txt", "content": "approved"})
+    call = ToolCall("write-1", "write", {"path": "note.txt", "content": "approved"})
     responses = [ModelResponse("", (call,), Usage(1, 1), "tool_calls"), ModelResponse("done", (), Usage(1, 1), "stop")]
     policy = PermissionPolicy(tools=(ToolRule(pattern="write", decision="ask"),))
 
@@ -96,8 +96,8 @@ def test_chat_only_records_the_selected_approval_epoch(workspace: Path) -> None:
 
 
 def test_a_new_pause_reusing_the_call_id_requires_its_own_decision(workspace: Path) -> None:
-    first = ModelToolCall("same-id", "write", {"path": "first.txt", "content": "first"})
-    second = ModelToolCall("same-id", "write", {"path": "second.txt", "content": "second"})
+    first = ToolCall("same-id", "write", {"path": "first.txt", "content": "first"})
+    second = ToolCall("same-id", "write", {"path": "second.txt", "content": "second"})
     responses = [
         ModelResponse("", (first,), Usage(1, 1), "tool_calls"),
         ModelResponse("", (second,), Usage(1, 1), "tool_calls"),

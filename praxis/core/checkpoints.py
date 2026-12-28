@@ -90,7 +90,7 @@ def _rewind_intent(payload: Mapping[str, JsonValue]) -> RewindIntent | None:
         source = payload["preview"]
         if not isinstance(source, Mapping):
             return None
-        operation_id, anchor = payload["dispatch_item_id"], payload["anchor_checkpoint_id"]
+        operation_id, anchor = payload["dispatch_id"], payload["anchor_checkpoint_id"]
         preview_id, checkpoint_id = source["preview_id"], source["checkpoint_id"]
         target_tree, current_tree = source["target_tree"], source["current_tree"]
         if not all(isinstance(value, str) for value in (
@@ -140,7 +140,7 @@ class RewindJournal:
 
     def owned_checkpoint(self, checkpoint_id: str) -> WorkspaceCheckpoint:
         for item in self.store.read_items(self.thread_id):
-            if item.kind in (ItemKind.TOOL_CALL, ItemKind.REWIND_INTENT, ItemKind.TURN_REVIEW):
+            if item.kind in (ItemKind.TOOL_DISPATCH, ItemKind.REWIND_INTENT, ItemKind.TURN_REVIEW):
                 checkpoint = read_checkpoint(item.payload.get("checkpoint"))
                 if checkpoint is not None and checkpoint.checkpoint_id == checkpoint_id:
                     return self.checkpoints.get(checkpoint_id)
@@ -148,18 +148,29 @@ class RewindJournal:
 
     def record(self, turn_id: str, intent: RewindIntent) -> None:
         anchor = self.checkpoints.get(intent.anchor_checkpoint_id)
-        self.store.append_items(self.thread_id, turn_id, [ItemEntry(ItemKind.REWIND_INTENT, {
-            "workspace": str(self.workspace),
-            "dispatch_item_id": intent.operation_id,
-            "anchor_checkpoint_id": intent.anchor_checkpoint_id,
-            "checkpoint": checkpoint_payload(anchor),
-            "preview": cast("JsonValue", asdict(intent.preview)),
-        })])
+        self.store.append_items(
+            self.thread_id,
+            turn_id,
+            [
+                ItemEntry(
+                    ItemKind.REWIND_INTENT,
+                    {
+                        "workspace": str(self.workspace),
+                        "dispatch_id": intent.operation_id,
+                        "anchor_checkpoint_id": intent.anchor_checkpoint_id,
+                        "checkpoint": checkpoint_payload(anchor),
+                        "preview": cast("JsonValue", asdict(intent.preview)),
+                    },
+                )
+            ],
+        )
 
     def recover(self, dispatch_item_id: str) -> RewindIntent | None:
         entries = [
-            item.payload for item in self.store.read_items(self.thread_id)
-            if item.kind == ItemKind.REWIND_INTENT and item.payload.get("workspace") == str(self.workspace)
-            and item.payload.get("dispatch_item_id") == dispatch_item_id
+            item.payload
+            for item in self.store.read_items(self.thread_id)
+            if item.kind == ItemKind.REWIND_INTENT
+            and item.payload.get("workspace") == str(self.workspace)
+            and item.payload.get("dispatch_id") == dispatch_item_id
         ]
         return _rewind_intent(entries[0]) if len(entries) == 1 else None

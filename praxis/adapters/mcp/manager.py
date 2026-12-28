@@ -1,27 +1,9 @@
-"""MCP server manager:eager 连接、策略预检、逐 server 隔离与 bundle 收尾(T19;Q4/Q9)。
+"""Build the MCP tool catalog and own its connections.
 
-**装配语义(controller 钉死)**:
-
-1. 配置只经 T15 唯一入口加载(信任门 + ``${VAR}`` 展开 + 字节 sha 基线);
-   隐式默认文件缺失 ⇒ 空 bundle(无 MCP 的既有路径零行为变化)。
-2. **策略预检在连任何 server 之前**(声明快照,不是第二决策入口):
-   ``tool_decision(resolve_policy(policy, workspace), server_wildcard(name))``
-   为 ``deny`` ⇒ 跳过 + ``mcp_server_skipped`` 诊断;显式 allowlist 全部
-   ``deny`` 同样跳过;HTTP 另要求 ``network_decision(...) == "allow"``
-   (ask/deny 一律 fail-closed 跳过——Q4 发现预授权)。
-3. 逐 server 独立连接:stdio 在 T19 编译的沙箱 profile 内派生(T16 owner
-   task),HTTP 经 T18 守卫传输。**单 server 失败只关闭自己的栈**,诊断码
-   ``mcp_server_unavailable``,其余 server 照常可用。
-4. ``McpBundle.aclose`` **幂等**:关闭全部 owner 栈(进程组回收在 SDK 内闭合)
-   并 ``finalize_sandbox`` 逐个清理编译产物。Session 的 integrations 收尾与
-   CLI 的 ``finally`` 双触达无害。
-5. connect 期异常组经 ``_errors`` 唯一摊平(外层 kind + 第一片叶子摘要,
-   ≤512 字符);配置 env/header 展开值做兜底 redact,秘密绝不进诊断。
-
-**注入纪律(R-T15-7)**:adapters 不得 import tools,``env_builder`` 由
-``composition`` 绑定 ``tools.builtins.child_env`` 的唯一实现;``sandbox_compiler``
-同族注入(生产为 ``adapters.sandbox.compile.compile_sandbox``)。本模块不读
-环境凭据、不建第二策略入口(``decide`` 仍在管道里裁决每次调用)。
+Filter each configured server before discovery. Stdio runs inside its
+compiled sandbox. Approved HTTP servers can reuse a local catalog and
+connect on first use. A connection failure is local to its server.
+The execution pipeline still authorizes each individual call.
 """
 
 from __future__ import annotations
@@ -69,7 +51,7 @@ from praxis.protocol.policy import (
     tool_decision,
 )
 from praxis.protocol.sandbox import EnvBuilder, SandboxSpec, ToolExecContext
-from praxis.protocol.tools import ResolvedUse, Tool, ToolEffect, ToolResult, ToolTarget
+from praxis.protocol.tools import ResolvedUse, Tool, ToolEffect, ToolReturn, ToolTarget
 
 logger = logging.getLogger(__name__)
 
@@ -121,8 +103,12 @@ class _DeferredHttp:
         return self._active
 
     async def run(
-        self, name: str, binding: str, arguments: Mapping[str, JsonValue], ctx: ToolExecContext,
-    ) -> ToolResult:
+        self,
+        name: str,
+        binding: str,
+        arguments: Mapping[str, JsonValue],
+        ctx: ToolExecContext,
+    ) -> ToolReturn:
         try:
             self._authorize()
         except ValueError:
@@ -148,8 +134,8 @@ class _DeferredHttp:
         tool = tools.get(name)
         if tool is None or tool.approval_binding != binding:
             return mcp_failure_result(name, "mcp_catalog_changed", "MCP catalog changed; reopen the session")
-        result = await cast(Awaitable[ToolResult], tool.run(arguments, ctx))
-        if result.error_code == "mcp_transport_failed":
+        result = await cast(Awaitable[ToolReturn], tool.run(arguments, ctx))
+        if result.error and result.error.code == "mcp_transport_failed":
             async with self._lock:
                 if self._active is not None and self._active[1] is stack:
                     self._active = None
@@ -168,16 +154,10 @@ class _DeferredHttp:
 
 
 class McpBundle:
-    """一次 eager connect 的产物:工具投影 + 状态 + 幂等收尾面。
+    """A snapshot of projected tools, per-server status and owned resources.
 
-    ``tools`` 是各连接目录的**构造期快照**(T17 factory);``statuses`` 与
-    ``tools`` 顺序无关但覆盖每个参与本次 connect 的 server。``aclose`` 可在
-    任意 task 调用(owner 栈关闭由 ``owned_connection`` 的 shield 语义兜住)。
-
-    收尾采用**单飞行任务**(repair #2):并发 ``aclose`` 共享同一个受 shield
-    保护的 teardown;``_closed`` 只在 teardown **成功完成后**置位——调用方在
-    teardown 中被取消不会留下未关闭的栈,后续调用可重试(任务自身被取消时
-    ``_closing`` 复位)。
+    Concurrent close calls share one shielded teardown. A cancelled waiter can
+    retry without closing a running connection twice.
     """
 
     def __init__(
@@ -218,7 +198,7 @@ class McpBundle:
                 try:
                     await stack.aclose()
                 except Exception as error:  # noqa: BLE001 — 一个 server 不得阻塞其余
-                    # 不记 exc_info:异常文本可能携带配置展开值(repair #2)。
+                    # Exception text may contain expanded credentials.
                     logger.warning("MCP connection teardown failed: %s", type(error).__name__)
             workspace = self._workspace if self._workspace is not None else Path.cwd()
             for spec in self._specs:
@@ -243,24 +223,17 @@ async def connect_mcp_servers(
     ceilings: tuple[PermissionPolicy, ...] = (),
     authorize_discovery: Callable[[], None] | None = None,
     use_http_catalog: bool = False,
+    refresh_catalog: bool = False,
 ) -> McpBundle:
-    """按配置 eager 连接全部 enabled MCP server,返回工具投影与状态。
+    """Collect tool definitions from the trusted workspace configuration.
 
-    Parameters:
-        workspace: 真实工作区;配置/``cwd``/沙箱都以它为准(绝不用进程 cwd)。
-        policy: **声明策略快照**(composition ``resolve_declared_policy`` 的
-            唯一加载产物)。``None`` 只表示"调用方未声明"(空策略),声明文件
-            不会被本模块读取——适配器层不建第二个策略加载入口。
-        sandbox_compiler: stdio 沙箱编译(composition 注入生产实现)。
-        env_builder: 子进程最小环境(composition 注入 ``child_env``)。
-        network_verdict_at_connect: HTTP 连接期网络凭据的裁决源;缺省按
-            声明快照的 ``network_decision``。ask/deny 都在派生 owner task 前
-            跳过一个 server(fail-closed),不是第二条调用期裁决路径。
-        close_timeout_seconds: owner 栈关闭宽限(T16 语义)。
-
-    Raises:
-        ValueError: 配置路径/信任门/YAML/条目校验失败(装配错误,不是单 server
-            失败——没有可信配置就没有可隔离的 server)。
+    A missing default configuration yields an empty bundle. Invalid configuration
+    raises ValueError before any connection. Each HTTP endpoint needs a network
+    grant under the declared policy and every ceiling. Reusing an HTTP catalog
+    defers connection until the first call. Before dispatch, the live tool
+    must match the approval binding recorded in the snapshot.
+    The caller supplies the sandbox compiler, child environment and authority
+    checks and owns the returned bundle.
     """
     root = workspace.expanduser().resolve()
     snapshot = policy if policy is not None else PermissionPolicy()
@@ -287,7 +260,7 @@ async def connect_mcp_servers(
         return "ask" if "ask" in decisions else "allow"
 
     def sha_provider() -> str:
-        """调用期重读配置字节(T17 ``run`` 的漂移基线来源)。"""
+        """Re-read the configuration digest to detect changes after discovery."""
         return config_sha256(config_path)
 
     def authorize_http() -> None:
@@ -386,7 +359,9 @@ async def connect_mcp_servers(
                 if isinstance(config, HttpServerConfig) and use_http_catalog:
                     authorize_http()
                     identity = await asyncio.to_thread(http_catalog_identity, config, discovery_revision)
-                    catalog = await asyncio.to_thread(read_catalog_snapshot, config.name, identity)
+                    catalog = None if refresh_catalog else await asyncio.to_thread(
+                        read_catalog_snapshot, config.name, identity,
+                    )
                     if catalog is not None and verdict_for(config.url) == "allow":
                         lazy = _DeferredHttp(partial(open_cached, config, identity, opener), authorize_http)
                         try:
@@ -470,12 +445,7 @@ async def connect_mcp_servers(
 
 
 def _skip_reason(config: McpServerConfig, resolved: ResolvedPolicy) -> str | None:
-    """连接前策略预检(Q4):返回可执行跳过文案,None = 可连接。
-
-    ``resolved`` 是 ``resolve_policy`` 的产物;本函数只消费 ``protocol.policy``
-    的同一代数,不新建决策入口。所有插值都经 ``bounded_message``(repair #4):
-    server 名/通配/URL 都不得让诊断无界,整体 ≤512(与 unavailable 路径同形)。
-    """
+    """Explain why policy excludes this server before any connection."""
     bounded_name = bounded_message(config.name, fallback="?")
     wildcard_denied = tool_decision(resolved, server_wildcard(config.name))
     if wildcard_denied == "deny":
@@ -559,11 +529,7 @@ async def _open_one(
 
 
 def _sandbox_use(config: StdioServerConfig, root: Path) -> ResolvedUse:
-    """R-PF-5 合成 use:派生 server 进程要 EXECUTE_PROCESS + READ_WORKSPACE。
-
-    targets 点名真实命令与 cwd(缺省取 workspace,T16 交接 ③):沙箱 profile
-    的路径授权因此与"实际会读什么/从哪启动"同源,而不是无目标的空编译。
-    """
+    """Bind process and read permissions to the actual command and working directory."""
     return ResolvedUse(
         effects=frozenset({ToolEffect.EXECUTE_PROCESS, ToolEffect.READ_WORKSPACE}),
         targets=(
@@ -580,7 +546,7 @@ async def _close_local(
     try:
         await stack.aclose()
     except Exception as error:  # noqa: BLE001 — 失败栈的清理同样容忍
-        # 不记 exc_info:原始异常文本可能携带配置展开值(repair #2)。
+        # Exception text may contain expanded credentials.
         logger.warning("MCP failed-server teardown failed: %s", type(error).__name__)
     if spec is not None:
         try:

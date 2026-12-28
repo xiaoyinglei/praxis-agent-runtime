@@ -121,18 +121,17 @@ from praxis.protocol.budget import (
 )
 from praxis.protocol.items import ItemKind
 from praxis.protocol.json import canonical_json
-from praxis.protocol.models import CostMicros, ModelResponse, ModelToolCall, Usage
+from praxis.protocol.messages import ToolCall
+from praxis.protocol.models import CostMicros, ModelResponse, Usage
 from praxis.protocol.sandbox import ToolExecContext
 from praxis.protocol.tools import (
     CancellationMode,
     InterruptBehavior,
     ResolvedUse,
-    ResultStatus,
     Tool,
-    ToolContentBlock,
     ToolDefinition,
     ToolEffect,
-    ToolResult,
+    ToolReturn,
     ToolValidationError,
     args_digest,
 )
@@ -159,6 +158,7 @@ from praxis.tools.builtins.agent_tools import create_agent_tools
 from praxis.tools.builtins.child_env import child_env
 from praxis.tools.builtins.memory_tools import create_read_memory_tool
 from tests.praxis.conftest import make_turn
+from tests.praxis.tool_facts import append_history
 
 _TESTS_DIR = Path(__file__).resolve().parents[1]
 _ZERO_USAGE = Usage(input_tokens=0, output_tokens=0)
@@ -177,7 +177,7 @@ def _resp(
 ) -> ModelResponse:
     return ModelResponse(
         content=content,
-        tool_calls=tuple(ModelToolCall(call_id=c, name=n, arguments=a) for c, n, a in calls),
+        tool_calls=tuple(ToolCall(call_id=c, name=n, input=a) for c, n, a in calls),
         usage=usage,
         finish_reason="tool_calls" if calls else "stop",
     )
@@ -204,17 +204,12 @@ def _toy_tool(
     )
 
 
-def _ok(name: str, text: str) -> ToolResult:
-    return ToolResult(
-        tool_call_id="pending",
-        tool_name=name,
-        content=(ToolContentBlock(type="text", data={"text": text}),),
-        status=ResultStatus.OK,
-    )
+def _ok(name: str, text: str) -> ToolReturn:
+    return ToolReturn(output=text)
 
 
 def _hang_tool(name: str, event: asyncio.Event) -> Tool:
-    async def run(arguments: Mapping[str, Any], exec_ctx: ToolExecContext) -> ToolResult:
+    async def run(arguments: Mapping[str, Any], exec_ctx: ToolExecContext) -> ToolReturn:
         await event.wait()
         return _ok(name, f"{name}:released")
 
@@ -229,7 +224,7 @@ def _spawn_probe(
 ) -> Tool:
     """父 turn 内的 spawn 探针(T6 工具面测试替身,同一条 manager 路径)。"""
 
-    async def run(arguments: Mapping[str, Any], exec_ctx: ToolExecContext) -> ToolResult:
+    async def run(arguments: Mapping[str, Any], exec_ctx: ToolExecContext) -> ToolReturn:
         handle = await holder[0].spawn("child task")
         results.append(handle)
         if wait_child:
@@ -549,9 +544,9 @@ def test_b4_fact_window_catches_dispatched_old_set_misses(store: Store) -> None:
         [
             ItemEntry(
                 ItemKind.MODEL_RESPONSE,
-                {"content": "", "tool_calls": [{"call_id": "c1", "name": "toy", "arguments": {}}]},
+                {"content": "", "tool_calls": [{"type": "tool_call", "call_id": "c1", "name": "toy", "input": {}}]},
             ),
-            ItemEntry(ItemKind.TOOL_CALL, {"call_id": "c1", "tool_name": "toy"}),
+            ItemEntry(ItemKind.TOOL_DISPATCH, {"call_id": "c1", "name": "toy"}),
         ],
     )
     transition(store, EventBus(), turn.turn_id, TurnStatus.FAILED, reason="boom")
@@ -746,23 +741,28 @@ def test_web_defaults_32_64_and_error_code_parity() -> None:
         ("not_executed", None, 0),
         ("paused", None, 0),
         # T15:预算 gate 自产拒绝零 IO,不占配额(否则 extend 永远续不上)。
-        ("error", "web_request_budget_exceeded", 0),
+        ("not_executed", "web_request_budget_exceeded", 0),
     ],
 )
 def test_web_fold_status_billing_matrix(store: Store, status: str, error_code: str | None, billable: int) -> None:
     store.ensure_thread("t")
     create_turn(store, turn_id="turn", thread_id="t", binding={})
-    payload: dict[str, Any] = {"call_id": "c1", "tool_name": "web_fetch", "status": status}
+    result = {"call_id": "c1", "status": status}
     if error_code is not None:
-        payload["error_code"] = error_code
-    store.append_items(
-        "t",
-        "turn",
-        [
-            ItemEntry(ItemKind.TOOL_CALL, {"call_id": "c1", "tool_name": "web_fetch"}),
-            ItemEntry(ItemKind.TOOL_RESULT, payload),
-        ],
-    )
+        result["error"] = {"code": error_code, "message": "limit reached"}
+    entries = [
+        ItemEntry(
+            ItemKind.MODEL_RESPONSE,
+            {
+                "tool_calls": [
+                    {"type": "tool_call", "call_id": "c1", "name": "web_fetch", "input": {}},
+                ]
+            },
+        )
+    ]
+    if status != "paused":
+        entries.append(ItemEntry(ItemKind.TOOL_RESULT, result))
+    append_history(store, "t", "turn", entries)
     facts = fold_turn_facts(store.read_turn_items("turn"), unit_costs=None)
     assert facts.web_requests == billable
 
@@ -771,15 +771,16 @@ def test_web_unpaired_call_conservative_with_durable_gate(store: Store) -> None:
     # 旧 reserve_resource_unit(budget_ops.py:284-322) 对照。阶段 5 将
     # TOOL_CALL 作为持久准入事实，保留旧历史的在途费用与结果折叠。
     turn = make_turn(store, "running", "t")
-    store.append_items("t", turn.turn_id, [ItemEntry(ItemKind.TOOL_CALL, {"call_id": "c1", "tool_name": "web_fetch"})])
+    store.append_items("t", turn.turn_id, [ItemEntry(ItemKind.TOOL_DISPATCH, {"call_id": "c1", "name": "web_fetch"})])
     assert fold_turn_facts(store.read_turn_items(turn.turn_id), unit_costs=None).web_requests == 1
     tracker = BudgetTracker(
         store=store, thread_id="t", turn_id=turn.turn_id, root_limits=Limits(web_requests=3), unit_costs=None
     )
     def dispatch(call_id: str):
         return tracker.commit_web_dispatch(
-            ItemEntry(ItemKind.TOOL_CALL, {"call_id": call_id, "tool_name": "web_fetch"}),
-            browser=False, permitted=lambda _items: True,
+            ItemEntry(ItemKind.TOOL_DISPATCH, {"call_id": call_id, "name": "web_fetch"}),
+            browser=False,
+            permitted=lambda _items: True,
         )
 
     assert dispatch("c2").allowed is True
@@ -789,7 +790,7 @@ def test_web_unpaired_call_conservative_with_durable_gate(store: Store) -> None:
     store.append_items(
         "t",
         turn.turn_id,
-        [ItemEntry(ItemKind.TOOL_RESULT, {"call_id": "c1", "tool_name": "web_fetch", "status": "ok"})],
+        [ItemEntry(ItemKind.TOOL_RESULT, {"call_id": "c1", "name": "web_fetch", "status": "ok"})],
     )
     assert tracker.refresh().used.web_requests == 3
     assert dispatch("c4").allowed is False
@@ -877,7 +878,7 @@ def test_no_memory_freeze_snapshot_or_revoke() -> None:
 
     async def read_keys() -> list[str]:
         result = await tool.run({}, ToolExecContext())
-        payload = json.loads(result.content[0].data["text"])
+        payload = json.loads(result.output)
         return [entry["key"] for entry in payload["entries"]]
 
     assert asyncio.run(read_keys()) == ["a"]
@@ -995,13 +996,9 @@ def test_delete_history_action_is_delete_not_forget(store: Store) -> None:
     assert "forget" not in inspect.getsource(memory_module)
 
 
-def test_canonical_json_envelope_only_args_digest_keeps_own_convention(store: Store) -> None:
-    # 理由(T10 注记):canonical_json 唯一口径(protocol/json.py,ensure_ascii=
-    # False)只服务 memory 包络;args_digest(protocol/tools.py:426)保持自有
-    # convention(json.dumps 默认 ensure_ascii=True)——决策面与持久化面各
-    # 自洽,不强行统一(统一会翻案既有审批幂等键)。
+def test_memory_and_tool_input_digests_use_canonical_json(store: Store) -> None:
     arguments = {"text": "记忆"}
-    assert args_digest(arguments) != hashlib.sha256(canonical_json(arguments).encode("utf-8")).hexdigest()
+    assert args_digest(arguments) == hashlib.sha256(canonical_json(arguments).encode("utf-8")).hexdigest()
     state: dict[str, Any] = {**initial_state(), "entries": [{"key": "k", "title": "标题", "text": "正文"}]}
 
     def write(conn: Any) -> int:
@@ -1159,7 +1156,8 @@ def test_finding_b29_whole_group_settlement(store: Store) -> None:
     # 调用,第 1 个已有结果、第 2 个 started 无结果、第 3 个未 started →
     # 整组清算 2 条,status 各判正确;幂等:补过结果的窗口第二次清算零产出。
     turn = make_turn(store, "running", "t")
-    store.append_items(
+    append_history(
+        store,
         "t",
         turn.turn_id,
         [
@@ -1168,17 +1166,17 @@ def test_finding_b29_whole_group_settlement(store: Store) -> None:
                 {
                     "content": "",
                     "tool_calls": [
-                        {"call_id": "c1", "name": "toy", "arguments": {}},
-                        {"call_id": "c2", "name": "toy", "arguments": {}},
-                        {"call_id": "c3", "name": "toy", "arguments": {}},
+                        {"type": "tool_call", "call_id": "c1", "name": "toy", "input": {}},
+                        {"type": "tool_call", "call_id": "c2", "name": "toy", "input": {}},
+                        {"type": "tool_call", "call_id": "c3", "name": "toy", "input": {}},
                     ],
                 },
             ),
             ItemEntry(
                 ItemKind.TOOL_RESULT,
-                {"call_id": "c1", "tool_name": "toy", "status": "ok", "content": ()},
+                {"call_id": "c1", "name": "toy", "status": "ok", "output": None},
             ),
-            ItemEntry(ItemKind.TOOL_CALL, {"call_id": "c2", "tool_name": "toy"}),
+            ItemEntry(ItemKind.TOOL_DISPATCH, {"call_id": "c2", "name": "toy"}),
         ],
     )
     tools = {"toy": _toy_tool("toy", lambda a, c: _ok("toy", "done"))}

@@ -1,23 +1,18 @@
-"""Praxis 最小 CLI(设计 §5.12;findings C1/C7/C8 形态预防)。
+"""Praxis CLI. All workspace operations use the shared SDK.
 
-硬契约(import-linter praxis_cli_via_sdk):本包只 import praxis.interfaces.sdk,
-core/store 一律经 sdk re-export(R14)触达,装配一律 sdk.open_session。
-
-退出码统一(C7/C8):``0 完成 / 1 失败 / 2 暂停或中断 / 3 用法错误 / 130 取消``。
-click 原生 UsageError 默认退出码 2,由 _UsageExit3Group 在参数解析与子命令分派
-两个入口拦截重映射为 3——console 入口与 typer.testing.CliRunner 共用
-``get_command(app)`` 构造的同一个 Group 类,两条路径行为一致。
-
-chat(C1):每 turn 一个错误边界,任何 Exception 显示后回到输入态,永不退出会话。
+Exit codes are 0 for completion, 1 for runtime errors, 2 for a paused or
+interrupted turn, 3 for invalid usage and 130 for cancellation.
 """
 
 from __future__ import annotations
 
 import asyncio
+import json
 import sys
 import threading
 import time
 from collections.abc import Awaitable, Mapping
+from dataclasses import asdict
 from functools import partial
 from pathlib import Path
 from sqlite3 import DatabaseError
@@ -38,7 +33,7 @@ from praxis.interfaces.cli.mcp_cli import app as mcp_app
 from praxis.interfaces.cli.memory_cli import app as memory_app
 from praxis.interfaces.cli.models_cli import app as models_app
 from praxis.interfaces.cli.plugin_cli import app as plugin_app
-from praxis.interfaces.cli.render import render_item
+from praxis.interfaces.cli.render import render_item, render_tool_preview
 from praxis.interfaces.cli.web_cli import app as web_app
 from praxis.interfaces.host_process import HostPaths
 from praxis.interfaces.sdk import (
@@ -65,6 +60,7 @@ from praxis.interfaces.sdk import (
     open_reader,
     open_session,
     open_session_controls,
+    preview_tools,
     resolve_resume_location,
 )
 from praxis.interfaces.sdk import scripted_response_from_entry as _scripted_entry  # noqa: F401
@@ -209,13 +205,12 @@ class _UsageExit3Group(TyperGroup):
 app = typer.Typer(
     cls=_UsageExit3Group,
     name="agent",
-    help=(
-        "Praxis workspace agent "
-        "(run/chat/resume/host/cancel/status/log/steer/verify/models/web/mcp/memory/agent)."
-    ),
+    help="Praxis workspace agent",
     add_completion=False,
     no_args_is_help=True,
 )
+tools_app = typer.Typer(help="Inspect tool visibility and discovery offline.", no_args_is_help=True)
+app.add_typer(tools_app, name="tools")
 app.add_typer(models_app, name="models")
 app.add_typer(web_app, name="web")
 app.add_typer(mcp_app, name="mcp")
@@ -313,6 +308,44 @@ def _load_policy_file(path: Path) -> PermissionPolicy:
         return PermissionPolicy.model_validate_json(raw)
     except ValueError as exc:  # pydantic strict 冻结模型:ValidationError ⊂ ValueError
         raise typer.BadParameter(f"invalid PermissionPolicy JSON {path}: {exc}") from None
+
+
+@tools_app.command("preview")
+def tools_preview(
+    workspace: Path | None = _WORKSPACE_OPT,
+    policy: Path | None = _POLICY_OPT,
+    mode: str | None = _MODE_OPT,
+    tool_mode: str = _TOOL_MODE_OPT,
+    enable_program: bool = typer.Option(
+        False, "--enable-program", help="Allow isolated Python with inspect_data_file."
+    ),
+    enable_memory: bool = _ENABLE_MEMORY_OPT,
+    enable_delivery: bool = _DELIVERY_OPT,
+    query: str | None = typer.Option(None, "--query", help="Preview discover_tools with a name, group or keywords."),
+    limit: int = typer.Option(5, "--limit", min=1, max=5),
+    offset: int = typer.Option(0, "--offset", min=0),
+    json_output: bool = typer.Option(False, "--json", help="Print machine-readable JSON."),
+) -> None:
+    """Show local definitions before model sizing. No model, MCP or tool calls."""
+    if query is None and (limit != 5 or offset != 0):
+        raise typer.BadParameter("--limit and --offset require --query")
+    if query is not None and (not query.strip() or len(query) > 512):
+        raise typer.BadParameter("--query must be non-blank and at most 512 characters")
+    declared = _load_policy_file(policy) if policy is not None else None
+    settings = SessionOptions(
+        tool_mode=tool_mode, enable_program=enable_program, enable_memory=enable_memory, enable_delivery=enable_delivery
+    )
+    try:
+        preview = asyncio.run(preview_tools(
+            workspace or Path.cwd(), policy=declared, mode=cast("PermissionMode | None", mode),
+            options=settings, query=query, offset=offset, limit=limit,
+        ))
+    except ValueError as exc:
+        _fail_runtime(str(exc))
+    if json_output:
+        typer.echo(json.dumps(asdict(preview), ensure_ascii=False))
+    else:
+        typer.echo(render_tool_preview(preview, queried=query is not None))
 
 
 def _completion_policy(path: Path | None) -> CompletionPolicy | None:
@@ -532,6 +565,9 @@ def run(
     db_path: Path | None = _DB_PATH_OPT,
     enable_delivery: bool = _DELIVERY_OPT,
     tool_mode: str = _TOOL_MODE_OPT,
+    enable_program: bool = typer.Option(
+        False, "--enable-program", help="Allow isolated Python with inspect_data_file."
+    ),
     completion_policy: Path | None = _COMPLETION_OPT,
 ) -> None:
     """一次性 turn:提交 prompt,打印结果,按 turn 终态决定退出码。
@@ -544,7 +580,13 @@ def run(
     root = _resolve_workspace(workspace)
     if background:
         options = (model, scripted, policy, mode, max_tokens, max_cost_micros, max_steps, completion)
-        if any(value is not None for value in options) or enable_memory or enable_delivery or tool_mode != "auto":
+        if (
+            any(value is not None for value in options)
+            or enable_memory
+            or enable_delivery
+            or enable_program
+            or tool_mode != "auto"
+        ):
             raise typer.BadParameter("Background run uses worker configuration and workspace policy.")
         db_path = HostPaths.resolve(root, db_path).db
         require_running_host(root, db_path)
@@ -569,7 +611,9 @@ def run(
                 budget=budget,
                 enable_memory=enable_memory,
                 db_path=db_path,
-                enable_delivery=enable_delivery, tool_mode=tool_mode,
+                enable_delivery=enable_delivery,
+                tool_mode=tool_mode,
+                enable_program=enable_program,
                 completion_policy=completion,
             )
         )
@@ -590,13 +634,24 @@ async def _run_foreground_command(
     db_path: Path | None = None,
     enable_delivery: bool = False,
     tool_mode: str = "auto",
+    enable_program: bool = False,
     completion_policy: CompletionPolicy | None = None,
 ) -> int:
     session, _ = await _foreground(
-        root, model=model, scripted=scripted, thread=thread, policy=_load_policy_file(policy) if policy else None,
-        mode=mode, db_path=db_path, options=SessionOptions(
-            budget=budget, enable_memory=enable_memory, enable_delivery=enable_delivery,
-            tool_mode=tool_mode, completion_policy=completion_policy,
+        root,
+        model=model,
+        scripted=scripted,
+        thread=thread,
+        policy=_load_policy_file(policy) if policy else None,
+        mode=mode,
+        db_path=db_path,
+        options=SessionOptions(
+            budget=budget,
+            enable_memory=enable_memory,
+            enable_delivery=enable_delivery,
+            tool_mode=tool_mode,
+            enable_program=enable_program,
+            completion_policy=completion_policy,
         ),
     )
     try:
@@ -985,14 +1040,26 @@ async def _chat_foreground_command(
     mode: str | None,
     enable_memory: bool = False,
     tool_mode: str = "auto",
+    enable_program: bool = False,
     completion_policy: CompletionPolicy | None = None,
     db_path: Path | None = None,
     ui: str = "classic",
 ) -> int:
     explicit = _load_policy_file(policy) if policy else None
     session, bundle = await _foreground(
-        root, model=model, scripted=scripted, thread=thread, policy=explicit, mode=mode, db_path=db_path,
-        options=SessionOptions(enable_memory=enable_memory, tool_mode=tool_mode, completion_policy=completion_policy),
+        root,
+        model=model,
+        scripted=scripted,
+        thread=thread,
+        policy=explicit,
+        mode=mode,
+        db_path=db_path,
+        options=SessionOptions(
+            enable_memory=enable_memory,
+            tool_mode=tool_mode,
+            enable_program=enable_program,
+            completion_policy=completion_policy,
+        ),
     )
     await _close_after(session, _serve_chat(
         session, db_path=db_path, policy=explicit, mcp_bundle=bundle, model=model, ui=ui,
@@ -1010,11 +1077,16 @@ def chat(
     mode: str | None = _MODE_OPT,
     enable_memory: bool = _ENABLE_MEMORY_OPT,
     tool_mode: str = _TOOL_MODE_OPT,
+    enable_program: bool = typer.Option(
+        False, "--enable-program", help="Allow isolated Python with inspect_data_file."
+    ),
     completion_policy: Path | None = _COMPLETION_OPT,
     background: bool = _BACKGROUND_OPT,
     db_path: Path | None = _DB_PATH_OPT,
     ui: str = typer.Option(
-        "classic", "--ui", click_type=click.Choice(["classic", "fullscreen", "panes"]),
+        "classic",
+        "--ui",
+        click_type=click.Choice(["classic", "fullscreen", "panes"]),
         help="Terminal presentation. fullscreen is an alias for classic.",
     ),
 ) -> None:
@@ -1022,8 +1094,12 @@ def chat(
     root = _resolve_workspace(workspace)
     completion = _completion_policy(completion_policy)
     if background:
-        if (any(value is not None for value in (model, scripted, policy, mode, completion))
-                or enable_memory or tool_mode != "auto"):
+        if (
+            any(value is not None for value in (model, scripted, policy, mode, completion))
+            or enable_memory
+            or enable_program
+            or tool_mode != "auto"
+        ):
             raise typer.BadParameter("Background chat uses worker configuration and workspace policy.")
         db_path = HostPaths.resolve(root, db_path).db
         require_running_host(root, db_path)
@@ -1039,8 +1115,12 @@ def chat(
                 thread=thread,
                 policy=policy,
                 mode=mode,
-                enable_memory=enable_memory, tool_mode=tool_mode,
-                completion_policy=completion, db_path=db_path, ui=ui,
+                enable_memory=enable_memory,
+                tool_mode=tool_mode,
+                enable_program=enable_program,
+                completion_policy=completion,
+                db_path=db_path,
+                ui=ui,
             )
         )
     )

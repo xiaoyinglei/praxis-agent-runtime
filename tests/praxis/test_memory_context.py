@@ -31,16 +31,16 @@ from praxis.core.memory import (
     memory_snapshot,
     read_memory_status,
 )
-from praxis.core.pipeline import ExecCtx, execute
+from praxis.core.pipeline import ExecCtx
 from praxis.core.statemachine import TurnStatus
 from praxis.core.turn import TurnDeps, TurnState, run_turn
 from praxis.interfaces.sdk import configure_memory, open_session, remember_memory
 from praxis.protocol.items import ItemKind
 from praxis.protocol.json import JsonValue
+from praxis.protocol.messages import ToolCall
 from praxis.protocol.models import (
     ModelMessage,
     ModelResponse,
-    ModelToolCall,
     Usage,
 )
 from praxis.protocol.permission import PermissionContext
@@ -52,10 +52,9 @@ from praxis.protocol.tools import (
     ResolvedUse,
     ResultStatus,
     Tool,
-    ToolCall,
     ToolDefinition,
     ToolEffect,
-    ToolResult,
+    ToolReturn,
     ToolValidationError,
 )
 from praxis.store.log import ItemEntry, Store
@@ -63,6 +62,7 @@ from praxis.store.memory import put_state_enveloped
 from praxis.store.turns import create_turn
 from praxis.tools.builtins.memory_tools import create_read_memory_tool
 from tests.praxis.acceptance.test_background_host import HostCLI
+from tests.praxis.tool_facts import dispatch
 
 THREAD = "thread-1"
 TURN = "turn-1"
@@ -181,13 +181,13 @@ def _turn_deps(
     )
 
 
-def _run_tool(tool: Tool, arguments: dict[str, Any]) -> ToolResult:
+def _run_tool(tool: Tool, arguments: dict[str, Any]) -> ToolReturn:
     return asyncio.run(tool.run(arguments, ToolExecContext()))
 
 
-def _payload(result: ToolResult) -> dict[str, Any]:
-    assert result.status is ResultStatus.OK and not result.is_error
-    value = json.loads(result.text)
+def _payload(result: ToolReturn) -> dict[str, Any]:
+    assert result.status is ResultStatus.OK and not (result.error is not None)
+    value = json.loads(result.output)
     assert isinstance(value, dict)
     return value
 
@@ -455,12 +455,12 @@ def test_read_memory_reads_current_state_not_a_frozen_snapshot() -> None:
 def test_read_memory_disabled_state_reports_error() -> None:
     none_tool = create_read_memory_tool(lambda: None)
     result = _run_tool(none_tool, {})
-    assert result.status is ResultStatus.ERROR and result.is_error
-    assert result.error_code == "memory_disabled"
+    assert result.status is ResultStatus.ERROR and (result.error is not None)
+    assert result.error.code == "memory_disabled"
 
     off_tool = create_read_memory_tool(lambda: _state(use_memories=False))
     off_result = _run_tool(off_tool, {})
-    assert off_result.status is ResultStatus.ERROR and off_result.error_code == "memory_disabled"
+    assert off_result.status is ResultStatus.ERROR and off_result.error.code == "memory_disabled"
 
 
 def test_read_memory_output_limit_is_262144_bytes(
@@ -485,11 +485,11 @@ def test_read_memory_output_limit_is_262144_bytes(
         policy_revision=policy.revision,
     )
 
-    result = asyncio.run(execute(ToolCall("c1", "read_memory", {}), ctx))
+    result = asyncio.run(dispatch(ToolCall("c1", "read_memory", {}), ctx))
 
     assert result.status is ResultStatus.OK
-    assert result.truncated is True
-    assert len(result.text.encode("utf-8")) <= 262_144
+    assert result.evidence["output_truncated"] is True
+    assert len(result.output.encode("utf-8")) <= 262_144
 
 
 def test_composition_registers_read_memory_only_when_memory_enabled(
@@ -519,7 +519,7 @@ def test_configure_use_off_is_visible_to_open_session_and_recall(tmp_path: Path)
     _seed_state(cli.workspace, _state([_entry("alpha")], generate_memories=False))
     tool_call = ModelResponse(
         content="",
-        tool_calls=(ModelToolCall(call_id="recall", name="read_memory", arguments={}),),
+        tool_calls=(ToolCall(call_id="recall", name="read_memory", input={}),),
         usage=_ZERO_USAGE,
         finish_reason="tool_calls",
     )
@@ -539,7 +539,7 @@ def test_configure_use_off_is_visible_to_open_session_and_recall(tmp_path: Path)
             assert adapter.last_request is not None
             assert all(not message.content.startswith(_HEADER) for message in adapter.last_request.messages)
             recall = next(item for item in session.items() if item.kind == ItemKind.TOOL_RESULT)
-            assert recall.payload["error_code"] == "memory_disabled"
+            assert recall.payload["error"]["code"] == "memory_disabled"
             view = read_memory_status(session.store, session.tools)
             assert view.version == changed["version"] == 2 and view.use_memories is False
             assert [entry.key for entry in view.entries] == ["alpha"]
@@ -554,7 +554,7 @@ def test_configure_use_off_removes_navigation_from_the_next_request_in_the_same_
     _seed_state(cli.workspace, _state([_entry("alpha")], generate_memories=False))
     tool_call = ModelResponse(
         content="",
-        tool_calls=(ModelToolCall(call_id="recall", name="read_memory", arguments={}),),
+        tool_calls=(ToolCall(call_id="recall", name="read_memory", input={}),),
         usage=_ZERO_USAGE,
         finish_reason="tool_calls",
     )
@@ -588,7 +588,7 @@ def test_configure_use_off_removes_navigation_from_the_next_request_in_the_same_
             release_request.set()
             assert (await asyncio.wait_for(running, timeout=5)).status is TurnStatus.COMPLETED
             recall = next(item for item in session.items() if item.kind == ItemKind.TOOL_RESULT)
-            assert recall.payload["error_code"] == "memory_disabled"
+            assert recall.payload["error"]["code"] == "memory_disabled"
             assert has_navigation == [True, False]
         finally:
             release_request.set()
@@ -636,15 +636,8 @@ def test_configure_before_first_turn_in_custom_db_preserves_memory_assembly_boun
 
 def _approval_tool() -> Tool:
     """DESTRUCTIVE 工具 ⇒ on-request 下先 PAUSED,resume(approval) 后执行。"""
-    async def run(
-        arguments: dict[str, JsonValue], exec_ctx: ToolExecContext
-    ) -> ToolResult:
-        return ToolResult(
-            tool_call_id="pending",
-            tool_name="needs_approval",
-            content=(),
-            status=ResultStatus.OK,
-        )
+    async def run(arguments: dict[str, JsonValue], exec_ctx: ToolExecContext) -> ToolReturn:
+        return ToolReturn(output="")
 
     def resolve_use(arguments: dict[str, JsonValue]) -> ResolvedUse:
         return ResolvedUse(effects=frozenset({ToolEffect.DESTRUCTIVE}), targets=())
@@ -706,7 +699,7 @@ def test_three_entrypoints_model_cli_resume_navigation_identical(workspace: Path
         [
             ModelResponse(
                 content="",
-                tool_calls=(ModelToolCall(call_id="c1", name="needs_approval", arguments={}),),
+                tool_calls=(ToolCall(call_id="c1", name="needs_approval", input={}),),
                 usage=_ZERO_USAGE,
                 finish_reason="tool_calls",
             ),
@@ -752,7 +745,7 @@ def test_cross_process_resume_rebuilds_memory_navigation_and_enqueue(workspace: 
         [
             ModelResponse(
                 content="",
-                tool_calls=(ModelToolCall(call_id="c1", name="needs_approval", arguments={}),),
+                tool_calls=(ToolCall(call_id="c1", name="needs_approval", input={}),),
                 usage=_ZERO_USAGE,
                 finish_reason="tool_calls",
             )

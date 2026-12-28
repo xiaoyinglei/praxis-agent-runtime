@@ -52,7 +52,7 @@ _THREAD_ID = "accept-kill9-command-inflight"
 def _tool_resp(call_id: str, name: str, arguments: Mapping[str, Any]) -> dict[str, Any]:
     return {
         "content": f"call {name}",
-        "tool_calls": [{"call_id": call_id, "name": name, "arguments": dict(arguments)}],
+        "tool_calls": [{"type": "tool_call", "call_id": call_id, "name": name, "input": dict(arguments)}],
         "usage": {"input_tokens": 2, "output_tokens": 2},
         "finish_reason": "tool_calls",
     }
@@ -100,14 +100,14 @@ def _open_store(workspace: Path) -> Store:
 
 
 def _calls(items: Sequence[Item], call_id: str) -> list[Item]:
-    return [i for i in items if i.kind == ItemKind.TOOL_CALL and i.payload.get("call_id") == call_id]
+    return [i for i in items if i.kind == ItemKind.TOOL_DISPATCH and i.payload.get("call_id") == call_id]
 
 
 def _running_session(items: Sequence[Item]) -> Mapping[str, Any] | None:
     for item in items:
         if item.kind != ItemKind.TOOL_RESULT or item.payload.get("call_id") != "c1":
             continue
-        metadata = item.payload.get("metadata")
+        metadata = item.payload.get("evidence")
         if isinstance(metadata, Mapping) and metadata.get("state") == "running":
             return metadata
     return None
@@ -237,8 +237,8 @@ def test_kill9_during_background_command_sweeps_orphan_group(tmp_path: Path) -> 
             await sessions.aclose()
 
     result = asyncio.run(_manage())
-    assert result.is_error is True
-    assert result.error_code == "command_session_lost"
+    assert (result.error is not None) is True
+    assert result.error.code == "command_session_lost"
 
     # 2) 真实清扫:宿主已死、pgid/命令行匹配 ⇒ 整组 SIGTERM→SIGKILL、删 marker。
     summaries = sweep_orphan_command_jobs(kill_group=signal_group)

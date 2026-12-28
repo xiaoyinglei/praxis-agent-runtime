@@ -29,12 +29,12 @@ from praxis.adapters.models.scripted import ScriptedAdapter  # noqa: E402
 from praxis.interfaces.sdk import open_session  # noqa: E402
 from praxis.protocol.items import ItemKind  # noqa: E402
 from praxis.protocol.json import JsonValue  # noqa: E402
+from praxis.protocol.messages import ToolCall
 from praxis.protocol.models import (  # noqa: E402
     ModelEvent,
     ModelMessage,
     ModelResponse,
     ModelSettings,
-    ModelToolCall,
     Usage,
     WireRequest,
     assemble_model_events,
@@ -46,11 +46,9 @@ from praxis.protocol.tools import (  # noqa: E402
     CancellationMode,
     InterruptBehavior,
     ResolvedUse,
-    ResultStatus,
     Tool,
-    ToolContentBlock,
     ToolDefinition,
-    ToolResult,
+    ToolReturn,
 )
 
 _CHILD_MARKER = "[child]"
@@ -58,8 +56,7 @@ _CHILD_MARKER = "[child]"
 
 def _to_response(spec: Mapping[str, Any]) -> ModelResponse:
     calls = tuple(
-        ModelToolCall(call_id=c["call_id"], name=c["name"], arguments=dict(c["arguments"]))
-        for c in spec.get("tool_calls", [])
+        ToolCall(call_id=c["call_id"], name=c["name"], input=dict(c["input"])) for c in spec.get("tool_calls", [])
     )
     usage = spec.get("usage", {"input_tokens": 1, "output_tokens": 1})
     return ModelResponse(
@@ -97,19 +94,14 @@ class _Router:
 def _hold_tool(workspace: Path) -> Tool:
     """子保持缝:轮询永不出现的 hold-marker,子持续 running(idempotent=False)。"""
 
-    async def run(arguments: Mapping[str, JsonValue], exec_ctx: ToolExecContext) -> ToolResult:
+    async def run(arguments: Mapping[str, JsonValue], exec_ctx: ToolExecContext) -> ToolReturn:
         marker = workspace / "hold-marker"
         deadline = time.monotonic() + 50.0
         while time.monotonic() < deadline:
             if marker.exists():
                 break
             await asyncio.sleep(0.05)
-        return ToolResult(
-            tool_call_id="pending",
-            tool_name="child_hold",
-            content=(ToolContentBlock(type="text", data={"text": "hold finished"}),),
-            status=ResultStatus.OK,
-        )
+        return ToolReturn(output="hold finished")
 
     return Tool(
         definition=ToolDefinition(
