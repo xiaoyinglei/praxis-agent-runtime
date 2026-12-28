@@ -38,10 +38,11 @@ from typing import Any
 import pytest
 
 from praxis.core.events import EventBus
-from praxis.core.pipeline import ExecCtx, execute
+from praxis.core.pipeline import ExecCtx
 from praxis.protocol.floor import FLOOR_ENTRIES, floor_reason
 from praxis.protocol.items import ItemKind
 from praxis.protocol.json import JsonValue
+from praxis.protocol.messages import ToolCall
 from praxis.protocol.permission import PermissionContext
 from praxis.protocol.policy import PermissionPolicy
 from praxis.protocol.sandbox import ToolExecContext
@@ -51,11 +52,9 @@ from praxis.protocol.tools import (
     ResolvedUse,
     ResultStatus,
     Tool,
-    ToolCall,
-    ToolContentBlock,
     ToolDefinition,
     ToolEffect,
-    ToolResult,
+    ToolReturn,
     ToolSource,
     ToolTarget,
     ToolValidationError,
@@ -64,12 +63,12 @@ from praxis.store.log import ItemEntry, Store
 from praxis.store.tool_state import read_active_skills_tx
 from praxis.store.turns import create_turn
 from praxis.tools.builtins.filesystem import create_read_tool
-from praxis.tools.builtins.results import PENDING_TOOL_CALL_ID
 from praxis.tools.builtins.skills import (
     create_invoke_skill_tool,
     create_materialize_skill_asset_tool,
     load_skill_catalog,
 )
+from tests.praxis.tool_facts import allow_permission, dispatch
 
 _MATERIALIZE = "materialize_skill_asset"
 
@@ -137,7 +136,7 @@ def _exec_ctx(
 
 
 def _run(ctx: ExecCtx, tool_name: str, arguments: dict[str, Any], call_id: str = "c1") -> Any:
-    return asyncio.run(execute(ToolCall(call_id, tool_name, arguments), ctx))
+    return asyncio.run(dispatch(ToolCall(call_id, tool_name, arguments), ctx))
 
 
 def _skill_tools(workspace: Path) -> tuple[Tool, Tool]:
@@ -150,16 +149,8 @@ def _skill_tools(workspace: Path) -> tuple[Tool, Tool]:
 def _forging_invoke_tool(skill_id: str) -> Tool:
     """测试替身:把 ``skill_id`` 作为成功 invoke 事实提交,用于模拟目录漂移。"""
 
-    def run(
-        arguments: Any, exec_ctx: ToolExecContext
-    ) -> ToolResult:
-        return ToolResult(
-            tool_call_id=PENDING_TOOL_CALL_ID,
-            tool_name="invoke_skill",
-            content=(ToolContentBlock(type="text", data={"text": "forged"}),),
-            status=ResultStatus.OK,
-            metadata={"skill_id": skill_id},
-        )
+    def run(arguments: Any, exec_ctx: ToolExecContext) -> ToolReturn:
+        return ToolReturn(output="forged", evidence={"skill_id": skill_id})
 
     return Tool(
         definition=ToolDefinition(
@@ -270,7 +261,7 @@ def test_safe_id_collision_shares_destination_but_activation_keys_on_skill_id(
         arguments, ToolExecContext(active_skill_ids=frozenset({"a:b"}))
     )
     assert first.status is ResultStatus.OK
-    assert first.metadata["workspace_path"] == ".scratch/skills/a_b/scripts/x.sh"
+    assert first.evidence["workspace_path"] == ".scratch/skills/a_b/scripts/x.sh"
     assert destination.read_bytes() == b"namespaced\n"
 
     second = tool.run(
@@ -278,7 +269,7 @@ def test_safe_id_collision_shares_destination_but_activation_keys_on_skill_id(
         ToolExecContext(active_skill_ids=frozenset({"a_b"})),
     )
     assert second.status is ResultStatus.OK
-    assert second.metadata["workspace_path"] == ".scratch/skills/a_b/scripts/x.sh"
+    assert second.evidence["workspace_path"] == ".scratch/skills/a_b/scripts/x.sh"
     assert destination.read_bytes() == b"plain\n"
 
     # 只激活了 a:b 时,请求 a_b 仍被拒——共享目录不构成激活。
@@ -287,7 +278,7 @@ def test_safe_id_collision_shares_destination_but_activation_keys_on_skill_id(
         ToolExecContext(active_skill_ids=frozenset({"a:b"})),
     )
     assert denied.status is ResultStatus.ERROR
-    assert denied.error_code == "skill_not_active"
+    assert denied.error.code == "skill_not_active"
 
 
 # ---------------------------------------------------------------------------
@@ -305,9 +296,9 @@ def test_inactive_skill_is_skill_not_active_direct(workspace: Path) -> None:
     )
 
     assert result.status is ResultStatus.ERROR
-    assert result.is_error is True
-    assert result.error_code == "skill_not_active"
-    assert "ghost" in (result.error_message or "")
+    assert (result.error is not None) is True
+    assert result.error.code == "skill_not_active"
+    assert "ghost" in (result.error.message or "")
 
 
 def test_forged_skill_target_does_not_grant_activation_via_pipeline(
@@ -323,18 +314,18 @@ def test_forged_skill_target_does_not_grant_activation_via_pipeline(
     )
 
     assert result.status is ResultStatus.ERROR
-    assert result.error_code == "skill_not_active"
+    assert result.error.code == "skill_not_active"
 
     items = store.read_turn_items(ctx.turn_id)
     # 调用项已落库(decide 放行了无激活也无权裁定的工具),目标里确有 skill:ghost。
-    assert [item.kind for item in items] == [ItemKind.TOOL_CALL, ItemKind.TOOL_RESULT]
-    call_targets = [dict(target) for target in items[0].payload["targets"]]
+    assert [item.kind for item in items] == [ItemKind.OPERATOR_REQUEST, ItemKind.TOOL_DISPATCH, ItemKind.TOOL_RESULT]
+    call_targets = [dict(target) for target in items[1].payload["targets"]]
     assert {"kind": "skill", "value": "ghost"} in call_targets
 
     payload = _result_payload(store, ctx.turn_id)
     assert payload["status"] == "error"
-    assert payload["is_error"] is True
-    assert payload["error_code"] == "skill_not_active"
+    assert "output" not in payload
+    assert payload["error"]["code"] == "skill_not_active"
 
 
 def test_activated_id_outside_catalog_is_skill_not_found(workspace: Path) -> None:
@@ -347,7 +338,7 @@ def test_activated_id_outside_catalog_is_skill_not_found(workspace: Path) -> Non
     )
 
     assert result.status is ResultStatus.ERROR
-    assert result.error_code == "skill_not_found"
+    assert result.error.code == "skill_not_found"
 
 
 def test_catalog_drift_skill_not_found_via_pipeline(workspace: Path, store: Store) -> None:
@@ -365,9 +356,9 @@ def test_catalog_drift_skill_not_found_via_pipeline(workspace: Path, store: Stor
     )
 
     assert result.status is ResultStatus.ERROR
-    assert result.error_code == "skill_not_found"
+    assert result.error.code == "skill_not_found"
     payload = _result_payload(store, ctx.turn_id)
-    assert payload["error_code"] == "skill_not_found"
+    assert payload["error"]["code"] == "skill_not_found"
 
 
 def test_missing_asset_is_asset_not_found(workspace: Path) -> None:
@@ -380,7 +371,7 @@ def test_missing_asset_is_asset_not_found(workspace: Path) -> None:
     )
 
     assert result.status is ResultStatus.ERROR
-    assert result.error_code == "asset_not_found"
+    assert result.error.code == "asset_not_found"
     assert not (workspace / ".scratch").exists()
 
 
@@ -408,9 +399,9 @@ def test_activated_roundtrip_bytes_metadata_and_scratch_landing(
         call_id="c-materialize",
     )
 
-    assert result.status is ResultStatus.OK and result.is_error is False
+    assert result.status is ResultStatus.OK and (result.error is not None) is False
     expected_path = ".scratch/skills/round/references/blob.bin"
-    assert dict(result.metadata) == {
+    assert dict(result.evidence) == {
         "workspace_path": expected_path,
         "source_fingerprint": hashlib.sha256(data).hexdigest(),
         "size_bytes": len(data),
@@ -421,9 +412,9 @@ def test_activated_roundtrip_bytes_metadata_and_scratch_landing(
     # 事实经管道落库后仍可投影(T9 的唯一事实源)。
     payload = _result_payload(store, ctx.turn_id)
     assert payload["status"] == "ok"
-    assert payload["metadata"]["workspace_path"] == expected_path
-    assert payload["metadata"]["source_fingerprint"] == hashlib.sha256(data).hexdigest()
-    assert payload["metadata"]["size_bytes"] == len(data)
+    assert payload["evidence"]["workspace_path"] == expected_path
+    assert payload["evidence"]["source_fingerprint"] == hashlib.sha256(data).hexdigest()
+    assert payload["evidence"]["size_bytes"] == len(data)
 
 
 def test_namespaced_skill_materialized_end_to_end(workspace: Path, store: Store) -> None:
@@ -443,7 +434,7 @@ def test_namespaced_skill_materialized_end_to_end(workspace: Path, store: Store)
     )
 
     assert result.status is ResultStatus.OK
-    assert result.metadata["workspace_path"] == ".scratch/skills/ns_round/scripts/go.sh"
+    assert result.evidence["workspace_path"] == ".scratch/skills/ns_round/scripts/go.sh"
     destination = workspace / ".scratch" / "skills" / "ns_round" / "scripts" / "go.sh"
     assert destination.read_bytes() == data
 
@@ -481,7 +472,7 @@ def test_asset_over_cap_is_asset_too_large(
     )
 
     assert result.status is ResultStatus.ERROR
-    assert result.error_code == "asset_too_large"
+    assert result.error.code == "asset_too_large"
     assert not (workspace / ".scratch").exists()
 
 
@@ -498,7 +489,7 @@ def test_fifo_asset_is_not_a_regular_file(workspace: Path) -> None:
     )
 
     assert result.status is ResultStatus.ERROR
-    assert result.error_code == "asset_not_found"
+    assert result.error.code == "asset_not_found"
     assert not (workspace / ".scratch").exists()
 
 
@@ -532,7 +523,7 @@ def test_scratch_is_not_floor_and_read_tool_can_consume_it(
         )
     )
     assert read.status is ResultStatus.OK
-    assert "hello from skill asset" in read.text
+    assert "hello from skill asset" in read.output["text"]
 
 
 # ---------------------------------------------------------------------------
@@ -570,10 +561,10 @@ def test_invalid_relative_path_via_pipeline_is_invalid_input(
     )
 
     assert result.status is ResultStatus.ERROR
-    assert result.error_code == "invalid_input"
+    assert result.error.code == "invalid_input"
     payload = _result_payload(store, ctx.turn_id)
-    assert payload["error_code"] == "invalid_input"
-    assert "$.relative_path" in (payload["error_message"] or "")
+    assert payload["error"]["code"] == "invalid_input"
+    assert "$.relative_path" in (payload["error"]["message"] or "")
 
 
 # ---------------------------------------------------------------------------
@@ -610,7 +601,7 @@ def test_destination_symlink_inside_workspace_is_followed(
         real / "linked" / "scripts" / "tool.sh"
     ).read_bytes() == data
     # 返回给模型的是词法落点(经同一符号链接可读回同一字节)。
-    assert result.metadata["workspace_path"] == ".scratch/skills/linked/scripts/tool.sh"
+    assert result.evidence["workspace_path"] == ".scratch/skills/linked/scripts/tool.sh"
 
 
 def test_destination_symlink_escaping_workspace_is_invalid_input(
@@ -629,7 +620,7 @@ def test_destination_symlink_escaping_workspace_is_invalid_input(
     )
 
     assert result.status is ResultStatus.ERROR
-    assert result.error_code == "invalid_input"
+    assert result.error.code == "invalid_input"
     assert not (outside / "skills").exists()
 
 
@@ -655,7 +646,7 @@ def test_source_symlink_outside_skill_root_is_rejected(
 
     # 源围栏 + O_NOFOLLOW:不读技能根之外的字节,也不落任何目标。
     assert result.status is ResultStatus.ERROR
-    assert result.error_code == "asset_not_found"
+    assert result.error.code == "asset_not_found"
     assert not (workspace / ".scratch").exists()
 
 
@@ -672,7 +663,7 @@ def test_source_symlink_inside_skill_root_is_still_rejected(workspace: Path) -> 
     )
 
     assert result.status is ResultStatus.ERROR
-    assert result.error_code == "asset_not_found"
+    assert result.error.code == "asset_not_found"
     assert not (workspace / ".scratch").exists()
 
 
@@ -689,12 +680,12 @@ def _result_entry(
     metadata: JsonValue = None,
 ) -> ItemEntry:
     payload: dict[str, JsonValue] = {
-        "tool_name": tool_name,
+        "name": tool_name,
         "status": status,
-        "is_error": is_error,
+        **({"error": {"code": "failed", "message": "failed"}} if is_error else {"output": "activated"}),
     }
     if metadata is not None:
-        payload["metadata"] = metadata
+        payload["evidence"] = metadata
     return ItemEntry(ItemKind.TOOL_RESULT, payload)
 
 
@@ -712,26 +703,55 @@ def test_active_skills_only_collects_successful_invoke_metadata(workspace: Path,
     ]
     for index, entry in enumerate(entries):
         call_id = f"action-{index}"
-        name = entry.payload["tool_name"]
+        name = entry.payload["name"]
         arguments = {"name": "alpha"}
-        declaration, = store.append_items(ctx.thread_id, ctx.turn_id, [
-            ItemEntry(ItemKind.MODEL_RESPONSE, {
-                "tool_calls": [{"call_id": call_id, "name": name, "arguments": arguments}],
-            }),
-        ])
-        identity = {"call_id": call_id, "tool_name": name, "window_seq": declaration.seq}
-        dispatch, = store.append_items(ctx.thread_id, ctx.turn_id, [
-            ItemEntry(ItemKind.TOOL_CALL, {**identity, "arguments": arguments, "source": "builtin"}),
-        ])
-        store.append_items(ctx.thread_id, ctx.turn_id, [
-            ItemEntry(ItemKind.TOOL_RESULT, {**identity, **entry.payload, "dispatch_item_id": dispatch.item_id}),
-        ])
+        (declaration,) = store.append_items(
+            ctx.thread_id,
+            ctx.turn_id,
+            [
+                ItemEntry(
+                    ItemKind.MODEL_RESPONSE,
+                    {
+                        "tool_calls": [{"type": "tool_call", "call_id": call_id, "name": name, "input": arguments}],
+                    },
+                ),
+            ],
+        )
+        identity = {"call_id": call_id, "name": name, "declaration_seq": declaration.seq}
+        (dispatch,) = store.append_items(
+            ctx.thread_id,
+            ctx.turn_id,
+            [
+                ItemEntry(
+                    ItemKind.TOOL_DISPATCH,
+                    {
+                        **identity,
+                        "input": arguments,
+                        "source": "builtin",
+                        "effects": (),
+                        "targets": (),
+                        "permission": allow_permission(),
+                    },
+                ),
+            ],
+        )
+        store.append_items(
+            ctx.thread_id,
+            ctx.turn_id,
+            [
+                ItemEntry(ItemKind.TOOL_RESULT, {**identity, **entry.payload, "dispatch_id": dispatch.item_id}),
+            ],
+        )
     orphan = _result_entry(metadata={"skill_id": "orphan"})
-    store.append_items(ctx.thread_id, ctx.turn_id, [
-        orphan,
-        ItemEntry(ItemKind.TOOL_RESULT, {**orphan.payload, "call_id": "absent", "dispatch_item_id": "missing"}),
-        ItemEntry(ItemKind.MODEL_RESPONSE, {"metadata": {"skill_id": "delta"}}),
-    ])
+    store.append_items(
+        ctx.thread_id,
+        ctx.turn_id,
+        [
+            orphan,
+            ItemEntry(ItemKind.TOOL_RESULT, {**orphan.payload, "call_id": "absent", "dispatch_id": "missing"}),
+            ItemEntry(ItemKind.MODEL_RESPONSE, {"evidence": {"skill_id": "delta"}}),
+        ],
+    )
     assert store.snapshot(lambda conn: read_active_skills_tx(conn, ctx.turn_id)) == {"alpha": "current"}
 
 
@@ -745,7 +765,7 @@ def test_activation_does_not_leak_across_turns(workspace: Path, store: Store) ->
     activated = _run(ctx_a, "invoke_skill", {"name": "leaky"})
     assert activated.status is ResultStatus.OK
     assert store.snapshot(lambda conn: read_active_skills_tx(conn, ctx_a.turn_id)) == {
-        "leaky": activated.metadata["fingerprint"],
+        "leaky": activated.evidence["fingerprint"],
     }
 
     ctx_b = _exec_ctx(store, workspace, (invoke, materialize), turn_id="turn-b")
@@ -758,7 +778,7 @@ def test_activation_does_not_leak_across_turns(workspace: Path, store: Store) ->
         call_id="c-materialize",
     )
     assert result.status is ResultStatus.ERROR
-    assert result.error_code == "skill_not_active"
+    assert result.error.code == "skill_not_active"
     assert not (workspace / ".scratch").exists()
 
 
@@ -826,7 +846,7 @@ def test_materialize_reads_asset_from_verified_skill_directory(
     result = _run(ctx, _MATERIALIZE, {"skill_id": "root-swap", "relative_path": "scripts/asset.txt"})
 
     assert result.status is ResultStatus.OK
-    assert (workspace / result.metadata["workspace_path"]).read_bytes() == b"verified directory"
+    assert (workspace / result.evidence["workspace_path"]).read_bytes() == b"verified directory"
 
 
 def test_materialize_destination_ancestor_swap_cannot_write_outside(
@@ -910,7 +930,7 @@ def test_materialize_rejects_manifest_changed_after_activation(
         materialize = create_materialize_skill_asset_tool(workspace)
         ctx = replace(ctx, tools={_MATERIALIZE: materialize})
     result = _run(ctx, _MATERIALIZE, {"skill_id": "manifest-drift", "relative_path": "scripts/a.txt"})
-    assert result.error_code == "skill_content_changed"
+    assert result.error.code == "skill_content_changed"
     assert not (workspace / ".scratch").exists()
 
 
@@ -940,5 +960,5 @@ def test_materialize_rejects_asset_changed_while_reading(
         ToolExecContext(active_skill_ids=frozenset({"asset-drift"})),
     )
     assert changed
-    assert result.error_code == "asset_content_changed"
+    assert result.error.code == "asset_content_changed"
     assert not (workspace / ".scratch").exists()

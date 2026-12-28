@@ -23,10 +23,11 @@ import pytest
 
 from praxis import composition
 from praxis.core import permission
-from praxis.core.pipeline import ExecCtx, execute
+from praxis.core.pipeline import ExecCtx
 from praxis.interfaces.sdk import ScriptedAdapter, open_session
 from praxis.protocol.items import ItemKind
-from praxis.protocol.models import ModelResponse, ModelToolCall, Usage
+from praxis.protocol.messages import ToolCall
+from praxis.protocol.models import ModelResponse, Usage
 from praxis.protocol.permission import PermissionContext, PermissionUpdate, SandboxAvailability
 from praxis.protocol.policy import (
     NetworkPolicy,
@@ -40,7 +41,6 @@ from praxis.protocol.tools import (
     CancellationMode,
     InterruptBehavior,
     ResultStatus,
-    ToolCall,
     ToolEffect,
     ToolValidationError,
 )
@@ -53,6 +53,7 @@ from praxis.tools.builtins.filesystem import (
 )
 from praxis.tools.builtins.search import create_search_text_tool
 from praxis.tools.builtins.search_worker import LIMITS
+from tests.praxis.tool_facts import dispatch
 
 
 def _fake_sandbox(permissions: PermissionContext | None = None) -> ToolExecContext:
@@ -97,26 +98,26 @@ def test_read_pages_and_next_offset(tmp_path: Path) -> None:
     (tmp_path / "f.txt").write_text("a" * 100)
     tool = create_read_tool(tmp_path)
     r = run(tool, {"path": "f.txt", "max_bytes": 40})
-    assert r.text == "a" * 40
-    assert r.metadata["next_offset"] == 40
-    assert r.truncated
+    assert r.output["text"] == "a" * 40
+    assert r.evidence["next_offset"] == 40
+    assert r.output["truncated"]
     # 续页直到读完:offset 链必须精确覆盖 100 字节
-    offset = r.metadata["next_offset"]
-    total = len(r.text)
+    offset = r.evidence["next_offset"]
+    total = len(r.output["text"])
     while offset is not None:
         r = run(tool, {"path": "f.txt", "offset": offset, "max_bytes": 40})
-        total += len(r.text)
-        offset = r.metadata["next_offset"]
+        total += len(r.output["text"])
+        offset = r.evidence["next_offset"]
     assert total == 100
-    assert r.metadata["size_bytes"] == 100
+    assert r.evidence["size_bytes"] == 100
 
 
 def test_read_missing_file(tmp_path: Path) -> None:
     tool = create_read_tool(tmp_path)
     r = run(tool, {"path": "nope.txt"})
     assert r.status is ResultStatus.ERROR
-    assert r.is_error
-    assert r.error_code == "not_found"
+    assert r.error is not None
+    assert r.error.code == "not_found"
 
 
 def test_read_binary_file(tmp_path: Path) -> None:
@@ -124,33 +125,32 @@ def test_read_binary_file(tmp_path: Path) -> None:
     tool = create_read_tool(tmp_path)
     r = run(tool, {"path": "blob.bin"})
     assert r.status is ResultStatus.ERROR
-    assert r.error_code == "binary_file"
-    assert r.metadata["is_binary"]
-    assert r.metadata["size_bytes"] == 64
+    assert r.error.code == "binary_file"
+    assert r.evidence["is_binary"]
+    assert r.evidence["size_bytes"] == 64
 
 
-def test_pending_tool_call_id_convention(tmp_path: Path) -> None:
-    # Task 12 管道写 item 时替换真实 call id;工具层只放占位符
+def test_runner_cannot_supply_call_identity(tmp_path: Path) -> None:
     (tmp_path / "f.txt").write_text("hello")
     r = run(create_read_tool(tmp_path), {"path": "f.txt"})
-    assert r.tool_call_id == "pending"
-    assert r.tool_name == "read"
+    assert not hasattr(r, "call_id") and not hasattr(r, "name")
+    assert r.public("real").call_id == "real"
 
 
 def test_read_byte_mode_metadata_shape_unchanged(tmp_path: Path) -> None:
     # 行模式不得污染字节模式 metadata:既有四个键一字不改
     (tmp_path / "f.txt").write_text("a" * 10)
     r = run(create_read_tool(tmp_path), {"path": "f.txt", "max_bytes": 5})
-    assert set(r.metadata) == {"is_binary", "size_bytes", "next_offset", "truncated"}
+    assert set(r.evidence) == {"is_binary", "size_bytes", "next_offset", "truncated"}
 
 
 def test_read_byte_mode_multibyte_boundary_no_replacement_char(tmp_path: Path) -> None:
     # max_bytes=4 切在"你"(3 字节)与"好"之间:页尾不得产出 U+FFFD
     (tmp_path / "cn.txt").write_text("你好世界", encoding="utf-8")
     r = run(create_read_tool(tmp_path), {"path": "cn.txt", "max_bytes": 4})
-    assert "�" not in r.text
-    assert r.text == "你"
-    assert r.metadata["next_offset"] == 3
+    assert "�" not in r.output["text"]
+    assert r.output["text"] == "你"
+    assert r.evidence["next_offset"] == 3
 
 
 # ---------------------------------------------------------------------------
@@ -162,40 +162,40 @@ def test_read_lines_returns_line_metadata(tmp_path: Path) -> None:
     (tmp_path / "f.txt").write_text("one\ntwo\nthree\nfour\n")
     r = run(create_read_tool(tmp_path), {"path": "f.txt", "start_line": 2, "max_lines": 2})
     assert r.status is ResultStatus.OK
-    assert r.text == "two\nthree"
-    assert r.metadata["start_line"] == 2
-    assert r.metadata["end_line"] == 3
-    assert r.metadata["next_start_line"] == 4
-    assert r.metadata["line_count"] == 2
-    assert r.truncated
+    assert r.output["text"] == "two\nthree"
+    assert r.evidence["start_line"] == 2
+    assert r.evidence["end_line"] == 3
+    assert r.evidence["next_start_line"] == 4
+    assert r.evidence["line_count"] == 2
+    assert r.output["truncated"]
 
 
 def test_read_lines_max_lines_alone_starts_at_line_one(tmp_path: Path) -> None:
     (tmp_path / "f.txt").write_text("one\ntwo\nthree\n")
     r = run(create_read_tool(tmp_path), {"path": "f.txt", "max_lines": 1})
-    assert r.text == "one"
-    assert r.metadata["start_line"] == 1
-    assert r.metadata["end_line"] == 1
-    assert r.metadata["next_start_line"] == 2
+    assert r.output["text"] == "one"
+    assert r.evidence["start_line"] == 1
+    assert r.evidence["end_line"] == 1
+    assert r.evidence["next_start_line"] == 2
 
 
 def test_read_lines_to_eof_has_no_next_start_line(tmp_path: Path) -> None:
     (tmp_path / "f.txt").write_text("one\ntwo\n")
     r = run(create_read_tool(tmp_path), {"path": "f.txt", "start_line": 1})
-    assert r.text == "one\ntwo"
-    assert r.metadata["line_count"] == 2
-    assert r.metadata["end_line"] == 2
-    assert r.metadata["next_start_line"] is None
-    assert not r.truncated
+    assert r.output["text"] == "one\ntwo"
+    assert r.evidence["line_count"] == 2
+    assert r.evidence["end_line"] == 2
+    assert r.evidence["next_start_line"] is None
+    assert not r.output["truncated"]
 
 
 def test_read_lines_without_trailing_newline_keeps_last_line(tmp_path: Path) -> None:
     (tmp_path / "f.txt").write_text("one\ntwo")
     r = run(create_read_tool(tmp_path), {"path": "f.txt", "start_line": 1, "max_lines": 5})
-    assert r.text == "one\ntwo"
-    assert r.metadata["line_count"] == 2
-    assert r.metadata["next_start_line"] is None
-    assert not r.truncated
+    assert r.output["text"] == "one\ntwo"
+    assert r.evidence["line_count"] == 2
+    assert r.evidence["next_start_line"] is None
+    assert not r.output["truncated"]
 
 
 def test_read_lines_trailing_newline_has_no_phantom_line(tmp_path: Path) -> None:
@@ -203,13 +203,13 @@ def test_read_lines_trailing_newline_has_no_phantom_line(tmp_path: Path) -> None
     tool = create_read_tool(tmp_path)
     (tmp_path / "one.txt").write_text("one\n")
     r = run(tool, {"path": "one.txt", "start_line": 1})
-    assert r.text == "one"
-    assert r.metadata["line_count"] == 1
-    assert r.metadata["next_start_line"] is None
+    assert r.output["text"] == "one"
+    assert r.evidence["line_count"] == 1
+    assert r.evidence["next_start_line"] is None
     (tmp_path / "blank.txt").write_text("one\n\n")
     r = run(tool, {"path": "blank.txt", "start_line": 1})
-    assert r.text == "one\n"
-    assert r.metadata["line_count"] == 2
+    assert r.output["text"] == "one\n"
+    assert r.evidence["line_count"] == 2
 
 
 def test_read_lines_beyond_eof_is_empty_result(tmp_path: Path) -> None:
@@ -217,12 +217,12 @@ def test_read_lines_beyond_eof_is_empty_result(tmp_path: Path) -> None:
     (tmp_path / "f.txt").write_text("one\ntwo\n")
     r = run(create_read_tool(tmp_path), {"path": "f.txt", "start_line": 9, "max_lines": 3})
     assert r.status is ResultStatus.OK
-    assert not r.is_error
-    assert r.text == ""
-    assert r.metadata["line_count"] == 0
-    assert r.metadata["end_line"] is None
-    assert r.metadata["next_start_line"] is None
-    assert not r.truncated
+    assert not (r.error is not None)
+    assert r.output["text"] == ""
+    assert r.evidence["line_count"] == 0
+    assert r.evidence["end_line"] is None
+    assert r.evidence["next_start_line"] is None
+    assert not r.output["truncated"]
 
 
 def test_read_lines_multibyte_utf8_no_replacement_char(tmp_path: Path) -> None:
@@ -231,21 +231,21 @@ def test_read_lines_multibyte_utf8_no_replacement_char(tmp_path: Path) -> None:
     (tmp_path / "cn.txt").write_text("\n".join(expected) + "\n", encoding="utf-8")
     tool = create_read_tool(tmp_path)
     r = run(tool, {"path": "cn.txt", "start_line": 5, "max_lines": 10})
-    assert "�" not in r.text
-    assert r.text.split("\n") == expected[4:14]
-    assert r.metadata["next_start_line"] == 15
+    assert "�" not in r.output["text"]
+    assert r.output["text"].split("\n") == expected[4:14]
+    assert r.evidence["next_start_line"] == 15
     # 续页同样不产生替换字符
     nxt = run(tool, {"path": "cn.txt", "start_line": 15, "max_lines": 10})
-    assert "�" not in nxt.text
-    assert nxt.text.split("\n") == expected[14:24]
+    assert "�" not in nxt.output["text"]
+    assert nxt.output["text"].split("\n") == expected[14:24]
 
 
 def test_read_lines_binary_file_is_result(tmp_path: Path) -> None:
     (tmp_path / "blob.bin").write_bytes(b"\x00\x01\x02\xff" * 16)
     r = run(create_read_tool(tmp_path), {"path": "blob.bin", "start_line": 1})
     assert r.status is ResultStatus.ERROR
-    assert r.error_code == "binary_file"
-    assert r.metadata["size_bytes"] == 64
+    assert r.error.code == "binary_file"
+    assert r.evidence["size_bytes"] == 64
 
 
 def test_read_lines_huge_single_line_is_bounded(tmp_path: Path) -> None:
@@ -255,16 +255,18 @@ def test_read_lines_huge_single_line_is_bounded(tmp_path: Path) -> None:
     r = run(create_read_tool(tmp_path), {"path": "huge.txt", "start_line": 1, "max_lines": 200})
     assert time.monotonic() - started < 3
     assert r.status is ResultStatus.OK
-    assert not (r.truncated and r.metadata["next_start_line"] == r.metadata["start_line"] and r.text == "")
-    assert r.metadata["line_exceeds_budget"] is True
-    assert r.metadata["line_count"] == 1
-    assert r.metadata["next_start_line"] == 2
-    assert r.truncated
-    assert "�" not in r.text
-    assert r.text.startswith("x")
-    assert "line exceeds the line-mode byte budget" in r.text
+    assert not (
+        r.output["truncated"] and r.evidence["next_start_line"] == r.evidence["start_line"] and r.output["text"] == ""
+    )
+    assert r.evidence["line_exceeds_budget"] is True
+    assert r.evidence["line_count"] == 1
+    assert r.evidence["next_start_line"] == 2
+    assert r.output["truncated"]
+    assert "�" not in r.output["text"]
+    assert r.output["text"].startswith("x")
+    assert "line exceeds the line-mode byte budget" in r.output["text"]
     # 预览仍受页预算约束(提示行不计入预算)
-    assert len(r.text.encode("utf-8")) < 1_000_000 + 200
+    assert len(r.output["text"].encode("utf-8")) < 1_000_000 + 200
 
 
 def test_read_lines_over_budget_line_advances_cursor(tmp_path: Path) -> None:
@@ -272,16 +274,16 @@ def test_read_lines_over_budget_line_advances_cursor(tmp_path: Path) -> None:
     (tmp_path / "f.txt").write_bytes(b"y" * 2_000_000 + b"\nsecond\n")
     tool = create_read_tool(tmp_path)
     first = run(tool, {"path": "f.txt", "start_line": 1, "max_lines": 200})
-    assert first.metadata["line_exceeds_budget"] is True
-    start = first.metadata["start_line"]
-    next_start = first.metadata["next_start_line"]
+    assert first.evidence["line_exceeds_budget"] is True
+    start = first.evidence["start_line"]
+    next_start = first.evidence["next_start_line"]
     assert next_start == start + 1  # 游标真的前进,不是自循环
-    assert not (first.truncated and next_start == start and first.text == "")
+    assert not (first.output["truncated"] and next_start == start and first.output["text"] == "")
     second = run(tool, {"path": "f.txt", "start_line": next_start, "max_lines": 200})
-    assert second.text == "second"
-    assert second.metadata["line_exceeds_budget"] is False
-    assert second.metadata["next_start_line"] is None
-    assert not second.truncated
+    assert second.output["text"] == "second"
+    assert second.evidence["line_exceeds_budget"] is False
+    assert second.evidence["next_start_line"] is None
+    assert not second.output["truncated"]
 
 
 def test_read_lines_million_line_file_is_bounded(tmp_path: Path) -> None:
@@ -289,16 +291,16 @@ def test_read_lines_million_line_file_is_bounded(tmp_path: Path) -> None:
     started = time.monotonic()
     r = run(create_read_tool(tmp_path), {"path": "many.txt", "start_line": 1, "max_lines": 200})
     assert time.monotonic() - started < 3
-    assert r.metadata["line_count"] == 200
-    assert r.metadata["next_start_line"] == 201
-    assert r.truncated
+    assert r.evidence["line_count"] == 200
+    assert r.evidence["next_start_line"] == 201
+    assert r.output["truncated"]
     # 翻到文件尾部附近也不得无界阻塞
     started = time.monotonic()
     tail = run(create_read_tool(tmp_path), {"path": "many.txt", "start_line": 999_900, "max_lines": 200})
     assert time.monotonic() - started < 3
-    assert tail.metadata["line_count"] == 101
-    assert tail.metadata["next_start_line"] is None
-    assert not tail.truncated
+    assert tail.evidence["line_count"] == 101
+    assert tail.evidence["next_start_line"] is None
+    assert not tail.output["truncated"]
 
 
 def test_read_lines_byte_budget_stops_on_whole_line(tmp_path: Path) -> None:
@@ -306,17 +308,17 @@ def test_read_lines_byte_budget_stops_on_whole_line(tmp_path: Path) -> None:
     (tmp_path / "wide.txt").write_text(("a" * 1_000 + "\n") * 1_200)
     r = run(create_read_tool(tmp_path), {"path": "wide.txt", "start_line": 1, "max_lines": 2_000})
     assert r.status is ResultStatus.OK
-    assert r.truncated
-    line_count = r.metadata["line_count"]
+    assert r.output["truncated"]
+    line_count = r.evidence["line_count"]
     assert 0 < line_count < 1_200
-    assert len(r.text.encode("utf-8")) <= 1_000_000
-    assert r.metadata["next_start_line"] == line_count + 1
+    assert len(r.output["text"].encode("utf-8")) <= 1_000_000
+    assert r.evidence["next_start_line"] == line_count + 1
     # 续页从收口处继续,不丢行也不重复
     nxt = run(
         create_read_tool(tmp_path),
-        {"path": "wide.txt", "start_line": r.metadata["next_start_line"], "max_lines": 2_000},
+        {"path": "wide.txt", "start_line": r.evidence["next_start_line"], "max_lines": 2_000},
     )
-    assert nxt.text.split("\n")[0] == "a" * 1_000
+    assert nxt.output["text"].split("\n")[0] == "a" * 1_000
 
 
 def test_read_rejects_mixed_line_and_byte_modes(tmp_path: Path) -> None:
@@ -355,27 +357,27 @@ def test_list_files_deterministic_sorted_entries(tmp_path: Path) -> None:
     r = run(tool, {"path": "."})
     assert r.status is ResultStatus.OK
     parsed = []
-    for line in r.text.split("\n"):
+    for line in r.output["text"].split("\n"):
         kind, size, relative = line.split("\t")
         assert kind in {"d", "f", "l"}
         assert int(size) >= 0
         parsed.append((kind, relative))
     # 每层按名字排序 + 前序深搜,目录列出并进入
     assert parsed == [("d", "a"), ("f", "a/inner.txt"), ("f", "b.txt")]
-    assert not r.metadata["truncated"]
-    assert r.metadata["next_cursor"] is None
+    assert not r.evidence["truncated"]
+    assert r.evidence["next_cursor"] is None
     # 同一输入两次调用输出逐字节相同
-    assert run(tool, {"path": "."}).text == r.text
+    assert run(tool, {"path": "."}).output["text"] == r.output["text"]
 
 
 def test_list_files_truncated_at_max_entries(tmp_path: Path) -> None:
     for name in ("a.txt", "b.txt", "c.txt", "d.txt", "e.txt"):
         (tmp_path / name).write_text(name)
     r = run(create_list_files_tool(tmp_path), {"max_entries": 3})
-    relative = [line.split("\t")[2] for line in r.text.split("\n")]
+    relative = [line.split("\t")[2] for line in r.output["text"].split("\n")]
     assert relative == ["a.txt", "b.txt", "c.txt"]
-    assert r.metadata["truncated"] is True
-    assert r.metadata["next_cursor"] == "d.txt"
+    assert r.evidence["truncated"] is True
+    assert r.evidence["next_cursor"] == "d.txt"
 
 
 def test_list_files_skips_floor_subtrees(tmp_path: Path) -> None:
@@ -385,7 +387,7 @@ def test_list_files_skips_floor_subtrees(tmp_path: Path) -> None:
         (tmp_path / name / "inside.txt").write_text("x")
     (tmp_path / "keep.txt").write_text("k")
     r = run(create_list_files_tool(tmp_path), {"path": ".", "include_hidden": True})
-    relative = [line.split("\t")[2] for line in r.text.split("\n")]
+    relative = [line.split("\t")[2] for line in r.output["text"].split("\n")]
     assert relative == ["keep.txt"]
 
 
@@ -395,7 +397,7 @@ def test_list_files_floor_match_is_casefolded(tmp_path: Path) -> None:
     (tmp_path / ".GIT" / "inside.txt").write_text("x")
     (tmp_path / "keep.txt").write_text("k")
     r = run(create_list_files_tool(tmp_path), {"path": ".", "include_hidden": True})
-    relative = [line.split("\t")[2] for line in r.text.split("\n")]
+    relative = [line.split("\t")[2] for line in r.output["text"].split("\n")]
     assert relative == ["keep.txt"]
 
 
@@ -406,7 +408,7 @@ def test_list_files_skips_nested_floor_subtree(tmp_path: Path) -> None:
     (tmp_path / "sub" / ".git" / "config").write_text("x")
     (tmp_path / "sub" / "keep.txt").write_text("k")
     r = run(create_list_files_tool(tmp_path), {"path": ".", "include_hidden": True})
-    relative = [line.split("\t")[2] for line in r.text.split("\n")]
+    relative = [line.split("\t")[2] for line in r.output["text"].split("\n")]
     assert relative == ["sub", "sub/keep.txt"]
 
 
@@ -422,7 +424,7 @@ def test_list_files_unreadable_directory_is_fail_open(tmp_path: Path) -> None:
             pytest.skip("permission bits not enforced for this user")
         r = run(create_list_files_tool(tmp_path), {"path": "."})
         assert r.status is ResultStatus.OK
-        relative = [line.split("\t")[2] for line in r.text.split("\n")]
+        relative = [line.split("\t")[2] for line in r.output["text"].split("\n")]
         assert "blocked" in relative
         assert "blocked/secret.txt" not in relative
         assert "ok.txt" in relative
@@ -439,11 +441,10 @@ def test_list_files_include_hidden_controls_dotfiles(tmp_path: Path) -> None:
     (tmp_path / ".secret").write_text("s")
     (tmp_path / "visible.txt").write_text("v")
     tool = create_list_files_tool(tmp_path)
-    hidden_off = [line.split("\t")[2] for line in run(tool, {"path": "."}).text.split("\n")]
+    hidden_off = [line.split("\t")[2] for line in run(tool, {"path": "."}).output["text"].split("\n")]
     assert hidden_off == ["visible.txt"]
     hidden_on = [
-        line.split("\t")[2]
-        for line in run(tool, {"path": ".", "include_hidden": True}).text.split("\n")
+        line.split("\t")[2] for line in run(tool, {"path": ".", "include_hidden": True}).output["text"].split("\n")
     ]
     assert hidden_on == [".secret", "visible.txt"]
 
@@ -461,7 +462,7 @@ def test_list_files_lists_symlinks_without_following(tmp_path: Path) -> None:
     (workspace / "file_link").symlink_to(workspace / "inner" / "f.txt")
 
     r = run(create_list_files_tool(workspace), {"path": "."})
-    lines = [line.split("\t") for line in r.text.split("\n")]
+    lines = [line.split("\t") for line in r.output["text"].split("\n")]
     by_path = {relative: kind for kind, _size, relative in lines}
     # 符号链接一律按 l 列出,指向工作区外也只列出不进入
     assert by_path["escape"] == "l"
@@ -474,15 +475,15 @@ def test_list_files_lists_symlinks_without_following(tmp_path: Path) -> None:
 def test_list_files_missing_directory_is_result(tmp_path: Path) -> None:
     r = run(create_list_files_tool(tmp_path), {"path": "nope"})
     assert r.status is ResultStatus.ERROR
-    assert r.error_code == "not_found"
-    assert r.metadata["truncated"] is False
+    assert r.error.code == "not_found"
+    assert r.evidence["truncated"] is False
 
 
 def test_list_files_file_target_is_result(tmp_path: Path) -> None:
     (tmp_path / "f.txt").write_text("x")
     r = run(create_list_files_tool(tmp_path), {"path": "f.txt"})
     assert r.status is ResultStatus.ERROR
-    assert r.error_code == "not_found"
+    assert r.error.code == "not_found"
 
 
 def test_list_files_rejects_escape_paths(tmp_path: Path) -> None:
@@ -560,11 +561,11 @@ def test_search_finds_literal_and_regex(tmp_path: Path) -> None:
     tool = create_search_text_tool(tmp_path)
     literal = run(tool, {"pattern": "a.b", "regex": False})
     assert literal.status is ResultStatus.OK
-    assert "f.txt:1: a.b literal" in literal.text
-    assert "f.txt:2: axb regex" not in literal.text
+    assert "f.txt:1: a.b literal" in literal.output["text"]
+    assert "f.txt:2: axb regex" not in literal.output["text"]
     regex = run(tool, {"pattern": "a.b", "regex": True})
-    assert "f.txt:1: a.b literal" in regex.text
-    assert "f.txt:2: axb regex" in regex.text
+    assert "f.txt:1: a.b literal" in regex.output["text"]
+    assert "f.txt:2: axb regex" in regex.output["text"]
 
 
 @pytest.mark.parametrize("context_lines,max_results", [(1, 1), (1.0, 1), (1, 1.0)])
@@ -580,18 +581,18 @@ def test_context_lines_and_max_results(
     )
     assert r.status is ResultStatus.OK
     # 上下文行以 "- " 前缀;匹配行是 "<相对路径>:<行号>: <行内容>"
-    assert r.text == "- one\nf.txt:2: MATCH-a\n- two"
-    assert r.metadata["total_matches"] == 1
-    assert r.truncated
+    assert r.output["text"] == "- one\nf.txt:2: MATCH-a\n- two"
+    assert r.evidence["total_matches"] == 1
+    assert r.output["truncated"]
 
 
 def test_line_char_cap_marks_truncated(tmp_path: Path) -> None:
     (tmp_path / "f.txt").write_text("x" * 600 + " needle\n", encoding="utf-8")
     r = run(create_search_text_tool(tmp_path), {"pattern": "needle"})
     assert r.status is ResultStatus.OK
-    assert r.truncated
-    assert r.metadata["truncated"] is True
-    assert r.text == "f.txt:1: " + "x" * LIMITS["max_line_chars"]
+    assert r.output["truncated"]
+    assert r.evidence["truncated"] is True
+    assert r.output["text"] == "f.txt:1: " + "x" * LIMITS["max_line_chars"]
 
 
 def test_symlink_and_agent_memory_skipped(tmp_path: Path) -> None:
@@ -607,10 +608,10 @@ def test_symlink_and_agent_memory_skipped(tmp_path: Path) -> None:
     (workspace / ".agent_memory" / "secret.txt").write_text("needle memory", encoding="utf-8")
 
     r = run(create_search_text_tool(workspace), {"pattern": "needle"})
-    assert "needle real" in r.text
-    assert "outside" not in r.text
-    assert "memory" not in r.text
-    assert r.metadata["total_matches"] == 1
+    assert "needle real" in r.output["text"]
+    assert "outside" not in r.output["text"]
+    assert "memory" not in r.output["text"]
+    assert r.evidence["total_matches"] == 1
 
 
 def test_backend_missing_error_code(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -620,8 +621,8 @@ def test_backend_missing_error_code(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     monkeypatch.setattr(search_module, "rg_path", missing)
     r = run(create_search_text_tool(tmp_path), {"pattern": "x"})
     assert r.status is ResultStatus.ERROR
-    assert r.is_error
-    assert r.error_code == "search_backend_unavailable"
+    assert r.error is not None
+    assert r.error.code == "search_backend_unavailable"
 
 
 def test_search_refuses_to_spawn_without_sandbox(tmp_path: Path) -> None:
@@ -635,8 +636,8 @@ def test_search_refuses_to_spawn_without_sandbox(tmp_path: Path) -> None:
         create_search_text_tool(tmp_path).run({"pattern": "needle"}, ToolExecContext())
     )
     assert r.status is ResultStatus.ERROR
-    assert r.error_code == "search_backend_unavailable"
-    assert "sandbox" in r.text
+    assert r.error.code == "search_backend_unavailable"
+    assert "sandbox" in r.error.message
 
     # 源码面:唯一 spawn 点必须展开编译出的 argv_prefix(防止回归成裸 sys.executable)。
     source = Path(search_module.__file__).read_text(encoding="utf-8")
@@ -657,13 +658,13 @@ def test_search_and_list_files_hide_private_dir_inside_workspace(
 
     searched = run(create_search_text_tool(tmp_path), {"pattern": "TOP-SECRET-TOKEN"})
     assert searched.status is ResultStatus.OK
-    assert "TOP-SECRET-TOKEN" not in searched.text
-    assert searched.metadata["skipped_denied"] >= 1
+    assert "TOP-SECRET-TOKEN" not in searched.output["text"]
+    assert searched.evidence["skipped_denied"] >= 1
 
     listed = run(create_list_files_tool(tmp_path), {"path": ".", "include_hidden": True})
     assert listed.status is ResultStatus.OK
-    assert "hostcfg" not in listed.text
-    assert "public.txt" in listed.text  # 阳性对照:正常条目仍可见
+    assert "hostcfg" not in listed.output["text"]
+    assert "public.txt" in listed.output["text"]  # 阳性对照:正常条目仍可见
 
 
 @pytest.mark.parametrize("aliased", [False, True])
@@ -708,19 +709,19 @@ def test_invalid_regex_goes_to_metadata_not_content(tmp_path: Path) -> None:
     (tmp_path / "f.txt").write_text("x\n", encoding="utf-8")
     r = run(create_search_text_tool(tmp_path), {"pattern": "(", "regex": True})
     assert r.status is ResultStatus.ERROR
-    assert r.error_code == "invalid_input"
+    assert r.error.code == "invalid_input"
     # rg 的 stderr 只进 metadata(前 2000 字符),模型可见内容保持简短
-    stderr = r.metadata["stderr"]
+    stderr = r.evidence["stderr"]
     assert isinstance(stderr, str) and stderr
     assert len(stderr) <= 2_000
-    assert "(" not in r.text
+    assert "(" not in r.error.message
 
 
 def test_search_metadata_limits_matrix(tmp_path: Path) -> None:
     (tmp_path / "f.txt").write_text("needle\n", encoding="utf-8")
     r = run(create_search_text_tool(tmp_path), {"pattern": "needle"})
-    assert r.metadata["backend"] == "ripgrep-bin"
-    assert dict(r.metadata["limits"]) == LIMITS
+    assert r.evidence["backend"] == "ripgrep-bin"
+    assert dict(r.evidence["limits"]) == LIMITS
     assert set(LIMITS) == {
         "max_file_bytes",
         "max_total_bytes",
@@ -734,7 +735,7 @@ def test_search_metadata_limits_matrix(tmp_path: Path) -> None:
 def test_search_exact_file_reports_searched_file_path(tmp_path: Path) -> None:
     (tmp_path / "f.txt").write_text("needle\n", encoding="utf-8")
     r = run(create_search_text_tool(tmp_path), {"pattern": "needle", "path": "f.txt"})
-    assert r.metadata["searched_file_path"] == "f.txt"
+    assert r.evidence["searched_file_path"] == "f.txt"
 
 
 def test_search_policy_and_resolve_use(tmp_path: Path) -> None:
@@ -802,9 +803,9 @@ def test_search_skips_denied_file(tmp_path: Path) -> None:
         {"pattern": "needle"},
         _fake_sandbox(ctx),
     )
-    assert "needle public" in r.text
-    assert "needle secret" not in r.text
-    assert r.metadata["skipped_denied"] >= 1
+    assert "needle public" in r.output["text"]
+    assert "needle secret" not in r.output["text"]
+    assert r.evidence["skipped_denied"] >= 1
 
 
 def test_list_files_denied_subtree_is_invisible(tmp_path: Path) -> None:
@@ -818,7 +819,7 @@ def test_list_files_denied_subtree_is_invisible(tmp_path: Path) -> None:
         {"path": "."},
         ToolExecContext(permissions=ctx),
     )
-    relative = [line.split("\t")[2] for line in r.text.split("\n")]
+    relative = [line.split("\t")[2] for line in r.output["text"].split("\n")]
     assert relative == ["public.txt"]
 
 
@@ -832,8 +833,8 @@ def test_denied_file_does_not_leak_and_decide_stays_denied(tmp_path: Path) -> No
     searched = run_with(
         create_search_text_tool(tmp_path), {"pattern": "TOPSECRET"}, exec_ctx
     )
-    assert "TOPSECRET" not in searched.text
-    assert searched.metadata["skipped_denied"] >= 1
+    assert "TOPSECRET" not in searched.output["text"]
+    assert searched.evidence["skipped_denied"] >= 1
 
     # decide 仍是唯一裁决函数:read/search 的精确 target 都被 denied——
     # 执行侧过滤没有、也不能把决策翻成 allow。
@@ -886,18 +887,18 @@ def test_pipeline_forwards_permissions_to_search(
         ),
     )
     result = asyncio.run(
-        execute(
+        dispatch(
             ToolCall(
-                tool_call_id="c1",
-                tool_name="search_text",
-                arguments={"pattern": "TOPSECRET"},
+                call_id="c1",
+                name="search_text",
+                input={"pattern": "TOPSECRET"},
             ),
             ctx,
         )
     )
     assert result.status is ResultStatus.OK
-    assert "TOPSECRET" not in result.text
-    assert result.metadata["skipped_denied"] >= 1
+    assert "TOPSECRET" not in result.output["text"]
+    assert result.evidence["skipped_denied"] >= 1
 
 
 # ---------------------------------------------------------------------------
@@ -908,7 +909,7 @@ def test_pipeline_forwards_permissions_to_search(
 def _script_call(call_id: str, name: str, arguments: dict[str, object] | None = None) -> ModelResponse:
     return ModelResponse(
         content="",
-        tool_calls=(ModelToolCall(call_id=call_id, name=name, arguments=arguments or {}),),
+        tool_calls=(ToolCall(call_id=call_id, name=name, input=arguments or {}),),
         usage=Usage(0, 0),
         finish_reason="tool_calls",
     )
@@ -929,20 +930,18 @@ def _tool_result_for(session: Any, call_id: str) -> Any:
 
 
 def _result_text(item: Any) -> str:
-    return "".join(
-        block["data"]["text"] for block in item.payload["content"] if block["type"] == "text"
-    )
+    return item.payload["output"]["text"]
 
 
 def test_search_no_match_returns_empty_ok(tmp_path: Path) -> None:
     (tmp_path / "f.txt").write_text("hello world\n", encoding="utf-8")
     r = run(create_search_text_tool(tmp_path), {"pattern": "absent-token"})
     assert r.status is ResultStatus.OK
-    assert r.text == ""
-    assert r.metadata["total_matches"] == 0
-    assert r.metadata["truncated"] is False
-    assert r.metadata["skipped_denied"] == 0
-    assert not r.truncated
+    assert r.output["text"] == ""
+    assert r.evidence["total_matches"] == 0
+    assert r.evidence["truncated"] is False
+    assert r.evidence["skipped_denied"] == 0
+    assert not r.output["truncated"]
 
 
 @pytest.mark.parametrize("layer", ("session_rules", "once_rules"))
@@ -958,8 +957,8 @@ def test_custom_overlay_deny_hides_secret(tmp_path: Path, layer: str) -> None:
         {"pattern": "TOPSECRET"},
         _fake_sandbox(ctx),
     )
-    assert "TOPSECRET" not in r.text
-    assert r.metadata["skipped_denied"] >= 1
+    assert "TOPSECRET" not in r.output["text"]
+    assert r.evidence["skipped_denied"] >= 1
 
 
 def test_once_update_deny_applies_to_search(
@@ -999,7 +998,7 @@ def test_once_update_deny_applies_to_search(
         asyncio.run(session.submit("find the token"))
         item = _tool_result_for(session, "c1")
         assert "TOPSECRET" not in _result_text(item)
-        assert item.payload["metadata"]["skipped_denied"] >= 1
+        assert item.payload["evidence"]["skipped_denied"] >= 1
     finally:
         session.close()
 
@@ -1013,8 +1012,8 @@ def test_agent_memory_target_is_invalid_input(tmp_path: Path) -> None:
         {"pattern": "TOPSECRET", "path": ".agent_memory"},
     )
     assert r.status is ResultStatus.ERROR
-    assert r.error_code == "invalid_input"
-    assert "agent memory is not searchable" in r.text
+    assert r.error.code == "invalid_input"
+    assert "agent memory is not searchable" in r.error.message
 
 
 def _spawn_sleeping_worker(
@@ -1107,7 +1106,7 @@ def test_worker_process_group_killed_on_timeout(
     monkeypatch.setattr(search_module, "_WORKER_TIMEOUT_SECONDS", 1.0)
     r = run(create_search_text_tool(tmp_path), {"pattern": "needle"})
     assert r.status is ResultStatus.TIMEOUT
-    assert r.error_code == "timeout"
+    assert r.error.code == "timeout"
     assert pids
     grandchild = _read_grandchild_pid(grandchild_pidfile)
     _assert_group_dead(pids[0])
@@ -1158,7 +1157,7 @@ def test_delivery_writer_rejects_stale_preimage(tmp_path: Path, tool_name: str) 
         arguments = {"patch": "*** Begin Patch\n*** Update File: note.txt\n@@\n-current\n+patched\n*** End Patch"}
     result = run_with(tool, arguments, context)
     assert result.status is ResultStatus.ERROR
-    assert "preimage" in result.text
+    assert "preimage" in result.error.message
     assert target.read_bytes() == b"current\n"
 
 
@@ -1175,25 +1174,29 @@ def test_delivery_read_and_write_share_raw_file_evidence(tmp_path: Path, page: d
     writer = create_write_tool(tmp_path)
     write_args = {"path": "note.txt", "content": "written\n"}
     missing = run_with(writer, write_args, no_preimage)
-    assert missing.error_code == "baseline_required"
-    assert "preimage required" in missing.text
+    assert missing.error.code == "baseline_required"
+    assert "preimage required" in missing.error.message
     assert target.read_bytes() == original
 
     read = run_with(create_read_tool(tmp_path), {"path": "note.txt", **page}, no_preimage)
-    assert read.status is ResultStatus.OK and read.truncated
+    assert read.status is ResultStatus.OK and read.output["truncated"]
     before = {"sha256": hashlib.sha256(original).hexdigest(), "mode": 0o751}
-    assert read.metadata["file_preimage"] == {"path": str(target), **before}
+    assert read.evidence["file_preimage"] == {"path": str(target), **before}
     result = run_with(writer, write_args, ToolExecContext(workspace_preimages={
         str(target): (before["sha256"], before["mode"]),
     }))
     assert result.status is ResultStatus.OK
     assert stat.S_IMODE(target.stat().st_mode) == 0o751
-    assert result.metadata["file_changes"] == ({
-        "path": str(target), "before": before, "after": {
-            "sha256": hashlib.sha256(b"written\n").hexdigest(),
-            "mode": stat.S_IMODE(target.stat().st_mode),
+    assert result.evidence["file_changes"] == (
+        {
+            "path": str(target),
+            "before": before,
+            "after": {
+                "sha256": hashlib.sha256(b"written\n").hexdigest(),
+                "mode": stat.S_IMODE(target.stat().st_mode),
+            },
         },
-    },)
+    )
     assert target.read_bytes() == b"written\n"
 
 
@@ -1203,14 +1206,14 @@ def test_directory_pages_resume_inclusive_and_recheck_visibility(tmp_path: Path)
     tool = create_list_files_tool(tmp_path)
     assert "cursor" in tool.definition.input_schema["properties"]
     first = run(tool, {"max_entries": 1})
-    cursor = first.metadata["next_cursor"]
+    cursor = first.evidence["next_cursor"]
     second = run(tool, {"max_entries": 2, "cursor": cursor})
-    assert [line.split("\t")[-1] for line in second.text.splitlines()] == ["b with spaces", "c"]
-    third = run(tool, {"cursor": second.metadata["next_cursor"]})
-    assert third.text.endswith("d") and not third.truncated
+    assert [line.split("\t")[-1] for line in second.output["text"].splitlines()] == ["b with spaces", "c"]
+    third = run(tool, {"cursor": second.evidence["next_cursor"]})
+    assert third.output["text"].endswith("d") and not third.output["truncated"]
     (tmp_path / "b with spaces").unlink()
-    assert run(tool, {"cursor": cursor}).error_code == "invalid_cursor"
-    assert run(tool, {"cursor": "../outside"}).error_code == "invalid_cursor"
+    assert run(tool, {"cursor": cursor}).error.code == "invalid_cursor"
+    assert run(tool, {"cursor": "../outside"}).error.code == "invalid_cursor"
 
 
 def test_search_matches_resume_across_files(tmp_path: Path) -> None:
@@ -1220,19 +1223,21 @@ def test_search_matches_resume_across_files(tmp_path: Path) -> None:
     assert "offset" in tool.definition.input_schema["properties"]
     args = {"pattern": "hit", "max_results": 2, "context_lines": 0}
     first = run(tool, args)
-    second = run(tool, {**args, "offset": first.metadata["next_offset"]})
-    third = run(tool, {**args, "offset": second.metadata["next_offset"]})
-    assert [line[-1] for result in (first, second, third) for line in result.text.splitlines()] == list("12345")
-    assert third.metadata["next_offset"] is None and not third.truncated
+    second = run(tool, {**args, "offset": first.evidence["next_offset"]})
+    third = run(tool, {**args, "offset": second.evidence["next_offset"]})
+    assert [line[-1] for result in (first, second, third) for line in result.output["text"].splitlines()] == list(
+        "12345"
+    )
+    assert third.evidence["next_offset"] is None and not third.output["truncated"]
 
 
 def test_directory_cursor_cannot_resume_at_newly_denied_path(tmp_path: Path) -> None:
     (tmp_path / "a").touch()
     (tmp_path / "private").touch()
     tool = create_list_files_tool(tmp_path)
-    cursor = run(tool, {"max_entries": 1}).metadata["next_cursor"]
+    cursor = run(tool, {"max_entries": 1}).evidence["next_cursor"]
     assert cursor == "private"
     permissions = _permission_ctx(tmp_path, PathRule(path="private", access="deny"))
     result = run_with(tool, {"cursor": cursor}, ToolExecContext(permissions=permissions))
-    assert result.error_code == "invalid_cursor"
-    assert "private" not in result.text
+    assert result.error.code == "invalid_cursor"
+    assert "private" not in result.error.message

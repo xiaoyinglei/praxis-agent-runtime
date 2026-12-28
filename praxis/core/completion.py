@@ -17,6 +17,7 @@ from praxis.protocol.completion import CompletionCI, CompletionPolicy, Completio
 from praxis.protocol.delivery import APPLY_BUNDLE_TOOL, VERIFY_CHANGES_TOOL, DeliveryCommitResult, DeliveryError
 from praxis.protocol.items import Item, ItemKind
 from praxis.protocol.json import JsonValue, canonical_json
+from praxis.protocol.messages import error_code
 from praxis.protocol.operations import CheckObservation
 from praxis.protocol.tools import ResultStatus, ToolSource
 from praxis.protocol.workspaces import REWIND_TOOL
@@ -103,7 +104,7 @@ def completion_instructions(policy: CompletionPolicy, turn_id: str) -> str:
 
 
 def workspace_mutated(dispatch: Item, facts: Mapping[str, JsonValue]) -> bool:
-    name = dispatch.payload.get("tool_name")
+    name = dispatch.payload.get("name")
     # Applied links have no regular-file receipt. A late conflict may also
     # report a nonempty applied prefix despite an error status.
     if name in (APPLY_BUNDLE_TOOL, "integrate_child_workspace") and facts.get("applied"):
@@ -145,8 +146,11 @@ def verification_outcome(
         return "unknown"
     if result.payload.get("status") == ResultStatus.OK and code == 0:
         return "passed"
-    if (result.payload.get("status") == ResultStatus.ERROR and code != 0
-            and result.payload.get("error_code") == "verification_failed"):
+    if (
+        result.payload.get("status") == ResultStatus.ERROR
+        and code != 0
+        and error_code(result.payload) == "verification_failed"
+    ):
         return "failed"
     return "unknown"
 
@@ -186,9 +190,9 @@ def _local_checks(
     for dispatch, result, facts in reversed(results):
         if not pending or result.seq <= mutation:
             break
-        if dispatch.payload.get("tool_name") != VERIFY_CHANGES_TOOL:
+        if dispatch.payload.get("name") != VERIFY_CHANGES_TOOL:
             continue
-        args = dispatch.payload.get("arguments")
+        args = dispatch.payload.get("input")
         if not isinstance(args, Mapping) or not isinstance(check := args.get("check"), str) or check not in pending:
             continue
         # A pre-apply bundle check is independent of checks on the completed candidate.
@@ -233,12 +237,13 @@ def child_disposition(
     changed = False
     for dispatch, result, facts in results:
         if (
-            dispatch.turn_id != allocation.turn_id or dispatch.seq <= allocation.seq
-            or dispatch.payload.get("tool_name") != "integrate_child_workspace"
+            dispatch.turn_id != allocation.turn_id
+            or dispatch.seq <= allocation.seq
+            or dispatch.payload.get("name") != "integrate_child_workspace"
             or facts.get("child_thread_id") != child
         ):
             continue
-        args = dispatch.payload.get("arguments")
+        args = dispatch.payload.get("input")
         action = facts.get("action")
         if not isinstance(args, Mapping) or args.get("child_thread_id") != child or args.get("action") != action:
             continue
@@ -315,8 +320,11 @@ def _publication(
     branch = preview.target_ref.removeprefix("refs/heads/")
     tool = PUSH_DELIVERY_TOOL if requirement.kind == "push" else OPEN_PULL_REQUEST_TOOL
     dispatches = {
-        item.item_id: item for item in items if item.kind == ItemKind.TOOL_CALL
-        and item.payload.get("source") == ToolSource.BUILTIN and item.payload.get("tool_name") == tool
+        item.item_id: item
+        for item in items
+        if item.kind == ItemKind.TOOL_DISPATCH
+        and item.payload.get("source") == ToolSource.BUILTIN
+        and item.payload.get("name") == tool
     }
 
     def read(conn: Connection) -> tuple[str, str] | None:
@@ -326,12 +334,15 @@ def _publication(
             identifier = payload.get("operation_id")
             if item.kind != ItemKind.PUBLICATION_QUEUED or not isinstance(identifier, str):
                 continue
-            dispatch_id = payload.get("dispatch_item_id")
+            dispatch_id = payload.get("dispatch_id")
             dispatch = dispatches.get(dispatch_id) if isinstance(dispatch_id, str) else None
             if (
-                dispatch is None or dispatch.turn_id != item.turn_id or dispatch.seq >= item.seq
-                or payload.get("workspace") != workspace or payload.get("kind") != requirement.kind
-                or dispatch.payload.get("arguments") != {"preview_id": payload.get("preview_id")}
+                dispatch is None
+                or dispatch.turn_id != item.turn_id
+                or dispatch.seq >= item.seq
+                or payload.get("workspace") != workspace
+                or payload.get("kind") != requirement.kind
+                or dispatch.payload.get("input") != {"preview_id": payload.get("preview_id")}
             ):
                 continue
             row, intent = get_outbox_tx(conn, workspace, identifier), get_intent_tx(conn, workspace, identifier)

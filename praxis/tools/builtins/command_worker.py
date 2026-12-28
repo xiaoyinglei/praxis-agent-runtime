@@ -14,6 +14,7 @@ from pathlib import Path
 from praxis.process_identity import process_birth_identity
 from praxis.tools.builtins.process import (
     CommandExecution,
+    CommandOutcome,
     mark_unissued_command,
     private_directory,
     private_file,
@@ -67,90 +68,131 @@ def freeze_worker(root: Path) -> Path:
     return bundle
 
 
-async def _execute(job: Path, request: dict[str, object]) -> dict[str, object]:
-    marker = job.parent.parent / f"{job.name}.json"
-    birth = process_birth_identity(os.getpid())
-    if birth is None:
-        raise OSError("worker identity unavailable")
+def _publish_preview(job: Path, execution: CommandExecution) -> None:
+    """Keep the running byte logs stable for readers holding offsets."""
+    for stream, data in (("stdout", execution.stdout_bytes()), ("stderr", execution.stderr_bytes())):
+        fd = private_file(job / f"{stream}.preview.log", os.O_WRONLY | os.O_CREAT | os.O_EXCL)
+        with os.fdopen(fd, "wb") as preview:
+            preview.write(data)
+            preview.flush()
+            os.fsync(preview.fileno())
 
-    def started(pgid: int) -> None:
-        write_job_record(job / "started.json", {
-            "pid": pgid, "worker_pid": os.getpid(), "worker_birth": birth,
-        })
-        if (job / "cancel.json").exists():
+
+class _CommandWorker:
+    """Supervise one authorized job. Only fixed diagnostic labels leave the worker."""
+
+    def __init__(self, job: Path) -> None:
+        self.job = job
+        self.marker = job.parent.parent / f"{job.name}.json"
+        self.stage = "validate"
+
+    def lost(self, error: Exception) -> dict[str, object]:
+        categories = (PermissionError, FileNotFoundError, TimeoutError, OSError, ValueError, RuntimeError)
+        category = next((cls.__name__ for cls in categories if isinstance(error, cls)), "Exception")
+        return {
+            "status": "lost",
+            "exit_code": None,
+            "timed_out": False,
+            "truncated": False,
+            "failure_stage": self.stage,
+            "error_type": category,
+        }
+
+    def _started(self, pgid: int) -> None:
+        birth = process_birth_identity(os.getpid())
+        if birth is None:
+            raise OSError("worker identity unavailable")
+        write_job_record(
+            self.job / "started.json",
+            {
+                "pid": pgid,
+                "worker_pid": os.getpid(),
+                "worker_birth": birth,
+            },
+        )
+        if (self.job / "cancel.json").exists():
             raise _StartupCancelledError
 
-    def truncated() -> None:
-        if not (job / "truncated.json").exists():
-            write_job_record(job / "truncated.json", {})
+    def _truncated(self) -> None:
+        if not (self.job / "truncated.json").exists():
+            write_job_record(self.job / "truncated.json", {})
 
-    argv = request["argv"]
-    env = request["env"]
-    cwd = request["cwd"]
-    timeout = request["timeout_seconds"]
-    workspace_identity = request["workspace_identity"]
-    retained = request["retained"]
-    if not isinstance(retained, dict):
-        raise ValueError("invalid worker ownership")
-    if not isinstance(argv, list) or not isinstance(env, dict) or not isinstance(cwd, str):
-        raise ValueError("invalid worker request")
-    metadata = Path(cwd).stat()
-    if workspace_identity != [metadata.st_dev, metadata.st_ino]:
-        raise ValueError("command workspace identity changed")
-    if not isinstance(timeout, (float, int)):
-        raise ValueError("invalid worker timeout")
-    pid: int | None = None
-    with contextlib.ExitStack() as stack:
-        stdout = stack.enter_context(os.fdopen(
-            private_file(job / "stdout.log", os.O_WRONLY | os.O_CREAT | os.O_EXCL), "wb", buffering=0,
-        ))
-        stderr = stack.enter_context(os.fdopen(
-            private_file(job / "stderr.log", os.O_WRONLY | os.O_CREAT | os.O_EXCL), "wb", buffering=0,
-        ))
-        async with registered_process(
-            argv, cwd=Path(cwd), env=env, marker=marker, kind="command",
-            stdin=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE,
-            before_release=started, before_retire=lambda: mark_unissued_command(job), retained=retained,
-        ) as owned:
-            pid = owned.process.pid
-            execution = await CommandExecution.attach(
-                owned.process, kill_group=owned.signal, logs=(stdout, stderr), on_truncate=truncated,
-            )
-            task = asyncio.create_task(execution.wait_terminal(timeout))
-            try:
-                while not task.done():
-                    if (job / "cancel.json").exists():
-                        task.cancel()
-                        await asyncio.gather(task, return_exceptions=True)
-                        await execution.cancel()
-                        if owned.process.returncode is None:
-                            raise OSError("cancelled command could not be reaped")
-                        return {
-                            "pid": pid, "status": "cancelled", "exit_code": None,
-                            "timed_out": False, "truncated": execution.truncated,
-                        }
-                    await asyncio.wait({task}, timeout=0.05)
+    async def _wait(self, execution: CommandExecution, timeout: float) -> CommandOutcome | None:
+        self.stage = "wait_terminal"
+        task = asyncio.create_task(execution.wait_terminal(timeout))
+        settled = False
+        try:
+            while not task.done() and not (self.job / "cancel.json").exists():
+                await asyncio.wait({task}, timeout=0.05)
+            if task.done():
                 outcome = task.result()
-                if outcome.truncated:
-                    # Publish terminal previews before result.json. Leave the
-                    # running byte logs untouched for clients holding offsets.
-                    for stream, data in (("stdout", execution.stdout_bytes()), ("stderr", execution.stderr_bytes())):
-                        path = job / f"{stream}.preview.log"
-                        fd = private_file(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL)
-                        with os.fdopen(fd, "wb") as preview:
-                            preview.write(data)
-                            preview.flush()
-                            os.fsync(preview.fileno())
-            except BaseException:
+                settled = True
+                return outcome
+            self.stage = "cancel"
+        finally:
+            if not settled:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
                 await execution.cancel()
-                raise
-            finally:
-                for log in (stdout, stderr):
+        if execution.proc.returncode is None:
+            raise OSError("cancelled command could not be reaped")
+        return None
+
+    async def run(self, request: dict[str, object]) -> dict[str, object]:
+        argv, env, cwd = request["argv"], request["env"], request["cwd"]
+        timeout, retained = request["timeout_seconds"], request["retained"]
+        if not isinstance(retained, dict) or not isinstance(timeout, (float, int)):
+            raise ValueError("invalid worker ownership or timeout")
+        if not isinstance(argv, list) or not isinstance(env, dict) or not isinstance(cwd, str):
+            raise ValueError("invalid worker request")
+        metadata = Path(cwd).stat()
+        if request["workspace_identity"] != [metadata.st_dev, metadata.st_ino]:
+            raise ValueError("command workspace identity changed")
+
+        self.stage = "open_logs"
+        with contextlib.ExitStack() as stack:
+            logs = []
+            for name in ("stdout", "stderr"):
+                fd = private_file(self.job / f"{name}.log", os.O_WRONLY | os.O_CREAT | os.O_EXCL)
+                logs.append(stack.enter_context(os.fdopen(fd, "wb", buffering=0)))
+            stdout, stderr = logs
+            self.stage = "register"
+            async with registered_process(
+                argv,
+                cwd=Path(cwd),
+                env=env,
+                marker=self.marker,
+                kind="command",
+                stdin=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.PIPE,
+                before_release=self._started,
+                before_retire=lambda: mark_unissued_command(self.job),
+                retained=retained,
+            ) as owned:
+                self.stage = "attach"
+                execution = await CommandExecution.attach(
+                    owned.process,
+                    kill_group=owned.signal,
+                    logs=(stdout, stderr),
+                    on_truncate=self._truncated,
+                )
+                outcome = await self._wait(execution, timeout)
+                if outcome is not None and outcome.truncated:
+                    self.stage = "preview"
+                    _publish_preview(self.job, execution)
+                self.stage = "flush_logs"
+                for log in logs:
                     os.fsync(log.fileno())
-    return {
-        "pid": pid, "status": "completed", "exit_code": outcome.exit_code,
-        "timed_out": outcome.timed_out, "truncated": outcome.truncated,
-    }
+                self.stage = "retire"
+        if self.marker.exists():
+            raise OSError("process group retirement unconfirmed")
+        return {
+            "pid": owned.process.pid,
+            "status": "completed" if outcome is not None else "cancelled",
+            "exit_code": outcome.exit_code if outcome is not None else None,
+            "timed_out": outcome.timed_out if outcome is not None else False,
+            "truncated": execution.truncated,
+        }
 
 
 def main(path: str, request_fd: str, active_fd: str, job_fd: str, write_fd: str | None = None) -> None:
@@ -170,13 +212,14 @@ def main(path: str, request_fd: str, active_fd: str, job_fd: str, write_fd: str 
         private_directory(job)
         if (job / "started.json").exists() or (job / "result.json").exists():
             return
-        marker = job.parent.parent / f"{job.name}.json"
+        worker = _CommandWorker(job)
+        marker = worker.marker
         try:
-            result = asyncio.run(_execute(job, request))
+            result = asyncio.run(worker.run(request))
         except _StartupCancelledError:
             result = {"status": "cancelled", "exit_code": None, "timed_out": False, "truncated": False}
-        except Exception:
-            result = {"status": "lost", "exit_code": None, "timed_out": False, "truncated": False}
+        except Exception as error:
+            result = worker.lost(error)
         finally:
             # A prepared job never reached command registration. Registered
             # cleanup is owned by the same context that verifies and reaps the group.

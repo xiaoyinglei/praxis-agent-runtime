@@ -66,7 +66,8 @@ def test_sdk_review_is_bound_and_resumes_the_same_turn(workspace: Path, verdict,
     from praxis.core.budget import fold_turn_facts
     from praxis.interfaces.sdk import ScriptedAdapter, open_session
     from praxis.protocol.items import ItemKind
-    from praxis.protocol.models import ModelResponse, ModelToolCall, Usage
+    from praxis.protocol.messages import ToolCall
+    from praxis.protocol.models import ModelResponse, Usage
     from praxis.protocol.tools import (
         CancellationMode,
         InterruptBehavior,
@@ -74,7 +75,7 @@ def test_sdk_review_is_bound_and_resumes_the_same_turn(workspace: Path, verdict,
         Tool,
         ToolDefinition,
         ToolEffect,
-        ToolResult,
+        ToolReturn,
         ToolTarget,
     )
 
@@ -84,7 +85,7 @@ def test_sdk_review_is_bound_and_resumes_the_same_turn(workspace: Path, verdict,
 
     async def run(args, ctx):
         calls.append(args["url"])
-        return ToolResult(tool_call_id="pending", tool_name="web_fetch")
+        return ToolReturn(output="")
 
     class Reviewer:
         async def review(self, request):
@@ -112,10 +113,17 @@ def test_sdk_review_is_bound_and_resumes_the_same_turn(workspace: Path, verdict,
         interrupt_behavior=InterruptBehavior.CANCEL, timeout_seconds=2, max_model_output_bytes=1000,
     )
     async def run_scenario():
-        session = open_session(workspace, ScriptedAdapter([
-            ModelResponse("", (ModelToolCall("fetch", "web_fetch", {"url": url}),), Usage(1, 1), "tool_calls"),
-            ModelResponse("finished", (), Usage(1, 1), "stop"),
-        ]), tools=(tool,), approval_reviewer=Reviewer())
+        session = open_session(
+            workspace,
+            ScriptedAdapter(
+                [
+                    ModelResponse("", (ToolCall("fetch", "web_fetch", {"url": url}),), Usage(1, 1), "tool_calls"),
+                    ModelResponse("finished", (), Usage(1, 1), "stop"),
+                ]
+            ),
+            tools=(tool,),
+            approval_reviewer=Reviewer(),
+        )
         try:
             task = asyncio.create_task(session.submit("Read the linked public page."))
             await asyncio.wait_for(review_reached.wait(), timeout=4)
@@ -165,7 +173,7 @@ def test_sdk_review_is_bound_and_resumes_the_same_turn(workspace: Path, verdict,
     else:
         decision, = decisions
         assert decision.payload["request_seq"] == request.seq
-        assert decision.payload["source"] == ("human" if verdict == "human-first" else "model")
+        assert decision.payload["source"] == ("user" if verdict == "human-first" else "model")
         assert decision.turn_id == request.turn_id == result.turn_id
         assert result.status == "completed"
     assert calls == ([url] if executed else [])
@@ -177,7 +185,8 @@ def test_automatic_reviews_do_not_have_a_count_cutoff(workspace: Path, web_budge
     from praxis.interfaces.sdk import ScriptedAdapter, open_session
     from praxis.protocol.budget import Limits
     from praxis.protocol.items import ItemKind
-    from praxis.protocol.models import ModelResponse, ModelToolCall, Usage
+    from praxis.protocol.messages import ToolCall
+    from praxis.protocol.models import ModelResponse, Usage
     from praxis.protocol.tools import (
         CancellationMode,
         InterruptBehavior,
@@ -185,7 +194,7 @@ def test_automatic_reviews_do_not_have_a_count_cutoff(workspace: Path, web_budge
         Tool,
         ToolDefinition,
         ToolEffect,
-        ToolResult,
+        ToolReturn,
         ToolTarget,
     )
     from praxis.store.log import ItemEntry
@@ -196,7 +205,7 @@ def test_automatic_reviews_do_not_have_a_count_cutoff(workspace: Path, web_budge
 
     async def fetch(args, ctx):
         visited.append(args["url"])
-        return ToolResult(tool_call_id="pending", tool_name="web_fetch")
+        return ToolReturn(output="")
 
     class Reviewer:
         async def review(self, request):
@@ -214,7 +223,7 @@ def test_automatic_reviews_do_not_have_a_count_cutoff(workspace: Path, web_budge
     )
 
     async def scenario():
-        calls = [ModelToolCall(f"fetch-{index}", "web_fetch", {"url": url}) for index, url in enumerate(urls)]
+        calls = [ToolCall(f"fetch-{index}", "web_fetch", {"url": url}) for index, url in enumerate(urls)]
         batch = 8 if attempts > 100 else 1
         responses = [ModelResponse("", tuple(calls[index:index + batch]), Usage(1, 1), "tool_calls")
                      for index in range(0, len(calls), batch)]

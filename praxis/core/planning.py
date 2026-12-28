@@ -1,7 +1,7 @@
 """计划投影：从 item 序列提取最新 update_plan 结果（B16：无截断）。
 
 纯函数：最后一条成功的 tool_result（tool_name == "update_plan"，status == ok）
-即权威计划；读 payload["metadata"]["plan"] / ["revision"] / ["explanation"]，
+即权威计划；读 payload["evidence"]["plan"] / ["revision"] / ["explanation"]，
 该权威项畸形 → None（不回落到更旧的计划），永不抛。
 
 按 seq + index 排序保证 recency 不依赖列表顺序（同 core/context.py 纪律）。
@@ -47,10 +47,9 @@ def latest_plan(items: Sequence[Item]) -> PlanSnapshot | None:
     for _idx, item in ordered:
         if item.kind != "tool_result":
             continue
-        tn = item.payload.get("tool_name")
+        tn = item.payload.get("name")
         st = item.payload.get("status")
-        is_err = item.payload.get("is_error")
-        if tn != "update_plan" or st != "ok" or is_err is True:
+        if tn != "update_plan" or st != "ok" or "error" in item.payload:
             continue
         authoritative = item
     if authoritative is None:
@@ -60,7 +59,7 @@ def latest_plan(items: Sequence[Item]) -> PlanSnapshot | None:
 
 def _try_build_snapshot(item: Item) -> PlanSnapshot | None:
     """从单条 tool_result 构建 PlanSnapshot；畸形 → None。"""
-    metadata = item.payload.get("metadata")
+    metadata = item.payload.get("evidence")
     if not isinstance(metadata, Mapping):
         return None
     raw_plan = metadata.get("plan")

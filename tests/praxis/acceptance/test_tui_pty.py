@@ -266,12 +266,18 @@ def _chat(
 def test_default_terminal_keeps_debug_events_out_of_the_conversation(tmp_path: Path, ui: str | None) -> None:
     client = HostCLI(tmp_path)
     (client.workspace / "note.txt").write_text("local fixture", encoding="utf-8")
-    script = _script(tmp_path, [
-        {"content": "", "tool_calls": [
-            {"call_id": "compact-read", "name": "read", "arguments": {"path": "note.txt"}},
-        ]},
-        {"content": "**A readable answer.**"},
-    ])
+    script = _script(
+        tmp_path,
+        [
+            {
+                "content": "",
+                "tool_calls": [
+                    {"type": "tool_call", "call_id": "compact-read", "name": "read", "input": {"path": "note.txt"}},
+                ],
+            },
+            {"content": "**A readable answer.**"},
+        ],
+    )
     with _chat(client, "classic-display", script, classic=True, ui=ui) as terminal:
         terminal.expect(f"✳ Praxis · {client.workspace.name}")
         terminal.expect("A readable answer.", after=terminal.command("Read the note."))
@@ -313,8 +319,9 @@ def test_capability_panel_selects_skill_without_discarding_composer_input(tmp_pa
         messages = [item for item in session.items() if item.kind == ItemKind.USER_MESSAGE]
         assert [item.payload["text"] for item in messages] == ["format this preserved draft"]
         receipts = [
-            item for item in session.items() if item.kind == ItemKind.TOOL_RESULT
-            and item.payload.get("tool_name") == "invoke_skill"
+            item
+            for item in session.items()
+            if item.kind == ItemKind.TOOL_RESULT and item.payload.get("name") == "invoke_skill"
         ]
         assert len(receipts) == 1 and receipts[0].payload["status"] == "ok"
     finally:
@@ -326,12 +333,23 @@ def test_classic_chat_reviews_and_approves_the_persisted_request(tmp_path: Path,
     client = HostCLI(tmp_path)
     thread = "classic-approval"
     output = client.workspace / "reviewed.txt"
-    script = _script(tmp_path, [
-        {"content": "", "tool_calls": [
-            {"call_id": "reviewed-write", "name": "write", "arguments": {"path": output.name, "content": "verified"}},
-        ]},
-        {"content": "**Approved write finished.**"},
-    ])
+    script = _script(
+        tmp_path,
+        [
+            {
+                "content": "",
+                "tool_calls": [
+                    {
+                        "type": "tool_call",
+                        "call_id": "reviewed-write",
+                        "name": "write",
+                        "input": {"path": output.name, "content": "verified"},
+                    },
+                ],
+            },
+            {"content": "**Approved write finished.**"},
+        ],
+    )
     client.db.parent.mkdir()
     policy = PermissionPolicy(tools=(ToolRule(pattern="write", decision="ask"),))
     (client.db.parent / "permissions.json").write_text(policy.model_dump_json(), encoding="utf-8")
@@ -366,7 +384,7 @@ def test_classic_chat_reviews_and_approves_the_persisted_request(tmp_path: Path,
         (decision,) = [item for item in observer.items() if item.kind == ItemKind.APPROVAL_DECISION]
         assert decision.turn_id == pending.turn_id
         assert decision.payload["request_seq"] == request.request_seq
-        assert decision.payload["verdict"] == "allow"
+        assert decision.payload["decision"] == "allow"
         (user_message,) = [item for item in observer.items() if item.kind == ItemKind.USER_MESSAGE]
         assert user_message.payload["text"] == "Write the reviewed file.\nSecond line."
         terminal.expect("▾", after=terminal.send(b"\x0f"))
@@ -376,19 +394,38 @@ def test_classic_chat_reviews_and_approves_the_persisted_request(tmp_path: Path,
 def test_classic_shows_live_usage_and_changes_the_actual_approval_mode(tmp_path: Path) -> None:
     client = HostCLI(tmp_path)
     thread = "classic-approval-mode"
-    script = _script(tmp_path, [
-        {"content": "", "tool_calls": [
-            {"call_id": "manual", "name": "write", "arguments": {"path": "manual.txt", "content": "manual"}},
-        ]},
-        {"content": "Manual turn done."},
-        {"content": "", "tool_calls": [
-            {"call_id": "automatic", "name": "write", "arguments": {"path": "auto.txt", "content": "auto"}},
-        ]},
-        {
-            "content": "Automatic turn done.",
-            "usage": {"input_tokens": 200, "cached_input_tokens": 150, "output_tokens": 12},
-        },
-    ])
+    script = _script(
+        tmp_path,
+        [
+            {
+                "content": "",
+                "tool_calls": [
+                    {
+                        "type": "tool_call",
+                        "call_id": "manual",
+                        "name": "write",
+                        "input": {"path": "manual.txt", "content": "manual"},
+                    },
+                ],
+            },
+            {"content": "Manual turn done."},
+            {
+                "content": "",
+                "tool_calls": [
+                    {
+                        "type": "tool_call",
+                        "call_id": "automatic",
+                        "name": "write",
+                        "input": {"path": "auto.txt", "content": "auto"},
+                    },
+                ],
+            },
+            {
+                "content": "Automatic turn done.",
+                "usage": {"input_tokens": 200, "cached_input_tokens": 150, "output_tokens": 12},
+            },
+        ],
+    )
     client.db.parent.mkdir()
     policy = PermissionPolicy(tools=(ToolRule(pattern="write", decision="allow"),))
     (client.db.parent / "permissions.json").write_text(policy.model_dump_json(), encoding="utf-8")
@@ -459,14 +496,29 @@ def test_only_focused_approval_buttons_commit_the_original_request(tmp_path: Pat
     output = client.workspace / "approved.txt"
     content = "approved only through the buttons. " * 28
     step = "Wait for the exact write approval."
-    script = _script(tmp_path, [
-        {"content": "", "tool_calls": [
-            {"call_id": "show-plan", "name": "update_plan",
-             "arguments": {"plan": [{"step": step, "status": "in_progress"}]}},
-            {"call_id": "write-file", "name": "write", "arguments": {"path": output.name, "content": content}},
-        ]},
-        {"content": "Approved write finished."},
-    ])
+    script = _script(
+        tmp_path,
+        [
+            {
+                "content": "",
+                "tool_calls": [
+                    {
+                        "type": "tool_call",
+                        "call_id": "show-plan",
+                        "name": "update_plan",
+                        "input": {"plan": [{"step": step, "status": "in_progress"}]},
+                    },
+                    {
+                        "type": "tool_call",
+                        "call_id": "write-file",
+                        "name": "write",
+                        "input": {"path": output.name, "content": content},
+                    },
+                ],
+            },
+            {"content": "Approved write finished."},
+        ],
+    )
     client.db.parent.mkdir()
     policy = PermissionPolicy(tools=(ToolRule(pattern="write", decision="ask"),))
     (client.db.parent / "permissions.json").write_text(policy.model_dump_json(), encoding="utf-8")
@@ -509,7 +561,7 @@ def test_only_focused_approval_buttons_commit_the_original_request(tmp_path: Pat
                      if item.kind == ItemKind.APPROVAL_DECISION]
         (decision,) = decisions
         assert decision.turn_id == pending.turn_id
-        assert decision.payload["verdict"] == "allow"
+        assert decision.payload["decision"] == "allow"
         assert decision.payload["request_seq"] == approval.request_seq
         (consumed,) = [item for item in observer.items(after_seq=approval_cursor)
                        if item.kind == ItemKind.APPROVAL_CONSUMED]
@@ -532,11 +584,22 @@ def test_tab_can_deny_the_same_approval_after_reopening_chat(
     client = HostCLI(tmp_path)
     thread = "approval-after-reopen"
     output = client.workspace / "denied.txt"
-    script = _script(tmp_path, [
-        {"content": "", "tool_calls": [
-            {"call_id": "write-file", "name": "write", "arguments": {"path": output.name, "content": "unwritten"}},
-        ]},
-    ])
+    script = _script(
+        tmp_path,
+        [
+            {
+                "content": "",
+                "tool_calls": [
+                    {
+                        "type": "tool_call",
+                        "call_id": "write-file",
+                        "name": "write",
+                        "input": {"path": output.name, "content": "unwritten"},
+                    },
+                ],
+            },
+        ],
+    )
     continuation = _script(
         tmp_path, [{"content": "Completed after the operator decision."}], name="after-reopen.json",
     )
@@ -560,7 +623,7 @@ def test_tab_can_deny_the_same_approval_after_reopening_chat(
             (decision,) = [item for item in observer.items() if item.kind == ItemKind.APPROVAL_DECISION]
             assert decision.turn_id == pending.turn_id
             assert decision.payload["request_seq"] == request.request_seq
-            assert decision.payload["verdict"] == "deny"
+            assert decision.payload["decision"] == "deny"
             assert terminal.exit() == 0
 
 
@@ -803,12 +866,23 @@ def test_interactive_mode_rechecks_approval_without_changing_declaration(tmp_pat
     permissions = client.db.parent / "permissions.json"
     declaration = policy.model_dump_json().encode("utf-8")
     permissions.write_bytes(declaration)
-    script = _script(tmp_path, [
-        {"content": "", "tool_calls": [
-            {"call_id": "pending-write", "name": "write", "arguments": {"path": output.name, "content": "no"}},
-        ]},
-        {"content": "Handled with the selected mode."},
-    ])
+    script = _script(
+        tmp_path,
+        [
+            {
+                "content": "",
+                "tool_calls": [
+                    {
+                        "type": "tool_call",
+                        "call_id": "pending-write",
+                        "name": "write",
+                        "input": {"path": output.name, "content": "no"},
+                    },
+                ],
+            },
+            {"content": "Handled with the selected mode."},
+        ],
+    )
 
     with _chat(client, thread, script) as terminal:
         terminal.expect("Approval mode on-request.", after=terminal.command("/mode"))
@@ -829,7 +903,7 @@ def test_interactive_mode_rechecks_approval_without_changing_declaration(tmp_pat
             assert consumed.payload["request_seq"] == request.request_seq
             assert consumed.payload["outcome"] == "stale_revision"
             (decision,) = [item for item in control.items() if item.kind == ItemKind.APPROVAL_DECISION]
-            assert decision.seq == decision_seq and decision.payload["args_digest"] == request.args_digest
+            assert decision.seq == decision_seq and decision.payload["input_hash"] == request.args_digest
             assert control.permissions.policy == policy
         terminal.expect("Approval mode bypass.", after=terminal.command("/mode bypass"))
         terminal.expect("Approval mode on-request.", after=terminal.command("/mode on-request"))

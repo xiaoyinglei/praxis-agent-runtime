@@ -52,6 +52,7 @@ from praxis.protocol.tools import ToolDefinition
 from praxis.store.artifacts import ArtifactStore
 from praxis.store.log import ItemEntry, Store
 from praxis.store.turns import create_turn
+from tests.praxis.tool_facts import allow_permission, append_history
 
 THREAD = "thread-1"
 TURN = "turn-1"
@@ -77,7 +78,7 @@ def _summary_adapter(text: str = "SUMMARY-TEXT") -> ScriptedAdapter:
 
 def _seed(store: Store, entries: Sequence[ItemEntry], *, thread_id: str = THREAD) -> list[Item]:
     store.ensure_thread(thread_id)
-    store.append_items(thread_id, "previous", entries)
+    append_history(store, thread_id, "previous", entries)
     return store.read_items(thread_id)
 
 
@@ -88,15 +89,15 @@ def _basic_history() -> list[ItemEntry]:
             kind=ItemKind.MODEL_RESPONSE,
             payload={
                 "content": "use c1",
-                "tool_calls": [{"call_id": "c1", "name": "bash", "arguments": {}}],
+                "tool_calls": [{"type": "tool_call", "call_id": "c1", "name": "bash", "input": {}}],
             },
         ),
         ItemEntry(
             kind=ItemKind.TOOL_RESULT,
             payload={
                 "call_id": "c1",
-                "tool_name": "bash",
-                "content": [{"type": "text", "data": {"text": LONG_BODY}}],
+                "name": "bash",
+                "output": LONG_BODY,
             },
         ),
         ItemEntry(kind=ItemKind.USER_MESSAGE, payload={"text": "again"}),
@@ -104,15 +105,15 @@ def _basic_history() -> list[ItemEntry]:
             kind=ItemKind.MODEL_RESPONSE,
             payload={
                 "content": "use c2",
-                "tool_calls": [{"call_id": "c2", "name": "read", "arguments": {}}],
+                "tool_calls": [{"type": "tool_call", "call_id": "c2", "name": "read", "input": {}}],
             },
         ),
         ItemEntry(
             kind=ItemKind.TOOL_RESULT,
             payload={
                 "call_id": "c2",
-                "tool_name": "read",
-                "content": [{"type": "text", "data": {"text": "short result"}}],
+                "name": "read",
+                "output": "short result",
             },
         ),
         ItemEntry(kind=ItemKind.USER_MESSAGE, payload={"text": "third"}),
@@ -164,7 +165,7 @@ def test_writes_summary_and_boundary_only_and_never_copies_body(
     outcome = asyncio.run(run())
     assert outcome is not None
     assert outcome.covered_from == 1
-    assert outcome.covered_to == 6
+    assert outcome.covered_to == 8
     assert outcome.covered_from < outcome.covered_to
     assert outcome.summary_chars == len("SUMMARY-TEXT")
     assert outcome.usage is not None and outcome.usage.output_tokens == 7
@@ -179,8 +180,8 @@ def test_writes_summary_and_boundary_only_and_never_copies_body(
         "window_id": window_id,
         "text": "SUMMARY-TEXT",
         "covered_from": 1,
-        "covered_to": 6,
-        "source_through_seq": 8,
+        "covered_to": 8,
+        "source_through_seq": 10,
         "compact_version": COMPACT_VERSION,
         "model_id": "scripted",
         # H-1:摘要调用的 usage 随摘要 item 落库(D2 完整形状)。
@@ -193,14 +194,16 @@ def test_writes_summary_and_boundary_only_and_never_copies_body(
         },
     }
     assert boundary.payload == {
-        "window_id": window_id, "previous_window_id": None,
-        "algorithm_version": "v4", "retained_digest": retained_digest(before[6:]),
+        "window_id": window_id,
+        "previous_window_id": None,
+        "algorithm_version": "v4",
+        "retained_digest": retained_digest(before[8:]),
         "checkpoint_digest": checkpoint_digest(summary.payload, boundary.payload),
         "covered_from": 1,
-        "covered_to": 6,
-        "source_through_seq": 8,
-        "retained_seqs": (7, 8),
-        "covered_seqs": (1, 2, 3, 4, 5, 6),
+        "covered_to": 8,
+        "source_through_seq": 10,
+        "retained_seqs": (9, 10),
+        "covered_seqs": tuple(range(1, 9)),
     }
 
     # B22:压缩只新增 summary + boundary;长正文只留在原 item,绝不复制进新条目。
@@ -208,10 +211,10 @@ def test_writes_summary_and_boundary_only_and_never_copies_body(
         [thaw_json(summary.payload), thaw_json(boundary.payload)], ensure_ascii=False
     )
     assert "LONG-TOOL-OUTPUT-BODY" not in new_payloads
-    assert before[2].payload["content"][0]["data"]["text"] == LONG_BODY  # 原 item 未改
+    assert before[3].payload["output"] == LONG_BODY  # 原 item 未改
 
-    # 读端折叠后:被覆盖的 1..6 不可见,tail 7/8 与 summary/boundary 保留。
-    assert [item.seq for item in build_context(after)] == [7, 8, 9, 10]
+    # 读端折叠后:被覆盖的 1..8 不可见,tail 9/10 与 summary/boundary 保留。
+    assert [item.seq for item in build_context(after)] == [9, 10, 11, 12]
 
 
 def test_default_compact_limit_from_spec_or_override() -> None:
@@ -361,9 +364,14 @@ def test_compaction_keeps_unsent_history_and_active_user_input(store: Store) -> 
         ItemEntry(ItemKind.MODEL_RESPONSE, {"content": "Small earlier observation."}),
         ItemEntry(ItemKind.MODEL_RESPONSE, {"content": "Still needed: " + "Z" * 20_000}),
     ])
-    active, = store.append_items(THREAD, TURN, [
-        ItemEntry(ItemKind.USER_MESSAGE, {"text": "Preserve the original configuration byte for byte."}),
-    ])
+    (active,) = append_history(
+        store,
+        THREAD,
+        TURN,
+        [
+            ItemEntry(ItemKind.USER_MESSAGE, {"text": "Preserve the original configuration byte for byte."}),
+        ],
+    )
     adapter = _summary_adapter()
 
     result = asyncio.run(maybe_compact(
@@ -380,16 +388,34 @@ def test_compaction_keeps_unsent_history_and_active_user_input(store: Store) -> 
 
 @pytest.mark.parametrize("code", [0, 7])
 def test_elided_command_preserves_exit_status_and_evidence_sequence(store: Store, code: int) -> None:
-    items = _seed(store, [
-        ItemEntry(ItemKind.MODEL_RESPONSE, {"tool_calls": [{
-            "call_id": "test", "name": "bash", "arguments": {"command": "run-checks"},
-        }]}),
-        ItemEntry(ItemKind.TOOL_RESULT, {
-            "call_id": "test", "tool_name": "bash", "status": "ok",
-            "metadata": {"exit_code": code, "timed_out": False, "private": "do-not-copy"},
-            "content": [{"type": "text", "data": {"text": LONG_BODY}}],
-        }),
-    ])
+    items = _seed(
+        store,
+        [
+            ItemEntry(
+                ItemKind.MODEL_RESPONSE,
+                {
+                    "tool_calls": [
+                        {
+                            "type": "tool_call",
+                            "call_id": "test",
+                            "name": "bash",
+                            "input": {"command": "run-checks"},
+                        }
+                    ]
+                },
+            ),
+            ItemEntry(
+                ItemKind.TOOL_RESULT,
+                {
+                    "call_id": "test",
+                    "name": "bash",
+                    "status": "ok",
+                    "evidence": {"private": "do-not-copy"},
+                    "output": {"text": LONG_BODY, "exit_code": code, "timed_out": False},
+                },
+            ),
+        ],
+    )
     adapter = _summary_adapter()
     result = asyncio.run(maybe_compact(
         store=store, adapter=adapter, thread_id=THREAD, turn_id=TURN, items=items,
@@ -402,13 +428,25 @@ def test_elided_command_preserves_exit_status_and_evidence_sequence(store: Store
 
 
 def test_summary_input_keeps_exact_target_and_matching_tool_result_id(store: Store) -> None:
-    items = _seed(store, [
-        ItemEntry(ItemKind.MODEL_RESPONSE, {"tool_calls": [{
-            "call_id": "write-1", "name": "write", "arguments": {"content": "x" * 10_000, "path": "src/new.py"},
-        }]}),
-        ItemEntry(ItemKind.TOOL_RESULT, {"call_id": "write-1", "tool_name": "write",
-                                        "content": [{"type": "text", "data": {"text": "written"}}]}),
-    ])
+    items = _seed(
+        store,
+        [
+            ItemEntry(
+                ItemKind.MODEL_RESPONSE,
+                {
+                    "tool_calls": [
+                        {
+                            "type": "tool_call",
+                            "call_id": "write-1",
+                            "name": "write",
+                            "input": {"content": "x" * 10_000, "path": "src/new.py"},
+                        }
+                    ]
+                },
+            ),
+            ItemEntry(ItemKind.TOOL_RESULT, {"call_id": "write-1", "name": "write", "output": "written"}),
+        ],
+    )
     adapter = _summary_adapter()
     outcome = asyncio.run(maybe_compact(
         store=store, adapter=adapter, thread_id=THREAD, turn_id=TURN, items=items,
@@ -438,16 +476,47 @@ def test_an_oversized_earlier_message_does_not_block_compaction_of_later_work(st
 
 def test_compaction_of_intervening_turn_keeps_late_receipt_paired(store: Store) -> None:
     store.ensure_thread(THREAD)
-    declaration, = store.append_items(THREAD, "suspended", [ItemEntry(ItemKind.MODEL_RESPONSE, {
-        "tool_calls": [{"call_id": "late", "name": "read", "arguments": {}}],
-    })])
+    (declaration,) = store.append_items(
+        THREAD,
+        "suspended",
+        [
+            ItemEntry(
+                ItemKind.MODEL_RESPONSE,
+                {
+                    "tool_calls": [{"type": "tool_call", "call_id": "late", "name": "read", "input": {}}],
+                },
+            )
+        ],
+    )
+    (attempt,) = store.append_items(
+        THREAD,
+        "suspended",
+        [
+            ItemEntry(
+                ItemKind.TOOL_DISPATCH,
+                {"permission": allow_permission(), "call_id": "late", "name": "read", "declaration_seq": declaration.seq, "input": {}},
+            )
+        ],
+    )
     store.append_items(THREAD, "intervening", [
         ItemEntry(ItemKind.MODEL_RESPONSE, {"content": f"Independent observation {i}"}) for i in range(12)
     ])
-    receipt, = store.append_items(THREAD, "suspended", [ItemEntry(ItemKind.TOOL_RESULT, {
-        "call_id": "late", "window_seq": declaration.seq, "status": "ok",
-        "content": [{"type": "text", "data": {"text": "late evidence"}}],
-    })])
+    (receipt,) = store.append_items(
+        THREAD,
+        "suspended",
+        [
+            ItemEntry(
+                ItemKind.TOOL_RESULT,
+                {
+                    "call_id": "late",
+                    "declaration_seq": declaration.seq,
+                    "status": "ok",
+                    "output": "late evidence",
+                    "dispatch_id": attempt.item_id,
+                },
+            )
+        ],
+    )
     result = asyncio.run(maybe_compact(
         store=store, adapter=_summary_adapter(), thread_id=THREAD, turn_id=TURN, items=store.read_items(THREAD),
         limit_tokens=1, keep_tail_items=2, measure_tokens=_measure,
@@ -455,21 +524,31 @@ def test_compaction_of_intervening_turn_keeps_late_receipt_paired(store: Store) 
     assert result is not None and result.compacted
     window = build_context(store.read_items(THREAD), active_turn_id=TURN)
     assert {declaration.seq, receipt.seq} <= {item.seq for item in window}
-    assert [(msg.tool_call_id, msg.content) for msg in to_messages(window) if msg.role == "tool"] == [
+    assert [(msg.result.call_id, msg.content) for msg in to_messages(window) if msg.role == "tool"] == [
         ("late", "late evidence"),
     ]
 
 
 def test_child_result_survives_compaction_and_reopen_only_for_its_parent_turn(store: Store) -> None:
     store.ensure_thread(THREAD)
-    store.append_items(THREAD, TURN, [
-        ItemEntry(ItemKind.USER_MESSAGE, {"text": "coordinate"}),
-        ItemEntry(ItemKind.MODEL_RESPONSE, {"content": "starting"}),
-        ItemEntry(ItemKind.CHILD_RESULT, {
-            "child_thread_id": "worker", "status": "completed", "conclusion": "unique child report",
-        }),
-        ItemEntry(ItemKind.MODEL_RESPONSE, {"content": "reviewing"}),
-    ])
+    append_history(
+        store,
+        THREAD,
+        TURN,
+        [
+            ItemEntry(ItemKind.USER_MESSAGE, {"text": "coordinate"}),
+            ItemEntry(ItemKind.MODEL_RESPONSE, {"content": "starting"}),
+            ItemEntry(
+                ItemKind.CHILD_RESULT,
+                {
+                    "child_thread_id": "worker",
+                    "status": "completed",
+                    "conclusion": "unique child report",
+                },
+            ),
+            ItemEntry(ItemKind.MODEL_RESPONSE, {"content": "reviewing"}),
+        ],
+    )
     adapter = _summary_adapter()
     result = asyncio.run(maybe_compact(
         store=store, adapter=adapter, thread_id=THREAD, turn_id=TURN,
@@ -540,11 +619,15 @@ def test_summary_request_is_bounded_and_elides_old_tool_bodies(store: Store) -> 
         store,
         [
             ItemEntry(
+                ItemKind.MODEL_RESPONSE,
+                {"tool_calls": [{"type": "tool_call", "name": "bash", "call_id": "c1", "input": {}}]},
+            ),
+            ItemEntry(
                 kind=ItemKind.TOOL_RESULT,
                 payload={
                     "call_id": "c1",
-                    "tool_name": "bash",
-                    "content": [{"type": "text", "data": {"text": LONG_BODY}}],
+                    "name": "bash",
+                    "output": LONG_BODY,
                 },
             ),
             # 用户正文本身无界:只有 elide 不够,必须还有硬上限。
@@ -568,14 +651,14 @@ def test_summary_request_is_bounded_and_elides_old_tool_bodies(store: Store) -> 
         )
 
     outcome = asyncio.run(run())
-    assert outcome is not None and outcome.compacted and outcome.covered_to == 1
+    assert outcome is not None and outcome.compacted and outcome.covered_to == 3
     assert adapter.last_request is not None
     prompt = adapter.last_request.messages[0].content
     assert len(prompt) <= SUMMARY_PROMPT_MAX_CHARS
     assert "LONG-TOOL-OUTPUT-BODY" not in prompt
     assert "[elided tool output:" in prompt
     assert "after" not in prompt
-    assert {2, 3} <= {item.seq for item in build_context(store.read_items(THREAD))}
+    assert {4, 5} <= {item.seq for item in build_context(store.read_items(THREAD))}
     # composition 注入的输出预算原样进入摘要请求(小窗口模型不会被 2048 撞拒)。
     assert adapter.last_request.max_output_tokens == 64
 
@@ -638,15 +721,15 @@ def test_does_not_cut_open_declaration_window(store: Store, bus: EventBus) -> No
                 kind=ItemKind.MODEL_RESPONSE,
                 payload={
                     "content": "closed",
-                    "tool_calls": [{"call_id": "c1", "name": "bash", "arguments": {}}],
+                    "tool_calls": [{"type": "tool_call", "call_id": "c1", "name": "bash", "input": {}}],
                 },
             ),
             ItemEntry(
                 kind=ItemKind.TOOL_RESULT,
                 payload={
                     "call_id": "c1",
-                    "tool_name": "bash",
-                    "content": [{"type": "text", "data": {"text": "ok"}}],
+                    "name": "bash",
+                    "output": "ok",
                 },
             ),
             ItemEntry(kind=ItemKind.USER_MESSAGE, payload={"text": "next"}),
@@ -655,7 +738,7 @@ def test_does_not_cut_open_declaration_window(store: Store, bus: EventBus) -> No
                 kind=ItemKind.MODEL_RESPONSE,
                 payload={
                     "content": "pending",
-                    "tool_calls": [{"call_id": "c2", "name": "read", "arguments": {}}],
+                    "tool_calls": [{"type": "tool_call", "call_id": "c2", "name": "read", "input": {}}],
                 },
             ),
         ],
@@ -676,21 +759,20 @@ def test_does_not_cut_open_declaration_window(store: Store, bus: EventBus) -> No
     outcome = asyncio.run(run())
     assert outcome is not None
     # 若上界停在 5,seq5 的声明会被折叠,后续 c2 结果将成孤儿。
-    assert outcome.covered_to == 4
+    assert outcome.covered_to == 5
     assert outcome.covered_from == 1
 
     after = store.read_items(THREAD)
     visible = build_context(after)
-    assert [item.seq for item in visible] == [5, 6, 7]
+    assert [item.seq for item in visible] == [6, 7, 8]
 
     messages = to_messages(visible)
     roles = [message.role for message in messages]
     # summary 投影在保留尾部之前(seq 上它更晚,语义上是"更早历史的摘要")。
-    assert roles == ["user", "assistant", "tool"]
+    assert roles == ["user", "assistant"]
     assert messages[0].content.startswith("[conversation summary]")
     tool_messages = [message for message in messages if message.role == "tool"]
-    assert len(tool_messages) == 1  # 无孤儿、无重复
-    assert tool_messages[0].tool_call_id == "c2"
+    assert not tool_messages  # pending approvals do not synthesize a result
     assert messages[1].tool_calls and messages[1].tool_calls[0].call_id == "c2"
 
     pending = classify_pending(visible, {})
@@ -708,7 +790,7 @@ def test_retreats_iteratively_when_first_cut_exposes_an_older_pair(store: Store,
                 kind=ItemKind.MODEL_RESPONSE,
                 payload={
                     "content": "open c1",
-                    "tool_calls": [{"call_id": "c1", "name": "bash", "arguments": {}}],
+                    "tool_calls": [{"type": "tool_call", "call_id": "c1", "name": "bash", "input": {}}],
                 },
             ),
             ItemEntry(kind=ItemKind.USER_MESSAGE, payload={"text": "mid"}),
@@ -716,7 +798,7 @@ def test_retreats_iteratively_when_first_cut_exposes_an_older_pair(store: Store,
                 kind=ItemKind.MODEL_RESPONSE,
                 payload={
                     "content": "open c2",
-                    "tool_calls": [{"call_id": "c2", "name": "read", "arguments": {}}],
+                    "tool_calls": [{"type": "tool_call", "call_id": "c2", "name": "read", "input": {}}],
                 },
             ),
             ItemEntry(kind=ItemKind.USER_MESSAGE, payload={"text": "later"}),
@@ -724,8 +806,8 @@ def test_retreats_iteratively_when_first_cut_exposes_an_older_pair(store: Store,
                 kind=ItemKind.TOOL_RESULT,
                 payload={
                     "call_id": "c1",
-                    "tool_name": "bash",
-                    "content": [{"type": "text", "data": {"text": "ok"}}],
+                    "name": "bash",
+                    "output": "ok",
                 },
             ),
         ],
@@ -756,12 +838,10 @@ def test_retreats_iteratively_when_first_cut_exposes_an_older_pair(store: Store,
         "tool",
         "user",
         "assistant",
-        "tool",
         "user",
     ]
     assert [m.content for m in messages if m.role == "tool"] == [
         "ok",
-        "[tool result unavailable: turn ended before execution]",
     ]
 
 
@@ -855,17 +935,40 @@ def _turn_deps(
 def test_resume_projects_latest_saved_plan_after_its_tool_window_is_compacted(store, bus, workspace) -> None:
     store.ensure_thread(THREAD)
     create_turn(store, turn_id=TURN, thread_id=THREAD, binding={})
-    goal, declaration = store.append_items(THREAD, TURN, [
-        ItemEntry(ItemKind.USER_MESSAGE, {"text": "Preserve the original fixture."}),
-        ItemEntry(ItemKind.MODEL_RESPONSE, {"tool_calls": [{"call_id": "p", "name": "update_plan", "arguments": {}}]}),
-    ])
-    receipt, = store.append_items(THREAD, TURN, [ItemEntry(ItemKind.TOOL_RESULT, {
-        "call_id": "p", "window_seq": declaration.seq, "tool_name": "update_plan", "status": "ok",
-        "metadata": {"revision": 2, "plan": (
-            {"step_id": "source", "step": "Read evidence once", "status": "completed"},
-            {"step_id": "delivery", "step": "Validate project files", "status": "pending"},
-        )},
-    })])
+    goal, declaration = append_history(
+        store,
+        THREAD,
+        TURN,
+        [
+            ItemEntry(ItemKind.USER_MESSAGE, {"text": "Preserve the original fixture."}),
+            ItemEntry(
+                ItemKind.MODEL_RESPONSE,
+                {"tool_calls": [{"type": "tool_call", "call_id": "p", "name": "update_plan", "input": {}}]},
+            ),
+        ],
+    )
+    (receipt,) = store.append_items(
+        THREAD,
+        TURN,
+        [
+            ItemEntry(
+                ItemKind.TOOL_RESULT,
+                {
+                    "call_id": "p",
+                    "declaration_seq": declaration.seq,
+                    "name": "update_plan",
+                    "status": "ok",
+                    "evidence": {
+                        "revision": 2,
+                        "plan": (
+                            {"step_id": "source", "step": "Read evidence once", "status": "completed"},
+                            {"step_id": "delivery", "step": "Validate project files", "status": "pending"},
+                        ),
+                    },
+                },
+            )
+        ],
+    )
     store.append_items(THREAD, TURN, [
         ItemEntry(ItemKind.SUMMARY, {"text": "Earlier events"}),
         ItemEntry(ItemKind.COMPACTION_BOUNDARY, {
@@ -938,22 +1041,13 @@ def test_turn_read_chain_elides_old_tool_outputs(
 ) -> None:
     # D11 读侧链:turn 的真实请求必须经过 elide(最后 12 条完整,更早的大输出省略)。
     store.ensure_thread(THREAD)
-    store.append_items(
+    from tests.praxis.test_focus_summary import _round
+
+    append_history(
+        store,
         THREAD,
         TURN,
-        [
-            ItemEntry(
-                kind=ItemKind.TOOL_RESULT,
-                payload={
-                    "call_id": f"c{i}",
-                    "tool_name": "bash",
-                    "content": [
-                        {"type": "text", "data": {"text": f"BODY-{i}-" + "x" * 3000}}
-                    ],
-                },
-            )
-            for i in range(1, 15)
-        ],
+        [entry for i in range(1, 15) for entry in _round("bash", f"c{i}", f"BODY-{i}-" + "x" * 3000)],
     )
     create_turn(store, turn_id=TURN, thread_id=THREAD, binding={})
     adapter = ScriptedAdapter([_response("done")])
@@ -1018,7 +1112,7 @@ def test_to_messages_after_compaction_has_no_orphan_tool_result(
 
     assert asyncio.run(run()) is not None
     messages = to_messages(build_context(store.read_items(THREAD)))
-    tool_ids = [m.tool_call_id for m in messages if m.role == "tool"]
+    tool_ids = [m.result.call_id for m in messages if m.role == "tool"]
     # 两个声明窗口都落在覆盖区间内、且各自结果随声明一起折叠 → 不产生孤儿。
     assert tool_ids == []
     assistant_call_ids = {
@@ -1036,12 +1130,17 @@ def test_compacted_lookup_matches_original_argument_without_matching_plan_prose(
 ) -> None:
     artifacts = ArtifactStore(tmp_path / "artifacts")
     original = {
-        "seq": 3, "kind": "tool_result", "call": {"name": "read", "arguments": {"path": "evidence.txt"}},
+        "seq": 3,
+        "kind": "tool_result",
+        "call": {"name": "read", "input": {"path": "evidence.txt"}},
         "payload": {"status": "ok", "content": "exact archive content"},
     }
     planning = {
-        "seq": 8, "kind": "tool_result", "call": {
-            "name": "update_plan", "arguments": {"step": "Consult evidence.txt before publishing"},
+        "seq": 8,
+        "kind": "tool_result",
+        "call": {
+            "name": "update_plan",
+            "input": {"step": "Consult evidence.txt before publishing"},
         },
         "payload": {"status": "ok", "content": "plan updated"},
     }
@@ -1061,9 +1160,21 @@ def test_concurrent_receipt_invalidates_summary_but_preserves_live_log(store: St
 
     class LateReceipt(ScriptedAdapter):
         async def complete(self, req: WireRequest) -> ModelResponse:
-            store.append_items(THREAD, "previous", [ItemEntry(ItemKind.TOOL_RESULT, {
-                "call_id": "c1", "window_seq": 2, "tool_name": "bash", "status": "error",
-            })])
+            store.append_items(
+                THREAD,
+                "previous",
+                [
+                    ItemEntry(
+                        ItemKind.TOOL_RESULT,
+                        {
+                            "call_id": "c1",
+                            "declaration_seq": 2,
+                            "name": "bash",
+                            "status": "error",
+                        },
+                    )
+                ],
+            )
             return await super().complete(req)
 
     outcome = asyncio.run(maybe_compact(
@@ -1077,18 +1188,40 @@ def test_concurrent_receipt_invalidates_summary_but_preserves_live_log(store: St
 def test_reopened_window_orders_retained_plan_before_new_instructions_and_live_tools(store, bus, workspace):
     store.ensure_thread(THREAD)
     create_turn(store, turn_id=TURN, thread_id=THREAD, binding={})
-    store.append_items(THREAD, TURN, [
-        ItemEntry(ItemKind.USER_MESSAGE, {"text": "Edit one module"}),
-        ItemEntry(ItemKind.MODEL_RESPONSE, {"tool_calls": [{"call_id": "p", "name": "update_plan", "arguments": {}}]}),
-        ItemEntry(ItemKind.TOOL_RESULT, {
-            "call_id": "p", "window_seq": 2, "tool_name": "update_plan", "status": "ok",
-            "metadata": {"revision": 1, "plan": [{"step_id": "do", "step": "First draft", "status": "in_progress"}]},
-        }),
-        ItemEntry(ItemKind.STEERING, {"text": "Keep both exports"}),
-        ItemEntry(ItemKind.MODEL_RESPONSE, {"tool_calls": [{"call_id": "r", "name": "read", "arguments": {}}]}),
-        ItemEntry(ItemKind.TOOL_RESULT, {"call_id": "r", "window_seq": 5, "tool_name": "read", "status": "ok",
-                                        "content": [{"type": "text", "data": {"text": "Fresh source"}}]}),
-    ])
+    append_history(
+        store,
+        THREAD,
+        TURN,
+        [
+            ItemEntry(ItemKind.USER_MESSAGE, {"text": "Edit one module"}),
+            ItemEntry(
+                ItemKind.MODEL_RESPONSE,
+                {"tool_calls": [{"type": "tool_call", "call_id": "p", "name": "update_plan", "input": {}}]},
+            ),
+            ItemEntry(
+                ItemKind.TOOL_RESULT,
+                {
+                    "call_id": "p",
+                    "declaration_seq": 2,
+                    "name": "update_plan",
+                    "status": "ok",
+                    "evidence": {
+                        "revision": 1,
+                        "plan": [{"step_id": "do", "step": "First draft", "status": "in_progress"}],
+                    },
+                },
+            ),
+            ItemEntry(ItemKind.STEERING, {"text": "Keep both exports"}),
+            ItemEntry(
+                ItemKind.MODEL_RESPONSE,
+                {"tool_calls": [{"type": "tool_call", "call_id": "r", "name": "read", "input": {}}]},
+            ),
+            ItemEntry(
+                ItemKind.TOOL_RESULT,
+                {"call_id": "r", "declaration_seq": 5, "name": "read", "status": "ok", "output": "Fresh source"},
+            ),
+        ],
+    )
     assert asyncio.run(maybe_compact(
         store=store, adapter=_summary_adapter(), thread_id=THREAD, turn_id=TURN, items=store.read_items(THREAD),
         limit_tokens=1, keep_tail_items=2, measure_tokens=_measure,
@@ -1106,18 +1239,49 @@ def test_reopened_window_orders_retained_plan_before_new_instructions_and_live_t
 def test_repeated_compaction_carries_effective_file_and_exit_receipts_when_summary_omits_them(store, tmp_path):
     store.ensure_thread(THREAD)
     artifacts = ArtifactStore(tmp_path / "archive")
-    store.append_items(THREAD, TURN, [
-        ItemEntry(ItemKind.MODEL_RESPONSE, {"tool_calls": [
-            {"call_id": "w", "name": "write", "arguments": {"content": "PRIVATE", "path": "pkg/code.py"}},
-            {"call_id": "v", "name": "bash", "arguments": {"command": "PRIVATE"}},
-        ]}),
-        ItemEntry(ItemKind.TOOL_RESULT, {"call_id": "w", "tool_name": "write", "status": "ok",
-                                        "metadata": {"file_changes": [{"path": "pkg/code.py"}]}}),
-        ItemEntry(ItemKind.TOOL_RESULT, {"call_id": "v", "tool_name": "bash", "status": "outcome_unknown",
-                                        "metadata": {"exit_code": 0}}),
-        ItemEntry(ItemKind.TOOL_RESULT, {"call_id": "v", "tool_name": "bash", "status": "ok",
-                                        "metadata": {"exit_code": 7, "private": "PRIVATE"}}),
-    ])
+    append_history(
+        store,
+        THREAD,
+        TURN,
+        [
+            ItemEntry(
+                ItemKind.MODEL_RESPONSE,
+                {
+                    "tool_calls": [
+                        {
+                            "type": "tool_call",
+                            "call_id": "w",
+                            "name": "write",
+                            "input": {"content": "PRIVATE", "path": "pkg/code.py"},
+                        },
+                        {"type": "tool_call", "call_id": "v", "name": "bash", "input": {"command": "PRIVATE"}},
+                    ]
+                },
+            ),
+            ItemEntry(
+                ItemKind.TOOL_RESULT,
+                {
+                    "call_id": "w",
+                    "name": "write",
+                    "status": "ok",
+                    "evidence": {"file_changes": [{"path": "pkg/code.py"}]},
+                },
+            ),
+            ItemEntry(
+                ItemKind.TOOL_RESULT,
+                {
+                    "call_id": "v",
+                    "name": "bash",
+                    "status": "outcome_unknown",
+                    "error": {"code": "outcome_unknown", "message": "interrupted"},
+                },
+            ),
+            ItemEntry(
+                ItemKind.TOOL_RESULT,
+                {"call_id": "v", "name": "bash", "status": "ok", "evidence": {"exit_code": 7, "private": "PRIVATE"}},
+            ),
+        ],
+    )
     for _ in range(2):
         store.append_items(THREAD, TURN, [ItemEntry(ItemKind.MODEL_RESPONSE, {"content": "another step"})])
         window, _ = store.snapshot(lambda conn: ContextWindow(THREAD).advance(conn, TURN))
@@ -1128,10 +1292,10 @@ def test_repeated_compaction_carries_effective_file_and_exit_receipts_when_summa
         assert outcome and outcome.compacted
     reopened, _ = store.snapshot(lambda conn: ContextWindow(THREAD).advance(conn, TURN))
     text = "\n".join(m.content for m in to_messages(reopened))
-    assert "seq:2" in text and "pkg/code.py" in text and "seq:4" in text and "exit_code=7" in text
-    assert "seq:3" not in text and "exit_code=0" not in text and "PRIVATE" not in text
-    assert find_compacted_evidence(store, artifacts, THREAD, TURN, "seq:4")[1] == 4
-    assert find_compacted_evidence(store, artifacts, THREAD, TURN, "seq:3") is None
+    assert "seq:3" in text and "pkg/code.py" in text and "seq:6" in text and "exit_code=7" in text
+    assert "seq:5" not in text and "exit_code=0" not in text and "PRIVATE" not in text
+    assert find_compacted_evidence(store, artifacts, THREAD, TURN, "seq:6")[1] == 6
+    assert find_compacted_evidence(store, artifacts, THREAD, TURN, "seq:5") is None
 
 
 def test_receipt_hints_bound_replayed_data_and_exclude_other_turns(store, tmp_path):
@@ -1139,33 +1303,50 @@ def test_receipt_hints_bound_replayed_data_and_exclude_other_turns(store, tmp_pa
     for turn_id in ("previous", TURN):
         pairs = []
         for index in range(18):
-            pairs.extend([
-                ItemEntry(ItemKind.MODEL_RESPONSE, {"tool_calls": [
-                    {"call_id": str(index), "name": "write", "arguments": {}},
-                ]}),
-                ItemEntry(ItemKind.TOOL_RESULT, {
-                    "call_id": str(index), "tool_name": "write", "status": "ok",
-                    "metadata": {"file_changes": [{"path": f"{turn_id}/{index}/" + "z" * 500}]},
-                }),
-            ])
-        store.append_items(THREAD, turn_id, pairs)
+            pairs.extend(
+                [
+                    ItemEntry(
+                        ItemKind.MODEL_RESPONSE,
+                        {
+                            "tool_calls": [
+                                {"type": "tool_call", "call_id": str(index), "name": "write", "input": {}},
+                            ]
+                        },
+                    ),
+                    ItemEntry(
+                        ItemKind.TOOL_RESULT,
+                        {
+                            "call_id": str(index),
+                            "name": "write",
+                            "status": "ok",
+                            "evidence": {"file_changes": [{"path": f"{turn_id}/{index}/" + "z" * 500}]},
+                        },
+                    ),
+                ]
+            )
+        append_history(store, THREAD, turn_id, pairs)
     outcome = asyncio.run(maybe_compact(
         store=store, adapter=_summary_adapter(), thread_id=THREAD, turn_id=TURN, items=store.read_items(THREAD),
         limit_tokens=1, keep_tail_items=0, artifacts=ArtifactStore(tmp_path / "archive"), measure_tokens=_measure,
     ))
     assert outcome and outcome.compacted
     notes = store.read_items(THREAD)[-2].payload["receipt_notes"]
-    assert 0 < len(notes) < 18 and "72" in notes
+    assert 0 < len(notes) < 18 and "108" in notes
     assert all("previous/" not in note and len(note) < 500 for note in notes.values())
 
 
 def test_summary_uses_goal_as_background_and_keeps_steering_private_to_the_turn(store):
     store.ensure_thread(THREAD)
-    goal, _, steer = store.append_items(THREAD, TURN, [
-        ItemEntry(ItemKind.USER_MESSAGE, {"text": "Extend the existing format"}),
-        ItemEntry(ItemKind.MODEL_RESPONSE, {"content": "The original specification is available"}),
-        ItemEntry(ItemKind.STEERING, {"text": "Preserve the optional header"}),
-    ])
+    goal, _, steer = append_history(
+        store,
+        THREAD,
+        TURN,
+        [
+            ItemEntry(ItemKind.USER_MESSAGE, {"text": "Extend the existing format"}),
+            ItemEntry(ItemKind.MODEL_RESPONSE, {"content": "The original specification is available"}),
+            ItemEntry(ItemKind.STEERING, {"text": "Preserve the optional header"}),
+        ],
+    )
     adapter = _summary_adapter()
     outcome = asyncio.run(maybe_compact(
         store=store, adapter=adapter, thread_id=THREAD, turn_id=TURN, items=store.read_items(THREAD),
@@ -1183,22 +1364,43 @@ def test_summary_uses_goal_as_background_and_keeps_steering_private_to_the_turn(
 @pytest.mark.parametrize("tail_size", [2, 3])
 def test_compaction_carries_late_summary_before_more_recent_reads(store, tmp_path, tail_size):
     store.ensure_thread(THREAD)
-    store.append_items(THREAD, TURN, [
-        ItemEntry(ItemKind.USER_MESSAGE, {"text": "Keep both exports"}),
-        ItemEntry(ItemKind.MODEL_RESPONSE, {"tool_calls": [
-            {"call_id": "w", "name": "write", "arguments": {"path": "api.py"}},
-        ]}),
-        ItemEntry(ItemKind.TOOL_RESULT, {"call_id": "w", "tool_name": "write", "status": "ok",
-                                        "metadata": {"file_changes": [{"path": "api.py"}]}}),
-    ])
+    append_history(
+        store,
+        THREAD,
+        TURN,
+        [
+            ItemEntry(ItemKind.USER_MESSAGE, {"text": "Keep both exports"}),
+            ItemEntry(
+                ItemKind.MODEL_RESPONSE,
+                {
+                    "tool_calls": [
+                        {"type": "tool_call", "call_id": "w", "name": "write", "input": {"path": "api.py"}},
+                    ]
+                },
+            ),
+            ItemEntry(
+                ItemKind.TOOL_RESULT,
+                {"call_id": "w", "name": "write", "status": "ok", "evidence": {"file_changes": [{"path": "api.py"}]}},
+            ),
+        ],
+    )
     for name in ("earlier", "latest"):
-        store.append_items(THREAD, TURN, [
-            ItemEntry(ItemKind.MODEL_RESPONSE, {"tool_calls": [
-                {"call_id": name, "name": "read", "arguments": {"path": name}},
-            ]}),
-            ItemEntry(ItemKind.TOOL_RESULT, {"call_id": name, "tool_name": "read", "status": "ok",
-                                            "content": [{"type": "text", "data": {"text": name}}]}),
-        ])
+        append_history(
+            store,
+            THREAD,
+            TURN,
+            [
+                ItemEntry(
+                    ItemKind.MODEL_RESPONSE,
+                    {
+                        "tool_calls": [
+                            {"type": "tool_call", "call_id": name, "name": "read", "input": {"path": name}},
+                        ]
+                    },
+                ),
+                ItemEntry(ItemKind.TOOL_RESULT, {"call_id": name, "name": "read", "status": "ok", "output": name}),
+            ],
+        )
     artifacts = ArtifactStore(tmp_path / "receipts")
 
     def compact(tail, text):
@@ -1215,28 +1417,49 @@ def test_compaction_carries_late_summary_before_more_recent_reads(store, tmp_pat
     prompt = compact(tail_size, "Read one more file")
     assert "Both exports were implemented" in prompt and "tool[earlier]" in prompt
     assert "tool[latest]" not in prompt
-    assert store.read_items(THREAD)[-1].payload["covered_seqs"] == (4, 5, 8)
+    assert store.read_items(THREAD)[-1].payload["covered_seqs"] == (5, 6, 7, 11)
     reopened, _ = store.snapshot(lambda conn: ContextWindow(THREAD).advance(conn, TURN))
     summary, = [item for item in reopened if item.kind == ItemKind.SUMMARY]
-    assert (summary.payload["covered_from"], summary.payload["covered_to"]) == (2, 5)
-    assert "api.py" in summary.payload["receipt_notes"]["3"]
+    assert (summary.payload["covered_from"], summary.payload["covered_to"]) == (2, 7)
+    assert "api.py" in summary.payload["receipt_notes"]["4"]
     messages = to_messages(reopened)
     assert [m.role for m in messages] == ["user", "user", "assistant", "tool"]
-    assert messages[-1].tool_call_id == "latest" and messages[-1].content == "latest"
+    assert messages[-1].result.call_id == "latest" and messages[-1].content == "latest"
 
 
 def test_page_resume_survives_summary_and_reopen(store, tmp_path):
     store.ensure_thread(THREAD)
-    store.append_items(THREAD, TURN, [
-        ItemEntry(ItemKind.MODEL_RESPONSE, {"tool_calls": [
-            {"call_id": "page", "name": "read", "arguments": {"path": "input.txt", "max_lines": 5}},
-        ]}),
-        ItemEntry(ItemKind.TOOL_RESULT, {
-            "call_id": "page", "tool_name": "read", "status": "ok", "truncated": True,
-            "metadata": {"next_start_line": 6, "private": "HIDDEN"},
-        }),
-        ItemEntry(ItemKind.MODEL_RESPONSE, {"content": "next step"}),
-    ])
+    append_history(
+        store,
+        THREAD,
+        TURN,
+        [
+            ItemEntry(
+                ItemKind.MODEL_RESPONSE,
+                {
+                    "tool_calls": [
+                        {
+                            "type": "tool_call",
+                            "call_id": "page",
+                            "name": "read",
+                            "input": {"path": "input.txt", "max_lines": 5},
+                        },
+                    ]
+                },
+            ),
+            ItemEntry(
+                ItemKind.TOOL_RESULT,
+                {
+                    "call_id": "page",
+                    "name": "read",
+                    "status": "ok",
+                    "output": {"truncated": True, "next_start_line": 6},
+                    "evidence": {"private": "HIDDEN"},
+                },
+            ),
+            ItemEntry(ItemKind.MODEL_RESPONSE, {"content": "next step"}),
+        ],
+    )
     window, _ = store.snapshot(lambda conn: ContextWindow(THREAD).advance(conn, TURN))
     outcome = asyncio.run(maybe_compact(
         store=store, adapter=_summary_adapter("started"), thread_id=THREAD, turn_id=TURN,
@@ -1265,10 +1488,15 @@ def test_segmented_summary_only_commits_complete_history(store, bus, workspace):
 
     _seed(store, [ItemEntry(ItemKind.MODEL_RESPONSE, {"content": "alpha beta gamma " * 2000})])
     create_turn(store, turn_id=TURN, thread_id=THREAD, binding={})
-    store.append_items(THREAD, TURN, [
-        ItemEntry(ItemKind.USER_MESSAGE, {"text": "Original"}),
-        ItemEntry(ItemKind.STEERING, {"text": "Correction"}),
-    ])
+    append_history(
+        store,
+        THREAD,
+        TURN,
+        [
+            ItemEntry(ItemKind.USER_MESSAGE, {"text": "Original"}),
+            ItemEntry(ItemKind.STEERING, {"text": "Correction"}),
+        ],
+    )
     prompts = []
 
     class SegmentAdapter(ScriptedAdapter):
@@ -1332,23 +1560,57 @@ def test_working_state_retains_scopes_and_observes_live_process_after_reopen(sto
     from praxis.core.working_state import WorkingState
 
     store.ensure_thread(THREAD)
-    store.append_items(THREAD, TURN, [
-        ItemEntry(ItemKind.MODEL_RESPONSE, {
-            "request_basis": {"instructions": {"sub/AGENTS.md": {}}},
-            "tool_calls": [{"call_id": "cmd", "name": "bash", "arguments": {}}],
-        }),
-    ])
-    dispatch, = store.append_items(THREAD, TURN, [
-        ItemEntry(ItemKind.TOOL_CALL, {"call_id": "cmd", "tool_name": "bash", "source": "builtin"}),
-    ])
+    (declaration,) = append_history(
+        store,
+        THREAD,
+        TURN,
+        [
+            ItemEntry(
+                ItemKind.MODEL_RESPONSE,
+                {
+                    "request": {"instruction_versions": {"sub/AGENTS.md": "a" * 64}},
+                    "tool_calls": [{"type": "tool_call", "call_id": "cmd", "name": "bash", "input": {}}],
+                },
+            ),
+        ],
+    )
+    (dispatch,) = store.append_items(
+        THREAD,
+        TURN,
+        [
+            ItemEntry(
+                ItemKind.TOOL_DISPATCH,
+                {
+                    "permission": allow_permission(),
+                    "call_id": "cmd",
+                    "name": "bash",
+                    "source": "builtin",
+                    "declaration_seq": declaration.seq,
+                    "input": {},
+                },
+            ),
+        ],
+    )
     sid = "cmd_" + dispatch.item_id
-    store.append_items(THREAD, TURN, [
-        ItemEntry(ItemKind.TOOL_RESULT, {
-            "tool_name": "bash", "status": "ok", "call_id": "cmd", "dispatch_item_id": dispatch.item_id,
-            "metadata": {"state": "running", "session_id": sid},
-        }),
-        ItemEntry(ItemKind.STEERING, {"text": "corrected"}),
-    ])
+    store.append_items(
+        THREAD,
+        TURN,
+        [
+            ItemEntry(
+                ItemKind.TOOL_RESULT,
+                {
+                    "name": "bash",
+                    "status": "ok",
+                    "call_id": "cmd",
+                    "dispatch_id": dispatch.item_id,
+                    "declaration_seq": declaration.seq,
+                    "output": {"state": "running", "session_id": sid},
+                    "evidence": {"state": "running", "session_id": sid},
+                },
+            ),
+            ItemEntry(ItemKind.STEERING, {"text": "corrected"}),
+        ],
+    )
     store.append_items(THREAD, None, [ItemEntry(ItemKind.STEERING, {"text": "thread constraint"})])
     result = asyncio.run(maybe_compact(
         store=store, adapter=_summary_adapter("omitted"), thread_id=THREAD, turn_id=TURN,
@@ -1363,35 +1625,51 @@ def test_working_state_retains_scopes_and_observes_live_process_after_reopen(sto
     assert "completed exit_code=7" in state.notes(live, lambda _: "completed exit_code=7")
 
 
-def test_wire_repairs_orphan_and_reused_ids_without_mutating_history():
+def test_wire_rejects_orphan_and_remaps_reused_ids_without_mutating_history():
     from praxis.adapters.models.base import paired_messages
-    from praxis.protocol.models import ModelToolCall
+    from praxis.protocol.messages import ToolCall, ToolResult
 
-    call = ModelMessage(role="assistant", content="", tool_calls=(ModelToolCall("id", "read", {}),))
-    result = ModelMessage(role="tool", content="receipt", tool_call_id="id")
-    fixed = paired_messages([result, call, result, call, result])
-    assert fixed[0].role == "user" and "receipt" in fixed[0].content
-    assert fixed[1].tool_calls[0].call_id == fixed[2].tool_call_id == "id"
-    assert fixed[3].tool_calls[0].call_id == fixed[4].tool_call_id != "id"
-    assert call.tool_calls[0].call_id == result.tool_call_id == "id"
+    call = ModelMessage(role="assistant", content="", tool_calls=(ToolCall("id", "read", {}),))
+    result = ModelMessage(role="tool", result=ToolResult("id", "receipt"))
+    with pytest.raises(ValueError, match="unpaired"):
+        paired_messages([result, call, result])
+    fixed = paired_messages([call, result, call, result])
+    assert fixed[0].tool_calls[0].call_id == fixed[1].result.call_id == "id"
+    assert fixed[2].tool_calls[0].call_id == fixed[3].result.call_id != "id"
+    assert call.tool_calls[0].call_id == result.result.call_id == "id"
 
 
 def test_ten_windows_reopen_preserves_identity_and_indexed_evidence(store, tmp_path):
     store.ensure_thread(THREAD)
     artifacts = ArtifactStore(tmp_path / "archive")
-    store.append_items(THREAD, TURN, [ItemEntry(ItemKind.USER_MESSAGE, {"text": "original"})])
+    append_history(store, THREAD, TURN, [ItemEntry(ItemKind.USER_MESSAGE, {"text": "original"})])
     previous = None
     for n in range(10):
-        store.append_items(THREAD, TURN, [
-            ItemEntry(ItemKind.STEERING, {"text": f"correction {n}"}),
-            ItemEntry(ItemKind.MODEL_RESPONSE, {"tool_calls": [
-                {"call_id": "repeat", "name": "read", "arguments": {"path": f"file-{n}"}},
-            ]}),
-            ItemEntry(ItemKind.TOOL_RESULT, {
-                "call_id": "repeat", "tool_name": "read", "status": "ok",
-                "content": [{"type": "text", "data": {"text": "durable evidence " * 110}}],
-            }),
-        ])
+        append_history(
+            store,
+            THREAD,
+            TURN,
+            [
+                ItemEntry(ItemKind.STEERING, {"text": f"correction {n}"}),
+                ItemEntry(
+                    ItemKind.MODEL_RESPONSE,
+                    {
+                        "tool_calls": [
+                            {"type": "tool_call", "call_id": "repeat", "name": "read", "input": {"path": f"file-{n}"}},
+                        ]
+                    },
+                ),
+                ItemEntry(
+                    ItemKind.TOOL_RESULT,
+                    {
+                        "call_id": "repeat",
+                        "name": "read",
+                        "status": "ok",
+                        "output": "durable evidence " * 110,
+                    },
+                ),
+            ],
+        )
         live, through = store.snapshot(lambda conn: ContextWindow(THREAD).advance(conn, TURN))
         result = asyncio.run(maybe_compact(
             store=store, adapter=_summary_adapter("handoff"), thread_id=THREAD, turn_id=TURN,
@@ -1410,8 +1688,8 @@ def test_ten_windows_reopen_preserves_identity_and_indexed_evidence(store, tmp_p
         "original", *(f"correction {n}" for n in range(10)),
     ]
     assert sum(i.kind == ItemKind.SUMMARY for i in live) == 1
-    assert find_compacted_evidence(store, artifacts, THREAD, TURN, "seq:4")[1] == 4
-    assert find_compacted_evidence(store, artifacts, THREAD, "other", "seq:4") is None
+    assert find_compacted_evidence(store, artifacts, THREAD, TURN, "seq:5")[1] == 5
+    assert find_compacted_evidence(store, artifacts, THREAD, "other", "seq:5") is None
 
 
 def test_partial_segment_failure_leaves_all_originals(store):
@@ -1518,9 +1796,14 @@ def test_rolling_handoff_stays_bounded_with_tight_prompt_cap(store):
     store.append_items(THREAD, TURN, [ItemEntry(ItemKind.USER_MESSAGE, {"text": "original"})])
     counts = []
     for n in range(10):
-        store.append_items(THREAD, TURN, [
-            ItemEntry(ItemKind.MODEL_RESPONSE, {"content": f"Observation {n}: " + "one two three " * 54}),
-        ])
+        append_history(
+            store,
+            THREAD,
+            TURN,
+            [
+                ItemEntry(ItemKind.MODEL_RESPONSE, {"content": f"Observation {n}: " + "one two three " * 54}),
+            ],
+        )
         items, through = store.snapshot(lambda conn: ContextWindow(THREAD).advance(conn, TURN))
         adapter = ScriptedAdapter([_response("short recap " * 19) for _ in range(3)])
 
@@ -1574,36 +1857,49 @@ def test_receipt_cursor_and_recovery_without_archive(store, tmp_path):
     store.ensure_thread(THREAD)
     entries = []
     for n in range(40):
-        entries.extend([
-            ItemEntry(ItemKind.MODEL_RESPONSE, {"tool_calls": [
-                {"call_id": str(n), "name": "read", "arguments": {"path": "same.txt"}},
-            ]}),
-            ItemEntry(ItemKind.TOOL_RESULT, {
-                "call_id": str(n), "tool_name": "read", "status": "ok", "metadata": {},
-                "content": [{"type": "text", "data": {"text": "a" * 2600 + f"TARGET-{n}"}}],
-            }),
-        ])
-    store.append_items(THREAD, TURN, entries)
+        entries.extend(
+            [
+                ItemEntry(
+                    ItemKind.MODEL_RESPONSE,
+                    {
+                        "tool_calls": [
+                            {"type": "tool_call", "call_id": str(n), "name": "read", "input": {"path": "same.txt"}},
+                        ]
+                    },
+                ),
+                ItemEntry(
+                    ItemKind.TOOL_RESULT,
+                    {
+                        "call_id": str(n),
+                        "name": "read",
+                        "status": "ok",
+                        "evidence": {},
+                        "output": "a" * 2600 + f"TARGET-{n}",
+                    },
+                ),
+            ]
+        )
+    append_history(store, THREAD, TURN, entries)
     live = store.read_items(THREAD)
-    assert "seq:78" in _summary_prompt(live)
+    assert "seq:117" in _summary_prompt(live)
     objects = ArtifactStore(tmp_path / "objects")
-    live_result = find_compacted_evidence(store, objects, THREAD, TURN, "seq:78", include_live=True)
+    live_result = find_compacted_evidence(store, objects, THREAD, TURN, "seq:117", include_live=True)
     assert live_result and b"TARGET-38" in live_result[2]
     result = asyncio.run(maybe_compact(
         store=store, adapter=_summary_adapter("handoff"), thread_id=THREAD, turn_id=TURN, items=live,
         artifacts=objects, limit_tokens=1, keep_tail_items=0, summary_prompt_max_chars=50000, measure_tokens=_measure,
     ))
     assert result and result.compacted
-    with pytest.raises(ValueError, match="seq:78.*before:18 same.txt"):
+    with pytest.raises(ValueError, match="seq:117.*before:27 same.txt"):
         find_compacted_evidence(store, objects, THREAD, TURN, "same.txt")
-    with pytest.raises(ValueError, match="seq:2.*seq:16"):
-        find_compacted_evidence(store, objects, THREAD, TURN, "before:18 same.txt")
+    with pytest.raises(ValueError, match="seq:3.*seq:24"):
+        find_compacted_evidence(store, objects, THREAD, TURN, "before:27 same.txt")
     first = find_compacted_evidence(store, objects, THREAD, TURN, "receipts:")
-    assert first and b"seq:80 read" in first[2] and b"before:18 receipts:" in first[2]
+    assert first and b"seq:120 read" in first[2] and b"before:27 receipts:" in first[2]
     missing = ArtifactStore(tmp_path / "empty")
-    recovered = find_compacted_evidence(store, missing, THREAD, TURN, "seq:78")
-    assert recovered and recovered[1] == 78 and b"TARGET-38" in recovered[2]
-    assert find_compacted_evidence(store, missing, THREAD, "other", "seq:78", include_live=True) is None
+    recovered = find_compacted_evidence(store, missing, THREAD, TURN, "seq:117")
+    assert recovered and recovered[1] == 117 and b"TARGET-38" in recovered[2]
+    assert find_compacted_evidence(store, missing, THREAD, "other", "seq:117", include_live=True) is None
 
 
 def test_failed_operations_and_active_skill_are_rebuilt_by_identity(store):
@@ -1614,17 +1910,52 @@ def test_failed_operations_and_active_skill_are_rebuilt_by_identity(store):
     store.ensure_thread(THREAD)
 
     def record(name, args, metadata):
-        declaration, = store.append_items(THREAD, TURN, [ItemEntry(ItemKind.MODEL_RESPONSE, {
-            "tool_calls": [{"call_id": "c", "name": name, "arguments": args}],
-        })])
-        dispatch, = store.append_items(THREAD, TURN, [ItemEntry(ItemKind.TOOL_CALL, {
-            "window_seq": declaration.seq, "call_id": "c", "tool_name": name, "source": "builtin",
-        })])
-        item, = store.append_items(THREAD, TURN, [ItemEntry(ItemKind.TOOL_RESULT, {
-            "window_seq": declaration.seq, "tool_name": name, "call_id": "c",
-            "dispatch_item_id": dispatch.item_id, "status": "ok", "metadata": metadata,
-            "content": [{"type": "text", "data": {"text": "Run the isolated checks."}}],
-        })])
+        (declaration,) = store.append_items(
+            THREAD,
+            TURN,
+            [
+                ItemEntry(
+                    ItemKind.MODEL_RESPONSE,
+                    {
+                        "tool_calls": [{"type": "tool_call", "call_id": "c", "name": name, "input": args}],
+                    },
+                )
+            ],
+        )
+        (dispatch,) = store.append_items(
+            THREAD,
+            TURN,
+            [
+                ItemEntry(
+                    ItemKind.TOOL_DISPATCH,
+                    {
+                        "permission": allow_permission(),
+                        "declaration_seq": declaration.seq,
+                        "call_id": "c",
+                        "name": name,
+                        "source": "builtin",
+                    },
+                )
+            ],
+        )
+        (item,) = store.append_items(
+            THREAD,
+            TURN,
+            [
+                ItemEntry(
+                    ItemKind.TOOL_RESULT,
+                    {
+                        "declaration_seq": declaration.seq,
+                        "name": name,
+                        "call_id": "c",
+                        "dispatch_id": dispatch.item_id,
+                        "status": "ok",
+                        "evidence": metadata,
+                        "output": "Run the isolated checks.",
+                    },
+                )
+            ],
+        )
         return item.seq
 
     first = record("bash", {"command": "test a"}, {"exit_code": 1})
@@ -1645,13 +1976,29 @@ def test_failed_operations_and_active_skill_are_rebuilt_by_identity(store):
 
 def test_soft_pressure_does_not_hide_the_tool_batch_just_requested(store):
     entries = [ItemEntry(ItemKind.MODEL_RESPONSE, {"content": "older observations " * 180})]
-    entries.append(ItemEntry(ItemKind.MODEL_RESPONSE, {"tool_calls": [
-        {"name": "read", "call_id": str(i), "arguments": {"path": f"new-{i}"}} for i in range(3)
-    ]}))
-    entries.extend(ItemEntry(ItemKind.TOOL_RESULT, {
-        "tool_name": "read", "call_id": str(i), "status": "ok",
-        "content": [{"type": "text", "data": {"text": "fresh source " * 60}}],
-    }) for i in range(3))
+    entries.append(
+        ItemEntry(
+            ItemKind.MODEL_RESPONSE,
+            {
+                "tool_calls": [
+                    {"type": "tool_call", "name": "read", "call_id": str(i), "input": {"path": f"new-{i}"}}
+                    for i in range(3)
+                ]
+            },
+        )
+    )
+    entries.extend(
+        ItemEntry(
+            ItemKind.TOOL_RESULT,
+            {
+                "name": "read",
+                "call_id": str(i),
+                "status": "ok",
+                "output": "fresh source " * 60,
+            },
+        )
+        for i in range(3)
+    )
     live = _seed(store, entries)
     adapter = _summary_adapter("past")
 
@@ -1668,7 +2015,7 @@ def test_soft_pressure_does_not_hide_the_tool_batch_just_requested(store):
         measured_tokens=size(live), measure_replacement=size,
     ))
     assert result and result.compacted
-    assert store.read_items(THREAD)[-1].payload["retained_seqs"] == (2, 3, 4, 5)
+    assert store.read_items(THREAD)[-1].payload["retained_seqs"] == tuple(range(2, 9))
 
 
 def test_incremental_state_crossing_a_checkpoint_catches_up_hidden_receipts(store):
@@ -1676,17 +2023,53 @@ def test_incremental_state_crossing_a_checkpoint_catches_up_hidden_receipts(stor
 
     prior = _seed(store, [ItemEntry(ItemKind.MODEL_RESPONSE, {"content": "begin"})])
     state = WorkingState("previous", prior)
-    store.append_items(THREAD, "previous", [ItemEntry(ItemKind.MODEL_RESPONSE, {
-        "request_basis": {"instructions": {"pkg/AGENTS.md": {}}},
-        "tool_calls": [{"call_id": "x", "name": "bash", "arguments": {"command": "test"}}],
-    })])
-    dispatch, = store.append_items(THREAD, "previous", [ItemEntry(ItemKind.TOOL_CALL, {
-        "window_seq": 2, "call_id": "x", "source": "builtin", "tool_name": "bash",
-    })])
-    store.append_items(THREAD, "previous", [ItemEntry(ItemKind.TOOL_RESULT, {
-        "window_seq": 2, "call_id": "x", "tool_name": "bash", "dispatch_item_id": dispatch.item_id,
-        "metadata": {"exit_code": 7}, "status": "ok",
-    })])
+    store.append_items(
+        THREAD,
+        "previous",
+        [
+            ItemEntry(
+                ItemKind.MODEL_RESPONSE,
+                {
+                    "request": {"instruction_versions": {"pkg/AGENTS.md": "b" * 64}},
+                    "tool_calls": [{"type": "tool_call", "call_id": "x", "name": "bash", "input": {"command": "test"}}],
+                },
+            )
+        ],
+    )
+    (dispatch,) = store.append_items(
+        THREAD,
+        "previous",
+        [
+            ItemEntry(
+                ItemKind.TOOL_DISPATCH,
+                {
+                    "permission": allow_permission(),
+                    "declaration_seq": 2,
+                    "call_id": "x",
+                    "source": "builtin",
+                    "name": "bash",
+                },
+            )
+        ],
+    )
+    store.append_items(
+        THREAD,
+        "previous",
+        [
+            ItemEntry(
+                ItemKind.TOOL_RESULT,
+                {
+                    "declaration_seq": 2,
+                    "call_id": "x",
+                    "name": "bash",
+                    "dispatch_id": dispatch.item_id,
+                    "evidence": {"exit_code": 7},
+                    "status": "ok",
+                    "output": {"exit_code": 7},
+                },
+            )
+        ],
+    )
     result = asyncio.run(maybe_compact(
         store=store, adapter=_summary_adapter("handoff"), thread_id=THREAD, turn_id="previous",
         items=store.read_items(THREAD), limit_tokens=1, keep_tail_items=0, measure_tokens=_measure,

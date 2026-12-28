@@ -82,7 +82,14 @@ def create_turn_tx(
     now = time.time()
     conn.execute(
         "INSERT INTO turns VALUES (?, ?, ?, ?, ?, ?)",
-        (turn_id, thread_id, "running", now, now, json.dumps(thaw_json(binding), sort_keys=True)),
+        (
+            turn_id,
+            thread_id,
+            "running",
+            now,
+            now,
+            json.dumps(thaw_json({**binding, "tool_protocol": 2}), sort_keys=True),
+        ),
     )
 
 

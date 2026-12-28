@@ -17,6 +17,7 @@ from praxis.sdk import open_reader
 from praxis.store.artifacts import ArtifactStore
 from praxis.store.log import ItemEntry as E
 from tests.praxis.test_focus_summary import _compact, _round
+from tests.praxis.tool_facts import allow_permission, append_history
 
 
 def test_old_ancestor_damage_rejects_descendants_and_matches_replay(store, tmp_path):
@@ -60,7 +61,7 @@ def test_private_turn_handles_are_never_advertised_in_future_turn(store, tmp_pat
 def test_output_with_embedded_scheme_cannot_expand_after_elision(store):
     store.ensure_thread("thread")
     digest = "artifact://" + "a" * 64
-    store.append_items("thread", "turn", _round("read", "x", ("artifact://bogus" * 400) + digest))
+    append_history(store, "thread", "turn", _round("read", "x", ("artifact://bogus" * 400) + digest))
     text = to_messages(elide_old_tool_outputs(store.read_items("thread"), keep_last=0))[-1].content
     assert digest in text and len(text) < 256 and "bogus" not in text
 
@@ -94,21 +95,57 @@ def test_markdown_and_event_recovery_paginate_original_turn_without_private_fiel
 
 def test_discovery_receipt_can_arrive_after_dispatch_snapshot(store):
     store.ensure_thread("thread")
-    decl, = store.append_items("thread", "turn", [E(K.MODEL_RESPONSE, {
-        "tool_calls": [{"call_id": "a", "name": DISCOVER, "arguments": {}}],
-        "request_basis": {"version": 1, "published": {DISCOVER: "version"}},
-    })])
-    dispatch, = store.append_items("thread", "turn", [E(K.TOOL_CALL, {
-        "call_id": "a", "source": "builtin", "tool_name": DISCOVER, "window_seq": decl.seq,
-    })])
+    (decl,) = store.append_items(
+        "thread",
+        "turn",
+        [
+            E(
+                K.MODEL_RESPONSE,
+                {
+                    "tool_calls": [{"type": "tool_call", "call_id": "a", "name": DISCOVER, "input": {}}],
+                    "request": {"through_seq": 0, "tool_versions": {DISCOVER: "a" * 64}, "instruction_versions": {}},
+                },
+            )
+        ],
+    )
+    (dispatch,) = store.append_items(
+        "thread",
+        "turn",
+        [
+            E(
+                K.TOOL_DISPATCH,
+                {
+                    "permission": allow_permission(),
+                    "call_id": "a",
+                    "source": "builtin",
+                    "name": DISCOVER,
+                    "declaration_seq": decl.seq,
+                },
+            )
+        ],
+    )
     state = WorkingState("turn", store.read_items("thread"))
-    store.append_items("thread", "turn", [E(K.TOOL_RESULT, {
-        "window_seq": decl.seq, "dispatch_item_id": dispatch.item_id, "call_id": "a",
-        "tool_name": DISCOVER, "status": "ok", "metadata": {"selected": {"tool_x": "version"}},
-    })])
+    store.append_items(
+        "thread",
+        "turn",
+        [
+            E(
+                K.TOOL_RESULT,
+                {
+                    "declaration_seq": decl.seq,
+                    "dispatch_id": dispatch.item_id,
+                    "call_id": "a",
+                    "name": DISCOVER,
+                    "status": "ok",
+                    "output": ["tool_x"],
+                    "evidence": {"tool_versions": {"tool_x": "a" * 64}},
+                },
+            )
+        ],
+    )
     items = store.read_items("thread")
     state.observe(items)
-    assert state.discoveries.loaded == WorkingState("turn", items).discoveries.loaded == {"tool_x": "version"}
+    assert state.discoveries.loaded == WorkingState("turn", items).discoveries.loaded == {"tool_x": "a" * 64}
 
 
 @pytest.mark.parametrize("query", ["task.md", "history:", "before:50 history:", "event:2"])
@@ -118,12 +155,12 @@ def test_turn_local_pages_never_reenter_shared_history(store, query):
     store.ensure_thread("thread")
     rows = [E(K.USER_MESSAGE, {"text": "first"}), E(K.STEERING, {"text": "SECRET correction"})]
     rows += _round("read_artifact", "p", "SECRET correction", arguments={"find": query})
-    store.append_items("thread", "turn", rows)
+    append_history(store, "thread", "turn", rows)
     assert "SECRET" in str(to_messages(store.read_items("thread")))
     store.append_items("thread", "later", [E(K.USER_MESSAGE, {"text": "second"})])
     items = build_context(store.read_items("thread"), active_turn_id="later")
     messages = to_messages(items)
-    assert "SECRET" not in str(messages) and any(m.tool_call_id == "p" for m in messages)
+    assert "SECRET" not in str(messages) and any(m.result and m.result.call_id == "p" for m in messages)
     assert "SECRET" not in _summary_prompt(items)
     assert not _evidence_records(items)
 
@@ -132,11 +169,17 @@ def test_journal_shows_public_transition_and_verdict_only(store):
     from praxis.core.journal import journal_markdown
 
     store.ensure_thread("thread")
-    store.append_items("thread", "turn", [
-        E(K.TURN_STATUS, {"from": "running", "to": "paused", "reason": "approval"}),
-        E(K.APPROVAL_DECISION, {"request_seq": 2, "verdict": "deny", "args_digest": "SECRET",
-                                "authorization_seq": 99}),
-    ])
+    store.append_items(
+        "thread",
+        "turn",
+        [
+            E(K.TURN_STATUS, {"from": "running", "to": "paused", "reason": "approval"}),
+            E(
+                K.APPROVAL_DECISION,
+                {"request_seq": 2, "decision": "deny", "input_hash": "SECRET", "authorization_seq": 99},
+            ),
+        ],
+    )
     md = journal_markdown(store.read_items("thread"))
     assert "running -> paused reason=approval" in md and "request_seq=2 verdict=deny" in md
     assert "SECRET" not in md and "authorization_seq" not in md
@@ -171,14 +214,20 @@ def test_thirty_windows_keep_controls_and_retrieve_evicted_decision(store, tmp_p
 
 
 def test_resume_recovers_latest_rejection_and_only_unspent_continuation(store):
-    from praxis.core.turn import _resume_compaction
+    from praxis.core.request_capacity import RequestCapacity
+
+    def restored():
+        state = RequestCapacity.restore(store.read_items("thread"))
+        continuation = state.take_continuation()
+        assert not state.take_continuation()
+        return state.summary_failures, state.rejected_wire_digest, continuation
 
     store.ensure_thread("thread")
     store.append_items("thread", "turn", [E(K.COMPACTION_BOUNDARY, {})])
-    assert _resume_compaction(store.read_items("thread")) == (0, None, True)
+    assert restored() == (0, None, True)
     store.append_items("thread", "turn", [E(K.MODEL_BUDGET_CLAIM, {"purpose": "sampling"})])
-    assert _resume_compaction(store.read_items("thread")) == (0, None, False)
+    assert restored() == (0, None, False)
     store.append_items("thread", "turn", [
         E(K.CONTEXT_DIAGNOSTIC, {"reason": "summary_rejected", "wire": value}) for value in ("old", "recent")
     ])
-    assert _resume_compaction(store.read_items("thread")) == (2, "recent", False)
+    assert restored() == (2, "recent", False)

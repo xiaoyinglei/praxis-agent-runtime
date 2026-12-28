@@ -34,7 +34,7 @@ from typer.testing import CliRunner
 from praxis.adapters.hooks.runner import spawn_hook
 from praxis.adapters.models.scripted import ScriptedAdapter
 from praxis.core.events import EventBus
-from praxis.core.pipeline import ExecCtx, execute
+from praxis.core.pipeline import ExecCtx
 from praxis.core.statemachine import TurnStatus, transition
 from praxis.interfaces.cli import app
 from praxis.interfaces.sdk import open_session
@@ -46,15 +46,17 @@ from praxis.protocol.hooks import (
 )
 from praxis.protocol.items import Item, ItemKind
 from praxis.protocol.json import JsonValue
-from praxis.protocol.models import ModelResponse, ModelToolCall, Usage
+from praxis.protocol.messages import ToolCall
+from praxis.protocol.models import ModelResponse, Usage
 from praxis.protocol.permission import PermissionContext, SandboxAvailability
 from praxis.protocol.policy import NetworkPolicy, PathRule, PermissionPolicy, ToolRule
-from praxis.protocol.tools import ResultStatus, Tool, ToolCall, args_digest
+from praxis.protocol.tools import ResultStatus, Tool, args_digest
 from praxis.store.log import ItemEntry, Store
 from praxis.store.turns import create_turn
 from praxis.tools.builtins.command import create_bash_tool
 from praxis.tools.builtins.filesystem import create_read_tool
 from praxis.tools.builtins.process import signal_group
+from tests.praxis.tool_facts import dispatch
 
 _CALL_ID = "c1"
 _FEEDBACK = "policy says no"
@@ -169,7 +171,7 @@ def _digest(tool: Tool, arguments: Mapping[str, Any]) -> str:
 
 
 def _run(ctx: ExecCtx, tool_name: str, arguments: Mapping[str, Any]) -> Any:
-    return asyncio.run(execute(ToolCall(_CALL_ID, tool_name, dict(arguments)), ctx))
+    return asyncio.run(dispatch(ToolCall(_CALL_ID, tool_name, dict(arguments)), ctx))
 
 
 # ---------------------------------------------------------------------------
@@ -190,17 +192,19 @@ def test_rule_deny_not_exempted_by_hook_allow(store: Store, workspace: Path, tmp
     )
     result = _run(ctx, "read", {"path": "secret.txt"})
     assert result.status is ResultStatus.DENIED
-    assert result.error_code == "permission_denied"
-    assert result.error_message.startswith("rule: ")
-    assert "hook:" not in result.error_message
+    assert result.error.code == "permission_denied"
+    assert result.error.message.startswith("rule: ")
+    assert "hook:" not in result.error.message
     assert _spawn_count(counter) == 1  # hook 确实执行了;allow 只是结构上不产生裁决
     request = json.loads(record.read_text(encoding="utf-8"))
     # Minor 3:hook 看到的 workspace 必须是 resolved 绝对路径。
     assert request["workspace"] == str(workspace.resolve())
     assert Path(cast("str", request["workspace"])).is_absolute()
     assert request["event"] == "PreToolUse"
-    assert request["tool_name"] == "read"
-    assert request["arguments"] == {"path": "secret.txt"}
+    assert request["declaration_seq"] > 0
+    assert request["call_id"] == _CALL_ID
+    assert request["name"] == "read"
+    assert request["input"] == {"path": "secret.txt"}
 
 
 # ---------------------------------------------------------------------------
@@ -220,8 +224,8 @@ def test_bypass_mode_does_not_exempt_hook_deny(store: Store, workspace: Path, tm
     )
     result = _run(ctx, "read", {"path": "note.txt"})
     assert result.status is ResultStatus.DENIED
-    assert result.error_code == "permission_denied"
-    assert result.error_message == f"hook:policy:blocked: {_FEEDBACK}"
+    assert result.error.code == "permission_denied"
+    assert result.error.message == f"hook:policy:blocked: {_FEEDBACK}"
     assert _spawn_count(counter) == 1
 
 
@@ -241,8 +245,8 @@ def test_hook_deny_reason_carries_feedback(store: Store, workspace: Path, tmp_pa
     )
     result = _run(ctx, "read", {"path": "note.txt"})
     assert result.status is ResultStatus.DENIED
-    assert result.error_code == "permission_denied"
-    assert result.error_message == f"hook:policy:blocked: {_FEEDBACK}"
+    assert result.error.code == "permission_denied"
+    assert result.error.message == f"hook:policy:blocked: {_FEEDBACK}"
     assert _spawn_count(counter) == 1
 
 
@@ -262,8 +266,8 @@ def test_rule_deny_wins_over_hook_deny(store: Store, workspace: Path, tmp_path: 
     )
     result = _run(ctx, "read", {"path": "secret.txt"})
     assert result.status is ResultStatus.DENIED
-    assert result.error_message.startswith("rule: ")
-    assert "hook:" not in result.error_message
+    assert result.error.message.startswith("rule: ")
+    assert "hook:" not in result.error.message
 
 
 # ---------------------------------------------------------------------------
@@ -285,8 +289,8 @@ def test_execute_process_sandbox_verdict_not_bypassed_by_hook_allow(
     )
     result = _run(ctx, "bash", {"command": "echo hi"})
     assert result.status is ResultStatus.DENIED
-    assert result.error_code == "permission_denied"
-    assert result.error_message == "sandbox_unavailable"
+    assert result.error.code == "permission_denied"
+    assert result.error.message == "sandbox_unavailable"
     assert _spawn_count(counter) == 1
 
 
@@ -316,7 +320,7 @@ def test_selector_axes_are_and_not_or(store: Store, workspace: Path, tmp_path: P
     )
     result = _run(ctx, "read", {"path": "note.txt"})
     assert result.status is ResultStatus.OK
-    assert result.text == "seed\n"
+    assert result.output["text"] == "seed\n"
     assert _spawn_count(counter) == 0
     assert _hook_items(ctx) == []
 
@@ -339,7 +343,12 @@ def test_approval_reentry_reuses_settled_hook_without_respawn(
         policy=PermissionPolicy(tools=(ToolRule(pattern="read", decision="ask"),)),
         hooks=_hook_setup(tmp_path / "host", counter=counter),
     )
-    first = _run(ctx, "read", {"path": "note.txt"})
+    from praxis.core.pipeline import execute
+    from tests.praxis.tool_facts import declare
+
+    call = declare(ToolCall(_CALL_ID, "read", {"path": "note.txt"}), ctx)
+    first = asyncio.run(execute(call, ctx))
+    (request,) = [i for i in store.read_turn_items(ctx.turn_id) if i.kind == ItemKind.APPROVAL_REQUEST]
     assert first.status is ResultStatus.PAUSED
     assert _spawn_count(counter) == 1
     assert _phases(_hook_items(ctx)) == ["started", "settled"]
@@ -352,21 +361,21 @@ def test_approval_reentry_reuses_settled_hook_without_respawn(
                 kind=ItemKind.APPROVAL_DECISION,
                 payload={
                     "call_id": _CALL_ID,
-                    "verdict": "allow",
-                    "args_digest": _digest(tool, {"path": "note.txt"}),
+                    "decision": "allow",
+                    "source": "user",
+                    "request_seq": request.seq,
+                    "input_hash": _digest(tool, {"path": "note.txt"}),
                     "destination": "once",
                     "policy_revision": ctx.policy_revision,
-                    # Task 14 接口适配:_run 直构 ToolCall 处 None 域(CLI/工具
-                    # 直调),决策携带同域窗口(与 Session 真实落笔同形)。
-                    "window_seq": None,
+                    "declaration_seq": call.declaration_seq,
                 },
             )
         ],
     )
     transition(store, ctx.bus, ctx.turn_id, TurnStatus.RUNNING, reason="approval_decided")
-    second = _run(ctx, "read", {"path": "note.txt"})
+    second = asyncio.run(execute(call, ctx))
     assert second.status is ResultStatus.OK
-    assert second.text == "hello hook\n"
+    assert second.output["text"] == "hello hook\n"
     assert _spawn_count(counter) == 1  # 审批重入 0 次新 spawn
     hook_items = _hook_items(ctx)
     assert _phases(hook_items) == ["started", "settled"]  # 只有原一组,不重复写
@@ -397,12 +406,11 @@ def test_post_hook_observes_without_blocking(store: Store, workspace: Path, tmp_
     observed = _run(observed_ctx, "read", {"path": "note.txt"})
 
     assert observed.status is control.status is ResultStatus.OK
-    assert observed.text == control.text == "unchanged\n"
-    assert observed.is_error is control.is_error is False
-    assert observed.truncated is control.truncated is False
-    assert observed.error_code == control.error_code is None
-    assert "post_tool_hook" not in control.metadata
-    assert observed.metadata["post_tool_hook"] == {
+    assert observed.output["text"] == control.output["text"] == "unchanged\n"
+    assert observed.error is control.error is None
+    assert observed.output["truncated"] is control.output["truncated"] is False
+    assert "post_tool_hook" not in control.evidence
+    assert observed.evidence["post_tool_hook"] == {
         "status": "blocked",
         "feedback": _FEEDBACK,
     }
@@ -411,11 +419,11 @@ def test_post_hook_observes_without_blocking(store: Store, workspace: Path, tmp_
     kinds = [
         item.kind
         for item in observed_ctx.store.read_turn_items(observed_ctx.turn_id)
-        if item.kind in (ItemKind.TOOL_CALL, ItemKind.HOOK_INVOCATION, ItemKind.TOOL_RESULT)
+        if item.kind in (ItemKind.TOOL_DISPATCH, ItemKind.HOOK_INVOCATION, ItemKind.TOOL_RESULT)
     ]
     # Post 序列在工具返回后、result item 之前:观察记录绝不改也绝不阻断结果。
     assert kinds == [
-        ItemKind.TOOL_CALL,
+        ItemKind.TOOL_DISPATCH,
         ItemKind.HOOK_INVOCATION,
         ItemKind.HOOK_INVOCATION,
         ItemKind.TOOL_RESULT,
@@ -427,8 +435,8 @@ def test_post_hook_observes_without_blocking(store: Store, workspace: Path, tmp_
     result_item = observed_ctx.store.read_turn_items(observed_ctx.turn_id)[-1]
     assert result_item.kind == ItemKind.TOOL_RESULT
     assert result_item.payload["status"] == "ok"
-    assert result_item.payload["content"][0]["data"]["text"] == "unchanged\n"
-    assert result_item.payload["metadata"]["post_tool_hook"] == {
+    assert result_item.payload["output"]["text"] == "unchanged\n"
+    assert result_item.payload["evidence"]["post_tool_hook"] == {
         "status": "blocked",
         "feedback": _FEEDBACK,
     }
@@ -471,8 +479,8 @@ def test_started_without_settled_fails_closed_before_decide(
     )
     result = _run(ctx, "read", {"path": "note.txt"})
     assert result.status is ResultStatus.DENIED
-    assert result.error_code == "permission_denied"
-    assert result.error_message == "hook:policy:unknown: crash before settlement"
+    assert result.error.code == "permission_denied"
+    assert result.error.message == "hook:policy:unknown: crash before settlement"
     assert _spawn_count(counter) == 0  # fail-closed 投影面:不再 spawn
 
 
@@ -491,9 +499,7 @@ def _scripted() -> ScriptedAdapter:
         [
             ModelResponse(
                 content="",
-                tool_calls=(
-                    ModelToolCall(call_id=_CALL_ID, name="read", arguments={"path": "note.txt"}),
-                ),
+                tool_calls=(ToolCall(call_id=_CALL_ID, name="read", input={"path": "note.txt"}),),
                 usage=Usage(0, 0),
                 finish_reason="tool_calls",
             ),
@@ -521,10 +527,10 @@ def _observe_first_decision(items: list[Item]) -> tuple[str, str]:
     ]
     if results:
         result = results[0]
-        message = str(result.get("error_message") or "")
+        message = str(result.get("error", {}).get("message") or "")
         if (
             result.get("status") == "denied"
-            or result.get("error_code") in {"permission_denied", "sandbox_refused"}
+            or result.get("error", {}).get("code") in {"permission_denied", "sandbox_refused"}
             or message.startswith("floor")
         ):
             return "denied", message
@@ -629,7 +635,7 @@ def test_three_entries_same_hook_decision(tmp_path: Path) -> None:
                 {
                     "content": "",
                     "tool_calls": [
-                        {"call_id": _CALL_ID, "name": "read", "arguments": {"path": "note.txt"}}
+                        {"type": "tool_call", "call_id": _CALL_ID, "name": "read", "input": {"path": "note.txt"}}
                     ],
                 },
                 {"content": "done"},

@@ -124,7 +124,7 @@ def read_result_tx(
 def _operator_verification(result: TurnResult, items: Sequence[Item], proofs: Sequence[ToolProof]) -> TurnResult:
     request = next((i for i in items if i.kind == ItemKind.OPERATOR_REQUEST), None)
     calls = declared_tool_calls(request) if request is not None else None
-    check = calls[0].arguments.get("check") if calls else None
+    check = calls[0].input.get("check") if calls else None
     if not calls or not isinstance(check, str):
         return replace(result, verification="unknown")
     result = replace(result, verification_checks=(check,))
@@ -132,7 +132,7 @@ def _operator_verification(result: TurnResult, items: Sequence[Item], proofs: Se
     if receipt is None and result.status in (TurnStatus.RUNNING, TurnStatus.PAUSED):
         return replace(result, verification="pending")
     for dispatch, item, facts in proofs:
-        if receipt != item or dispatch.payload.get("arguments") != calls[0].arguments:
+        if receipt != item or dispatch.payload.get("input") != calls[0].input:
             continue
         outcome = verification_outcome(item, facts, check)
         version = facts.get("version")
@@ -149,9 +149,9 @@ def _voluntary_check(result: TurnResult, proofs: Sequence[ToolProof]) -> TurnRes
     for call, receipt, facts in reversed(proofs):
         if workspace_mutated(call, facts):
             break
-        if call.payload.get("tool_name") != VERIFY_CHANGES_TOOL:
+        if call.payload.get("name") != VERIFY_CHANGES_TOOL:
             continue
-        args = call.payload.get("arguments")
+        args = call.payload.get("input")
         if not isinstance(args, Mapping) or args.get("current") is not True:
             continue
         check, tree = args.get("check"), facts.get("tree")
@@ -226,8 +226,7 @@ def compare_verified_workspace(
 ) -> TurnResult:
     """Local proofs of a passed candidate share one tree. CI alone has no local snapshot."""
     for dispatch, receipt, facts in receipts:
-        if (receipt.item_id not in result.verification_proof_ids
-                or dispatch.payload.get("tool_name") != VERIFY_CHANGES_TOOL):
+        if receipt.item_id not in result.verification_proof_ids or dispatch.payload.get("name") != VERIFY_CHANGES_TOOL:
             continue
         tree, version, selector = facts.get("tree"), facts.get("version"), facts.get("selector")
         if not isinstance(tree, str) or not isinstance(version, str):

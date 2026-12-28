@@ -38,7 +38,7 @@ def test_collaboration_follows_published_capabilities(tmp_path: Path, options: d
     try:
         assert asyncio.run(session.submit("A development request")).status == "completed"
         response, = [i for i in session.items() if i.kind == "model_response"]
-        basis = response.payload["request_basis"]
+        basis = response.payload["context"]
         assert basis.get("collaboration", {}).get("role") == role
         system = adapter.sent[0].messages[0].content
         assert ("Proactive delegation" in system) == (role in ("proactive", "review_only"))
@@ -89,7 +89,7 @@ def test_basis_is_checked_again_after_waiting_for_the_writer(tmp_path: Path, mon
         assert asyncio.run(session.submit("edit")).status == "completed"
         assert not (tmp_path / "file").exists()
         assert "Wait for my review" in str(adapter.sent[-1].messages)
-        assert not any(item.kind == "tool_call" for item in session.items())
+        assert not any(item.kind == "tool_dispatch" for item in session.items())
         result, = [item for item in session.items() if item.kind == "tool_result"]
         assert result.payload["status"] == "not_executed"
     finally:
@@ -120,7 +120,7 @@ def test_instructions_are_scoped_and_do_not_authorize_the_first_unseen_write(tmp
         assert not (sub / "old").exists() and (sub / "fresh").read_text() == "ok"
         first = next(i for i in session.items() if i.kind == "tool_result")
         assert first.payload["status"] == "not_executed"
-        assert not any(i.kind == "tool_call" and i.payload["call_id"] == "old" for i in session.items())
+        assert not any(i.kind == "tool_dispatch" and i.payload["call_id"] == "old" for i in session.items())
     finally:
         session.close()
 
@@ -150,10 +150,10 @@ def test_stale_declaration_after_approval_is_not_dispatched(tmp_path: Path, chan
     try:
         done = asyncio.run(resumed.resume(paused.turn_id, approval={"edit": "allow"}))
         assert done.status == "completed"
-        assert not any(i.kind == "tool_call" for i in resumed.items())
+        assert not any(i.kind == "tool_dispatch" for i in resumed.items())
         receipt, = [i for i in resumed.items() if i.kind == "tool_result"]
         assert receipt.payload["status"] == "not_executed"
-        assert receipt.payload["metadata"]["reason"] == "request_changed"
+        assert receipt.payload["error"]["code"] == "request_changed"
     finally:
         resumed.close()
 
@@ -175,7 +175,7 @@ def test_deferred_extension_must_be_discovered_before_dispatch(tmp_path: Path) -
         assert asyncio.run(session.submit("inspect")).status == "completed"
         assert "extra_reader" not in {t.name for t in adapter.sent[0].tools}
         assert "extra_reader" in {t.name for t in adapter.sent[2].tools}
-        assert [i.payload["call_id"] for i in session.items() if i.kind == "tool_call"] == ["discover", "allowed"]
+        assert [i.payload["call_id"] for i in session.items() if i.kind == "tool_dispatch"] == ["discover", "allowed"]
     finally:
         session.close()
 

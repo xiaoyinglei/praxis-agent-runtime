@@ -15,9 +15,17 @@ from praxis.protocol.items import Item, ItemKind
 from praxis.store.log import read_items_at_sequences_tx, read_thread_items_tx, thread_tail_seq_tx
 
 _CONTEXT_KINDS = (
-    ItemKind.USER_MESSAGE, ItemKind.STEERING, ItemKind.MODEL_RESPONSE, ItemKind.OPERATOR_REQUEST,
-    ItemKind.TOOL_CALL, ItemKind.TOOL_RESULT, ItemKind.SUMMARY, ItemKind.COMPACTION_BOUNDARY,
-    ItemKind.COMPLETION_FEEDBACK, ItemKind.CHILD_RESULT,
+    ItemKind.USER_MESSAGE,
+    ItemKind.STEERING,
+    ItemKind.MODEL_RESPONSE,
+    ItemKind.OPERATOR_REQUEST,
+    ItemKind.PROGRAM_REQUEST,
+    ItemKind.TOOL_DISPATCH,
+    ItemKind.TOOL_RESULT,
+    ItemKind.SUMMARY,
+    ItemKind.COMPACTION_BOUNDARY,
+    ItemKind.COMPLETION_FEEDBACK,
+    ItemKind.CHILD_RESULT,
 )
 
 

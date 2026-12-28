@@ -414,14 +414,17 @@ function liveItem(raw) {
 function liveEntries(thread) {
   const hidden = new Set(["chat_draft", "model_budget_claim", "model_budget_dispatch", "model_budget_settled",
     "approval_review", "approval_decision", "approval_consumed", "turn_review", "operator_request"]);
-  const settled = new Set(thread.events.filter(item => item.raw.kind === "tool_result" &&
-    item.raw.payload.dispatch_item_id).map(item => item.raw.payload.dispatch_item_id));
+  const settled = new Set();
+  for (const {raw} of thread.events) {
+    if (raw.kind === "tool_result" && raw.payload.dispatch_id) settled.add(raw.payload.dispatch_id);
+    if (raw.kind === "tool_dispatch" && raw.payload.retry_of) settled.add(raw.payload.retry_of);
+  }
   const entries = thread.events.filter(item => {
     const {kind, payload, id} = item.raw;
     return !hidden.has(kind) &&
       (kind !== "model_response" || item.text) &&
-      (kind !== "tool_call" || !settled.has(id) && payload.tool_name !== "update_plan") &&
-      (kind !== "tool_result" || payload.tool_name !== "update_plan" || payload.status !== "ok") &&
+      (kind !== "tool_dispatch" || !settled.has(id) && payload.name !== "update_plan") &&
+      (kind !== "tool_result" || payload.name !== "update_plan" || payload.status !== "ok") &&
       (kind !== "model_attempt" || payload.outcome === "failed") &&
       (kind !== "turn_status" || !["running", "paused"].includes(payload.to));
   });
@@ -632,13 +635,13 @@ function approvalReviewSummary({review, reviewing, current}) {
 }
 function evidenceTitle(raw) {
   const p = raw.payload;
-  if (raw.kind === "tool_result" && p.tool_name === "verify_changes") {
-    const name = p.metadata?.check || "快照检查";
-    const outcome = p.status === "ok" && p.metadata?.exit_code === 0 ? "通过"
+  if (raw.kind === "tool_result" && p.name === "verify_changes") {
+    const name = p.evidence?.check || "快照检查";
+    const outcome = p.status === "ok" && p.evidence?.exit_code === 0 ? "通过"
       : p.status === "denied" ? "未执行" : "失败";
     return `${name} · ${outcome}`;
   }
-  return p.tool_name || raw.kind;
+  return p.name || raw.kind;
 }
 function approvalEffects(effects) {
   const labels = {read_workspace: "读取工作区", write_workspace: "写入工作区",
@@ -646,31 +649,31 @@ function approvalEffects(effects) {
   return effects?.map(effect => labels[effect] || effect).join(" · ");
 }
 function runtimeLink(raw) {
-  const kind = raw.payload.tool_name === "web_fetch" || raw.payload.tool_name === "web_search" ? "globe" : "terminal";
+  const kind = raw.payload.name === "web_fetch" || raw.payload.name === "web_search" ? "globe" : "terminal";
   const label = evidenceTitle(raw);
   return `<button class="evidence-link" data-detail="runtime" data-source="item-${raw.seq}"><span class="start">${icon(kind)}</span><span>${html(label)} · #${raw.seq}</span><span class="end">${icon("arrow")}</span></button>`;
 }
 function approvalPreview(raw) {
   const p = raw.payload;
-  const args = p.arguments || {};
+  const args = p.input || {};
   const [label, value] = ({
     write: ["将写入的文件内容", args.content],
     apply_patch: ["请求应用的补丁", args.patch],
     bash: ["将运行的命令", args.command],
     verify_changes: ["将运行的检查命令", p.command_preview],
-  })[p.tool_name] || [];
+  })[p.name] || [];
   if (typeof value !== "string") return "";
   return `<details class="approval-preview" open><summary>${label}</summary><pre>${html(value || "（空文件）")}</pre></details>`;
 }
 function approvalTarget(raw, thread) {
   const p = raw.payload;
-  if (p.tool_name === "verify_changes") {
-    const args = p.arguments || {};
+  if (p.name === "verify_changes") {
+    const args = p.input || {};
     const snapshot = args.checkpoint_id;
     return ["检查", args.check, snapshot && "快照 " + snapshot.slice(0, 10)].filter(Boolean).join(" · ");
   }
   const root = workspaceFor(thread)?.path;
-  return [p.tool_name, ...(p.targets || []).map(target => {
+  return [p.name, ...(p.targets || []).map(target => {
     const value = target.path || target.url || target.host || target.value || "";
     const prefix = root ? root + "/" : "";
     return prefix && value.startsWith(prefix) ? value.slice(prefix.length) : value;
@@ -683,7 +686,7 @@ function renderRuntimeItem(item, thread) {
     const state = approvalState(item, thread);
     const {decision, current, rechecked, reviewing} = state;
     const fields = `data-turn="${html(item.turn)}" data-request="${item.seq}" data-pause="${thread.turn?.status_seq || ""}"`;
-    const verdict = decision?.payload.verdict;
+    const verdict = decision?.payload.decision;
     const source = decision?.payload.source === "model" ? "自动审查" : "人工";
     const canDecide = current && !decision && (!thread.busy || reviewing);
     const disabled = thread.approvalSubmitting === item.seq ? "disabled" : "";
@@ -703,7 +706,7 @@ function renderRuntimeItem(item, thread) {
           rechecked ? '<span class="decision">已按新模式重新判断</span>' : ""}<button class="action soft" data-detail="runtime" data-source="${item.id}">请求详情 ${icon("arrow")}</button></div></div>`;
   }
   if (raw.kind === "tool_result") {
-    const setup = p.error_code === "web_search_unconfigured"
+    const setup = p.error?.code === "web_search_unconfigured"
       ? '<button class="action soft" data-open-search-settings>配置网页搜索</button>' : "";
     return `<div class="panel-card live-evidence-row">${runtimeLink(raw)}${setup}</div>`;
   }
@@ -950,29 +953,28 @@ function liveDetail(thread) {
     thread.turnReview?.checks?.find(raw => "item-" + raw.seq === source);
   if (!item) return back + '<p class="description">原条目尚未载入，可先浏览较早记录。</p>';
   const p = item.payload;
-  const name = p.tool_name || item.kind;
-  const call = thread.review.find(candidate => candidate.kind === "tool_call" && candidate.turn === item.turn &&
-    candidate.payload.call_id === p.call_id && candidate.payload.window_seq === p.window_seq);
-  const meta = p.metadata || {};
-  const arguments_ = p.arguments || call?.payload.arguments;
-  const content = typeof p.content === "string" ? p.content :
-    (Array.isArray(p.content) ? p.content.map(value => value.data?.text ?? JSON.stringify(value)).join("\n") : "");
+  const name = p.name || item.kind;
+  const call = thread.review.find(candidate => candidate.kind === "tool_dispatch" && candidate.turn === item.turn &&
+    candidate.id === p.dispatch_id);
+  const meta = p.evidence || {};
+  const arguments_ = p.input || call?.payload.input;
+  const content = typeof p.output === "string" ? p.output : JSON.stringify(p.output, null, 2);
   const target = meta.final_url || meta.url || arguments_?.url;
   const approval = item.kind === "approval_request" ? approvalState(item, thread) : null;
   const verdict = approval?.decision?.payload;
   const pause = approval?.current ? thread.turn.status_seq : null;
-  return back + `<h3 class="detail-title">${p.tool_name ? html(name) : "Item 记录"}</h3><dl class="details-meta">
+  return back + `<h3 class="detail-title">${p.name ? html(name) : "Item 记录"}</h3><dl class="details-meta">
     <dt>轮次</dt><dd class="mono">${html(item.turn ?? "—")}</dd><dt>条目</dt><dd class="mono">#${item.seq}</dd>
     <dt>取得时间</dt><dd>${liveTime(item.at)}</dd>
     ${pause ? `<dt>当前暂停序号</dt><dd class="mono">#${pause}</dd>` : ""}
     ${p.effects?.length ? `<dt>操作影响</dt><dd>${html(approvalEffects(p.effects))}</dd>` : ""}
-    ${p.args_digest ? `<dt>参数摘要</dt><dd class="mono">${html(p.args_digest)}</dd>` : ""}
+    ${p.input_hash ? `<dt>参数摘要</dt><dd class="mono">${html(p.input_hash)}</dd>` : ""}
     ${target ? `<dt>网址</dt><dd class="mono">${html(target)}</dd>` : ""}
-    ${verdict ? `<dt>审批结果</dt><dd>${verdict.verdict === "allow" ? "允许本次" : "拒绝"} · ${verdict.source === "model" ? "自动审查" : "人工"}</dd>` : ""}
+    ${verdict ? `<dt>审批结果</dt><dd>${verdict.decision === "allow" ? "允许本次" : "拒绝"} · ${verdict.source === "model" ? "自动审查" : "人工"}</dd>` : ""}
     ${p.status ? `<dt>结果</dt><dd>${html(p.status)}</dd>` : ""}
     ${meta.exit_code != null ? `<dt>退出码</dt><dd class="mono">${html(meta.exit_code)}</dd>` : ""}
     ${meta.version ? `<dt>验证版本</dt><dd class="mono">${html(meta.version)}</dd>` : ""}
-    ${p.error_message ? `<dt>错误</dt><dd>${html(p.error_message)}</dd>` : ""}</dl>
+    ${p.error?.message ? `<dt>错误</dt><dd>${html(p.error?.message)}</dd>` : ""}</dl>
     ${approval ? approvalReviewSummary(approval) : ""}
     ${arguments_ ? codebox("请求参数", JSON.stringify(arguments_, null, 2), "arguments-" + item.seq) : ""}
     ${content ? codebox("工具输出", content, "tool-" + item.seq) : ""}

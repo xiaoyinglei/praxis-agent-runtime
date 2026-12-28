@@ -185,7 +185,7 @@ class ArtifactStore:
                 continue
             if item.kind != ItemKind.TOOL_RESULT:
                 continue
-            metadata = item.payload.get("metadata")
+            metadata = item.payload.get("evidence")
             if not isinstance(metadata, Mapping):
                 continue
             for key in ("artifact_digest", "bundle_id", "log_digest"):

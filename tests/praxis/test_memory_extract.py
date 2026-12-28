@@ -282,10 +282,10 @@ def test_job_unresolved_dispatched_tool_window_even_if_turn_terminal(store: Stor
                 kind=ItemKind.MODEL_RESPONSE,
                 payload={
                     "content": "",
-                    "tool_calls": [{"call_id": "c1", "name": "toy", "arguments": {}}],
+                    "tool_calls": [{"type": "tool_call", "call_id": "c1", "name": "toy", "input": {}}],
                 },
             ),
-            ItemEntry(kind=ItemKind.TOOL_CALL, payload={"call_id": "c1", "tool_name": "toy"}),
+            ItemEntry(kind=ItemKind.TOOL_DISPATCH, payload={"call_id": "c1", "name": "toy"}),
         ],
     )
     transition(store, EventBus(), turn.turn_id, TurnStatus.FAILED, reason="boom")

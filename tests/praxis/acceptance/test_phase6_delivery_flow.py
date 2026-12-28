@@ -82,18 +82,36 @@ def _dirty_copy(seed: Path, root: Path) -> tuple[bytes, bytes]:
 
 
 def _source_script(path: Path) -> None:
-    _write(path, json.dumps([
-        {"content": "", "usage": {"input_tokens": 3, "output_tokens": 2}, "tool_calls": [
-            {"call_id": f"read-{name}", "name": "read", "arguments": {"path": name}}
-            for name in _REPAIR
-        ]},
-        {"content": "", "usage": {"input_tokens": 4, "output_tokens": 2}, "tool_calls": [
-            {"call_id": f"edit-{name}", "name": "write", "arguments": {"path": name, "content": value}}
-            for name, value in _REPAIR.items()
-        ]},
-        {"content": _ANSWER, "usage": {"input_tokens": 5, "output_tokens": 2}},
-        {"content": _ANSWER, "usage": {"input_tokens": 7, "output_tokens": 2}},
-    ]))
+    _write(
+        path,
+        json.dumps(
+            [
+                {
+                    "content": "",
+                    "usage": {"input_tokens": 3, "output_tokens": 2},
+                    "tool_calls": [
+                        {"type": "tool_call", "call_id": f"read-{name}", "name": "read", "input": {"path": name}}
+                        for name in _REPAIR
+                    ],
+                },
+                {
+                    "content": "",
+                    "usage": {"input_tokens": 4, "output_tokens": 2},
+                    "tool_calls": [
+                        {
+                            "type": "tool_call",
+                            "call_id": f"edit-{name}",
+                            "name": "write",
+                            "input": {"path": name, "content": value},
+                        }
+                        for name, value in _REPAIR.items()
+                    ],
+                },
+                {"content": _ANSWER, "usage": {"input_tokens": 5, "output_tokens": 2}},
+                {"content": _ANSWER, "usage": {"input_tokens": 7, "output_tokens": 2}},
+            ]
+        ),
+    )
 
 
 @dataclass(frozen=True)
@@ -223,10 +241,10 @@ def _facts(entry: str, root: Path, delivery: Delivery, initial: tuple[bytes, byt
         assert user.payload["text"] == _PROMPT
         model = related(delivery.source, ItemKind.MODEL_RESPONSE)
         assert len(model) == 4
-        calls = related(delivery.source, ItemKind.TOOL_CALL)
-        assert [item.payload["arguments"]["path"] for item in calls] == [*list(_REPAIR), *list(_REPAIR)]
+        calls = related(delivery.source, ItemKind.TOOL_DISPATCH)
+        assert [item.payload["input"]["path"] for item in calls] == [*list(_REPAIR), *list(_REPAIR)]
         for tool, window in (("read", model[0]), ("write", model[1])):
-            assert [item.payload["window_seq"] for item in calls if item.payload["tool_name"] == tool] == [
+            assert [item.payload["declaration_seq"] for item in calls if item.payload["name"] == tool] == [
                 window.seq,
             ] * len(_REPAIR)
         claims = related(delivery.source, ItemKind.MODEL_BUDGET_CLAIM)
@@ -248,24 +266,24 @@ def _facts(entry: str, root: Path, delivery: Delivery, initial: tuple[bytes, byt
             request, = related(operation, ItemKind.APPROVAL_REQUEST)
             decision, = related(operation, ItemKind.APPROVAL_DECISION)
             consumed, = related(operation, ItemKind.APPROVAL_CONSUMED)
-            assert declaration.seq == request.payload["window_seq"] == decision.payload["window_seq"]
+            assert declaration.seq == request.payload["declaration_seq"] == decision.payload["declaration_seq"]
             assert request.seq == decision.payload["request_seq"] == consumed.payload["request_seq"]
-            assert request.payload["args_digest"] == decision.payload["args_digest"]
+            assert request.payload["input_hash"] == decision.payload["input_hash"]
             assert not related(operation, ItemKind.MODEL_RESPONSE)
-            effects.append((request.payload["tool_name"], request.payload["effects"]))
+            effects.append((request.payload["name"], request.payload["effects"]))
             approval_seqs.append([request.seq, decision.seq, consumed.seq])
         rejected, = related(delivery.rejected, ItemKind.TOOL_RESULT)
-        assert rejected.payload["error_code"] == "delivery_conflict"
+        assert rejected.payload["error"]["code"] == "delivery_conflict"
         assert not related(delivery.rejected, ItemKind.DELIVERY_COMMIT_INTENT)
         verified, = related(delivery.verify, ItemKind.TOOL_RESULT)
-        checked = verified.payload["metadata"]
+        checked = verified.payload["evidence"]
         assert verified.payload["status"] == "ok" and checked["exit_code"] == 0
         assert checked["tree"] == delivery.tree
         assert checked["version"] == checked["observed_version"] == delivery.preview
         committed, = related(delivery.commit, ItemKind.TOOL_RESULT)
         assert committed.payload["status"] == "ok"
-        assert committed.payload["metadata"]["commit_sha"] == sha
-        assert committed.payload["metadata"]["preview_id"] == delivery.preview
+        assert committed.payload["evidence"]["commit_sha"] == sha
+        assert committed.payload["evidence"]["preview_id"] == delivery.preview
         assert {verified.item_id, committed.item_id} <= set(latest_candidate.payload["proof_ids"])
         print(json.dumps({
             "entry": entry, "base": head.decode().strip(), "ref": _REF, "commit": sha,

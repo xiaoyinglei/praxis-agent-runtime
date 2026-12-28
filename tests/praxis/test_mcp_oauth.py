@@ -258,9 +258,9 @@ def test_cli_login_pkce_endpoint_binding_and_silent_refresh(host, monkeypatch, c
                 assert bundle.statuses[0].connected, bundle.statuses
                 (tool,) = bundle.tools
                 err = await tool.run({}, None)
-                assert "[redacted]" in err.error_message
+                assert "[redacted]" in err.error.message
                 for secret in (_ACCESS, _NEW_ACCESS, _REFRESH, _CLIENT_SECRET):
-                    assert secret not in err.error_message
+                    assert secret not in err.error.message
             finally:
                 await bundle.aclose()
 
@@ -283,8 +283,8 @@ def test_cli_login_pkce_endpoint_binding_and_silent_refresh(host, monkeypatch, c
                 assert bundle.statuses[0].cached
                 (tool,) = bundle.tools
                 result = await tool.run({}, None)
-                assert result.error_code == "mcp_server_unavailable"
-                text = result.error_message or ""
+                assert result.error.code == "mcp_server_unavailable"
+                text = result.error.message or ""
                 for secret in (_NEW_ACCESS, _REFRESH, _CLIENT_SECRET):
                     assert secret not in text + caplog.text
             finally:

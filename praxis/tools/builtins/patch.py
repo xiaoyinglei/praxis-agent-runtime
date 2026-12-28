@@ -34,6 +34,7 @@ from pathlib import Path
 from typing import Literal, cast
 
 from praxis.protocol.json import JsonValue
+from praxis.protocol.messages import Missing, ToolError
 from praxis.protocol.sandbox import ToolExecContext
 from praxis.protocol.tools import (
     CancellationMode,
@@ -41,10 +42,9 @@ from praxis.protocol.tools import (
     ResolvedUse,
     ResultStatus,
     Tool,
-    ToolContentBlock,
     ToolDefinition,
     ToolEffect,
-    ToolResult,
+    ToolReturn,
     ToolTarget,
     ToolValidationError,
     json_schema_input,
@@ -62,7 +62,6 @@ from praxis.tools.builtins.paths import (
     workspace_target,
 )
 
-PENDING_TOOL_CALL_ID = "pending"
 _MAX_PATCH_CHARS = 30_000
 _MAX_UPDATE_BYTES = 64 * 1024 * 1024
 _MAX_CONTEXT_LINE_CHARS = 200
@@ -595,23 +594,21 @@ def _result(
     metadata: Mapping[str, JsonValue],
     error_code: str | None = None,
     error_message: str | None = None,
-    retryable: bool = False,
-) -> ToolResult:
-    is_error = status in {ResultStatus.ERROR, ResultStatus.TIMEOUT}
-    return ToolResult(
-        tool_call_id=PENDING_TOOL_CALL_ID,
-        tool_name="apply_patch",
-        content=(ToolContentBlock(type="text", data={"text": content}),),
-        status=status,
-        is_error=is_error,
-        error_code=error_code if is_error else None,
-        error_message=error_message if is_error else None,
-        retryable=retryable if is_error else False,
-        metadata=metadata,
+) -> ToolReturn:
+    output: dict[str, JsonValue] = {"text": content, "applied_files": metadata.get("applied_files", ())}
+    if metadata.get("failed_file"):
+        output["failed_file"] = metadata["failed_file"]
+    if metadata.get("move_incomplete"):
+        output["move_incomplete"] = True
+    if status == ResultStatus.OK:
+        return ToolReturn(output=output, evidence=metadata)
+    error = ToolError(error_code or status.value, content or error_message or status.value)
+    return ToolReturn(
+        output=output if metadata.get("applied_files") else Missing.OUTPUT, error=error, evidence=metadata
     )
 
 
-def _invalid_result(message: str, *, applied: Sequence[str] = ()) -> ToolResult:
+def _invalid_result(message: str, *, applied: Sequence[str] = ()) -> ToolReturn:
     return _result(
         content=message,
         status=ResultStatus.ERROR,
@@ -628,13 +625,12 @@ def _failure_result(
     expected_context_line: str | None,
     detail: str,
     move_incomplete: bool = False,
-) -> ToolResult:
+) -> ToolReturn:
     return _result(
         content=f"{_FAILURE_MESSAGE}\n{failed_file}: {detail}",
         status=ResultStatus.ERROR,
         error_code="patch_failed",
         error_message=_FAILURE_MESSAGE,
-        retryable=True,
         metadata=_metadata(
             applied,
             failed_file,
@@ -653,9 +649,13 @@ def _op_path(workspace: Path, op: PatchOp) -> str:
 
 
 async def _apply_ops(
-    workspace: Path, ops: tuple[PatchOp, ...], use: ResolvedUse | None, workspace_write_fd: int | None,
-    trusted: Mapping[str, FileImage] | None, changes: list[dict[str, JsonValue]],
-) -> ToolResult:
+    workspace: Path,
+    ops: tuple[PatchOp, ...],
+    use: ResolvedUse | None,
+    workspace_write_fd: int | None,
+    trusted: Mapping[str, FileImage] | None,
+    changes: list[dict[str, JsonValue]],
+) -> ToolReturn:
     try:
         _preflight(workspace, ops, use)
     except ToolValidationError as exc:
@@ -760,7 +760,7 @@ def create_apply_patch_tool(workspace: Path) -> Tool:
     async def run(
         arguments: Mapping[str, JsonValue],
         exec_ctx: ToolExecContext,  # 进程内工具:不消费沙箱(R9)
-    ) -> ToolResult:
+    ) -> ToolReturn:
         args = validate_input(arguments)
         patch = args.get("patch")
         if not isinstance(patch, str):
@@ -775,10 +775,14 @@ def create_apply_patch_tool(workspace: Path) -> Tool:
             workspace, ops, exec_ctx.resolved_use, exec_ctx.workspace_write_fd, preimages, changes,
         )
         if exec_ctx.workspace_write_fd is not None or preimages is not None:
-            return replace(result, metadata={
-                **result.metadata, "file_changes": tuple(changes),
-                "coverage": "exact" if result.status is ResultStatus.OK else "partial" if changes else "unknown",
-            })
+            return replace(
+                result,
+                evidence={
+                    **result.evidence,
+                    "file_changes": tuple(changes),
+                    "coverage": "exact" if result.status is ResultStatus.OK else "partial" if changes else "unknown",
+                },
+            )
         return result
 
     def resolve_use(arguments: Mapping[str, JsonValue]) -> ResolvedUse:
@@ -810,20 +814,20 @@ def create_apply_patch_tool(workspace: Path) -> Tool:
         definition=ToolDefinition(
             name="apply_patch",
             description=(
-                "Edit workspace files with one Codex-style multi-file patch string: "
-                "*** Begin Patch ... *** End Patch. Use *** Add File: path (every content "
-                "line prefixed with +), *** Delete File: path, or *** Update File: path "
-                "followed by @@ hunks using a leading space for unchanged context, - for "
-                "removed lines and + for added lines; an update may include "
-                "*** Move to: destination. Context must match the file exactly; a move "
-                "destination must differ from its source and must not already exist. "
-                "Each file is written atomically, but the patch is not transactional: on "
-                "failure earlier files may already be changed. Deletions require explicit "
-                "approval. Paths must stay inside the workspace, may not contain '..' or "
-                "traverse symlinks, and must name regular files; update targets are "
-                "limited to 64 MiB. Maximum patch length is 30,000 characters."
+                "Edit workspace files using a single patch (max 30000 characters). Add lines start with +. "
+                "Update hunks use @@ then space for context, - to remove and + to add. Match context exactly. "
+                "Optional *** Move to: destination must follow the update header and name a new file. "
+                "*** Delete File: path requires explicit approval. Use regular files, no '..' or symlinks. "
+                "Update targets must be at most 64 MiB. Each file commits separately. If a later edit fails, "
+                "check already_applied_count and reread the failed file. Retry only remaining edits, as in "
+                "the second example after finding a different current value."
             ),
             input_schema=schema,
+            input_examples=(
+                {"patch": "*** Begin Patch\n*** Add File: notes.txt\n+ready\n*** Update File: settings.txt\n"
+                          "@@\n-mode=dev\n+mode=test\n*** End Patch"},
+                {"patch": "*** Begin Patch\n*** Update File: settings.txt\n@@\n-mode=local\n+mode=test\n*** End Patch"},
+            ),
         ),
         validate_input=validate_input,
         run=run,

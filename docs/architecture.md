@@ -58,13 +58,13 @@ flowchart TD
 | 顺序 | 从哪个对象开始读 | 它做的决定 | 去哪里核对 |
 | --- | --- | --- | --- |
 | 1 | [Session.submit](../praxis/core/session.py) | 取得 Thread 执行权，绑定工作区身份、模型、预算和完成条件 | Turn 的 `binding` 和 `user_message` |
-| 2 | [run_turn](../praxis/core/turn.py) → [request_inputs](../praxis/core/request.py) | 合并当前输入、计划、适用目录的项目指令和本步可以调用的工具 | `model_response.request_basis` 中的输入序号、指令摘要和已发布工具版本 |
+| 2 | [run_turn](../praxis/core/turn.py) → [RequestCapacity.prepare](../praxis/core/request_capacity.py) → [RequestBuilder.build](../praxis/core/request.py) | 用同一份工具集合生成系统提示、请求和发布记录，按实际请求检查容量 | `model_response.request` 中的输入序号、指令摘要和已发布工具版本 |
 | 3 | [模型采样](../praxis/core/sampling.py) → [response_termination](../praxis/protocol/models.py) | 区分正常回答、工具请求、截断和损坏的声明。截断保留部分输出并中断，过滤或非法参数会失败 | `model_attempt`、`model_response` 与 `turn_status.reason` |
-| 4 | [execute_batch → execute → _dispatch](../praxis/core/pipeline.py) | 核实权限、审批、预算和写锁。排队期间若收到新约束，旧调用会得到 `not_executed`，模型重新决策 | 同一声明窗口的 `approval_request`、`tool_call`、`tool_result` |
+| 4 | [execute_batch → execute → _dispatch](../praxis/core/pipeline.py) | 核实权限、审批、预算和写锁。排队期间若收到新约束，旧调用会得到 `not_executed`，模型重新决策 | 同一声明窗口的 `approval_request`、`tool_dispatch`、`tool_result` |
 | 5 | [read / write](../praxis/tools/builtins/filesystem.py) → [文件安装](../praxis/atomic_fs.py) | 覆盖文件前核对读过的内容和权限。缺少基线返回 `baseline_required`，读取后变更返回 `write_conflict` | 文件前后摘要、权限位、开始标记和临时文件身份 |
 | 6 | [evaluate_completion](../praxis/core/completion.py) → [TurnResult](../praxis/core/results.py) | 根据本轮要求核对本地检查、整合、交付或 CI 的版本。证据齐备后复查新输入和取消请求 | `completion_candidate`、回执 ID、`verification_version` 和终态 |
 
-想直接看这条链怎样协作，可以单跑下面的用例。它使用临时 Git 仓库、本机确定性模型服务和真实 CLI、SDK、文件及 Git 操作，包含压缩、用户改动、重开、旧审批失效和版本验收。隔离执行部分需要可用的沙箱后端。
+想追踪一个工具为什么能被发现、发布或拒绝，可以从[工具调用链](tool-use.md)中的查表示例开始。下面的用例则使用临时 Git 仓库、本机确定性模型服务和真实 CLI、SDK、文件及 Git 操作，包含压缩、用户改动、重开、旧审批失效和版本验收。隔离执行部分需要可用的沙箱后端。
 
 ```bash
 uv run pytest -q tests/praxis/acceptance/test_phase6_compaction_flow.py -k cli_to_public_sdk
@@ -106,14 +106,16 @@ sequenceDiagram
 ## 暂停、恢复与上下文
 
 - **执行身份**。一次提交获得 Turn ID，同一执行从暂停或中断恢复时沿用该 ID。后台任务在领取时复核原目录身份。根目录丢失或同名替换会使任务拒收。[执行位置](../praxis/core/execution.py) · [队列](../praxis/core/host_jobs.py)
-- **调用身份**。模型可以在不同回复中复用 `call_id`。同一 Thread 内用 `(turn_id, window_seq, call_id)` 找到声明，`window_seq` 是声明所在条目的序号。回执携带的 `dispatch_item_id` 必须指向该声明的对应派发，防止迟到结果结清新尝试。[配对规则](../praxis/protocol/call_history.py) · [SQLite 投影](../praxis/store/tool_state.py)
+- **调用身份**。模型可以在不同回复中复用 `call_id`。同一 Thread 内用 `(turn_id, declaration_seq, call_id)` 找到声明，`declaration_seq` 是声明所在条目的序号。回执携带的 `dispatch_id` 必须指向该声明的对应派发，防止迟到结果结清新尝试。[配对规则](../praxis/protocol/call_history.py) · [SQLite 投影](../praxis/store/tool_state.py)
+- **声明和分派**。`model_response.tool_calls` 保存模型提出的 `tool_call` 块。审批暂停时不写结果。未执行的中断调用以 `not_executed` 结束。已经分派却缺少可信回执时先暂停核实，对账结果用 `resolves_seq` 引用 `outcome_unknown`。安全重试用 `retry_of` 指向原分派。幂等性本身不授权重试。
+- **存储**。`turns.binding.tool_protocol` 为 2。`items`、`tool_runtime` 与 `tool_windows` 在同一事务内更新。`tool_snapshots` 按内容摘要保存定义、配置和策略。物理索引列 `window_seq`、`dispatch_item_id` 分别对应声明序号和分派 ID。
 - **写入与对账**。原生单文件写入可在派发时保存条件。恢复时若有证据证明尚未开始且条件仍然匹配，才可续写。出现 `write_started` 后缺少回执时，先核对目标和备份。多文件补丁会记录已完成的部分，审查页提示覆盖范围。[恢复动作](../praxis/core/resolutions.py) · [进程中断用例](../tests/praxis/acceptance/test_write_safety.py)
 - **上下文与原始记录**。压缩选择已闭合的工具组。生成摘要期间若选中的回执或当前边界改变，提交事务放弃过期摘要并结算用量。后续独立输入按序号回放。工具证据查询遇到同名候选时可用原序号定位。[上下文读取](../praxis/core/context_window.py) · [压缩实现](../praxis/core/compaction.py)
 - **连续压缩**。按原事件位置组织声明和有效结果。按完整组切分摘要输入，单组过大时分页。每个分片只接受本片有效结果的引用。旧摘要不再反复提交给模型，保留有上限的历史片段及最近六条纯对话索引。软压缩优先保留刚返回的工具组，连续压缩时预算允许则保留最近三组。新积累不足时推迟下一次软压缩，硬容量仍单独检查。[连续压缩用例](../tests/praxis/test_compaction.py) · [引用与分片](../tests/praxis/test_focus_summary.py)
 - **检查点**。摘要与边界共享 `window_id`，`previous_window_id` 指向上一窗口。`covered_seqs` 和 `retained_seqs` 记录替换与保留的原件。v3 用 SHA-256 校验摘要和清单，v4 追加对保留原行的内容校验。冷启动检查祖先依赖链，遇到失效摘要时回放到可信前缀，再应用尾部原始事件。v4 保留原行丢失或被改写时停止恢复，避免用合成结果掩盖损坏。校验范围不覆盖全库，也不能认证数据库来源。旧版历史沿用原保障。[恢复用例](../tests/praxis/test_continuity_journal.py)
 - **日志与回读**。[Markdown 视图](../praxis/core/journal.py) 从原始事件按 Turn 生成，CLI 和 SDK 使用同一个投影。工具只按当前执行取页，跳过隐藏推理、审批内部字段和递归日志正文。回读的日志页只对当前任务可见，跨轮保留工具配对并移除页正文。SQLite 和单独存储的制品仍需一起保留。Markdown 适合查阅，不足以恢复执行权限、在途副作用和预算。
 - **模型看到的进度**。当前任务原文和定向追加指令独立保留。空间足够时，摘要请求会带上原始目标作为背景，定向追加指令的原始事件只投给当前 Turn。后续工具和摘要仍可能反映执行这些要求的结果。计划按原回执位置恢复。开启归档时，每份摘要最多携带 12 条读取、改动或进程等回执提示，每条最多 320 字符，可按序号查回完整回执。仅当变更覆盖精确且前后版本明确时才标注创建、修改或删除。后续摘要在预算允许时使用最近三条历史变更提示，不能用读取文件的行为推断文件来源或修改权限。[消息顺序](../praxis/core/context.py) · [计划投影](../praxis/core/planning.py)
-- **重复读取**。每次读取都要经过权限检查和实际执行。对同一 Turn 中成功、完整的内置幂等工作区读取，目标、参数、结果及元数据一致时，可把模型请求中的旧正文缩成指向新回执的提示。最近一批的匹配序号记录在 `request_basis.repeated_reads` 中，键为新序号，值为上次的序号。原始工具记录不变。[读取比对](../praxis/core/observations.py) · [请求组装](../praxis/core/request.py)
+- **重复读取**。每次读取都要经过权限检查和实际执行。对同一 Turn 中成功、完整的内置幂等工作区读取，目标、参数、结果及元数据一致时，可把模型请求中的旧正文缩成指向新回执的提示。最近一批的匹配序号记录在 `context.repeated_reads` 中，键为新序号，值为上次的序号。原始工具记录不变。[读取比对](../praxis/core/observations.py) · [请求组装](../praxis/core/request.py)
 - **工作状态**。普通 Turn 在进入循环时从本轮原始事件恢复已发现工具、重复读取关系、目录指令范围、后台命令和关键回执。如果在两个快照间压缩了尚未观察的事件，就从原日志补读。失败按工具和原始参数关联，同一操作成功重试会标明原失败序号。模型请求按当前权限重读目录指令，技能正文仅在目录版本指纹一致时从历史调用恢复。后台命令只观察状态，查询不会收取日志或标记已读。旧失败只是历史观察，当前验证结果仍须核对具体回执。[工作状态](../praxis/core/working_state.py) · [请求组装](../praxis/core/request.py)
 - **压缩准入**。先移出冷工具，再用主请求组装器测量移除不同完整组后的剩余输入。软压缩在派发前用旧摘要、计划和回执预估收益，生成后再核算。最低节省量为软线的五分之一与摘要输出上限中较小的值，且请求必须缩小。硬容量救援只要求严格缩小，失败时可以换一个覆盖范围。边界分别记录 `input_tokens_before`、`input_tokens_after` 和分片摘要用量。前两项是同一快照的估算，不包含后续输入。核算所有尝试的消耗应检查预算结算记录，不能只统计成功边界。
 - **超限恢复**。服务端明确报告上下文超限且尚未产生输出时，最多两次尝试用更小的请求继续。不会自动重放已经执行的工具。压缩没有收益或失败时保留原历史，软阈值允许继续采样。受保护内容仍然超出硬容量时中断。记录摘要失败指纹及容量诊断。恢复时重建连续失败计数和未消费的续作机会，连续三次自动压缩失败后停止主动摘要。手动指定尾部的内部归档调用没有完整的请求组装器，不提供出站容量证明。

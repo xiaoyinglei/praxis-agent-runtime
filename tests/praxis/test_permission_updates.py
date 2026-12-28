@@ -27,7 +27,8 @@ from praxis.core.statemachine import TurnStatus
 from praxis.interfaces import sdk as sdk_pkg
 from praxis.interfaces.sdk import ScriptedAdapter, open_session
 from praxis.protocol.items import Item, ItemKind
-from praxis.protocol.models import ModelResponse, ModelToolCall, Usage
+from praxis.protocol.messages import ToolCall
+from praxis.protocol.models import ModelResponse, Usage
 from praxis.protocol.permission import (
     PermissionContext,
     PermissionUpdate,
@@ -107,7 +108,7 @@ def empty_use() -> ResolvedUse:
 def script_call(call_id: str, name: str, arguments: dict[str, object] | None = None) -> ModelResponse:
     return ModelResponse(
         content="",
-        tool_calls=(ModelToolCall(call_id=call_id, name=name, arguments=arguments or {}),),
+        tool_calls=(ToolCall(call_id=call_id, name=name, input=arguments or {}),),
         usage=Usage(0, 0),
         finish_reason="tool_calls",
     )
@@ -266,7 +267,7 @@ def test_policy_file_loaded_denies_bash(ws: Path) -> None:
         assert result.status is TurnStatus.COMPLETED
         item = tool_result_for(session, "c1")
         assert item.payload["status"] == "denied"
-        assert "rule: tool 'bash' denied" in str(item.payload.get("error_message"))
+        assert "rule: tool 'bash' denied" in str(item.payload.get("error", {}).get("message"))
     finally:
         session.close()
 
@@ -295,7 +296,7 @@ def test_always_update_persists_and_roundtrips(ws: Path) -> None:
         assert result2.status is TurnStatus.COMPLETED
         item2 = tool_result_for(session2, "c1")
         assert item2.payload["status"] == "denied"
-        assert "rule: tool 'bash' denied" in str(item2.payload.get("error_message"))
+        assert "rule: tool 'bash' denied" in str(item2.payload.get("error", {}).get("message"))
     finally:
         session2.close()
 
@@ -475,7 +476,7 @@ def test_explicit_policy_param_overrides_file(ws: Path) -> None:
         assert result_a.status is TurnStatus.COMPLETED
         item = tool_result_for(session_a, "c1")
         assert item.payload["status"] == "denied"  # 文件策略:network deny 生效
-        assert "network denied" in str(item.payload.get("error_message"))
+        assert "network denied" in str(item.payload.get("error", {}).get("message"))
     finally:
         session_a.close()
     session_b = open_session(ws, adapter(), tools=(url_tool(),), policy=PermissionPolicy())
@@ -670,7 +671,7 @@ def test_mode_switch_preserves_rules_and_rechecks_the_current_approval(ws: Path)
     initial.parent.mkdir(parents=True, exist_ok=True)
     initial.write_text(declared.model_dump_json(), encoding="utf-8")
     disk = initial.read_bytes()
-    call = ModelToolCall("pending-write", "write", {"path": "denied.txt", "content": "no"})
+    call = ToolCall("pending-write", "write", {"path": "denied.txt", "content": "no"})
     responses = [
         ModelResponse("", (call,), Usage(1, 1), "tool_calls"),
         ModelResponse("handled", (), Usage(1, 1), "stop"),

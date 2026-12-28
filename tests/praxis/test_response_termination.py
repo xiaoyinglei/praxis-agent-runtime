@@ -58,7 +58,7 @@ def test_invalid_tool_arguments_reject_the_entire_window(tmp_path: Path, mixed: 
         result = asyncio.run(session.submit("try tools"))
         assert not (tmp_path / "bad").exists()
         assert (result.status, result.reason) == ("failed", "invalid_tool_calls")
-        assert not any(i.kind == "tool_call" for i in session.items())
+        assert not any(i.kind == "tool_dispatch" for i in session.items())
         response, = [i for i in session.items() if i.kind == "model_response"]
         assert response.payload["tool_calls"] == () and response.payload["invalid_calls"] == 1
     finally:

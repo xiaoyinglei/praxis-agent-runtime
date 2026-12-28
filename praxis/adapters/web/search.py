@@ -52,17 +52,16 @@ from praxis.adapters.web.client import PublicHttpClient, PublicWebError
 from praxis.adapters.web.limits import web_configuration_path
 from praxis.adapters.web.urls import validate_public_url
 from praxis.protocol.json import JsonValue
+from praxis.protocol.messages import ToolError
 from praxis.protocol.sandbox import ToolExecContext
 from praxis.protocol.tools import (
     CancellationMode,
     InterruptBehavior,
     ResolvedUse,
-    ResultStatus,
     Tool,
-    ToolContentBlock,
     ToolDefinition,
     ToolEffect,
-    ToolResult,
+    ToolReturn,
     ToolSource,
     ToolTarget,
     json_schema_input,
@@ -117,7 +116,6 @@ _MAX_ERROR_CHARACTERS = 1_000
 _MAX_TITLE_CHARACTERS = 500
 _MAX_SNIPPET_CHARACTERS = 2_000
 _MAX_URL_CHARACTERS = 4_096
-_PENDING_TOOL_CALL_ID = "pending"
 
 _UNCONFIGURED_MESSAGE = (
     "Web search is not configured. Create the host web.json with "
@@ -431,36 +429,16 @@ def _bounded_message(message: str) -> str:
     return collapsed[:_MAX_ERROR_CHARACTERS] or "web search failed"
 
 
-def _error_result(code: str, message: str) -> ToolResult:
+def _error_result(code: str, message: str) -> ToolReturn:
     bounded = _bounded_message(message)
-    return ToolResult(
-        tool_call_id=_PENDING_TOOL_CALL_ID,
-        tool_name=WEB_SEARCH_TOOL_NAME,
-        content=(ToolContentBlock(type="text", data={"text": f"{code}: {bounded}"}),),
-        status=ResultStatus.ERROR,
-        is_error=True,
-        error_code=code,
-        error_message=bounded,
+    return ToolReturn(error=ToolError(code, bounded))
+
+
+def _success_result(content: str, metadata: Mapping[str, Any], *, truncated: bool) -> ToolReturn:
+    return ToolReturn(
+        output={"text": content, "truncated": truncated, "result_count": metadata.get("result_count")},
+        evidence=metadata,
     )
-
-
-def _success_result(
-    content: str, metadata: Mapping[str, Any], *, truncated: bool
-) -> ToolResult:
-    return ToolResult(
-        tool_call_id=_PENDING_TOOL_CALL_ID,
-        tool_name=WEB_SEARCH_TOOL_NAME,
-        content=(ToolContentBlock(type="text", data={"text": content}),),
-        status=ResultStatus.OK,
-        truncated=truncated,
-        metadata=metadata,
-    )
-
-
-def _int_argument(args: Mapping[str, JsonValue], name: str, default: int) -> int:
-    """整数参数取值并强制 int 化(JSON Schema 2020-12 接受 ``8.0``)。"""
-    value = args.get(name)
-    return default if value is None else int(cast("int | float", value))
 
 
 _SEARCH_INPUT_SCHEMA: dict[str, Any] = {
@@ -510,11 +488,12 @@ def create_web_search_tools(
             return None
 
     async def run(
-        arguments: Mapping[str, JsonValue], exec_ctx: ToolExecContext  # 进程内工具:不消费沙箱
-    ) -> ToolResult:
+        arguments: Mapping[str, JsonValue],
+        exec_ctx: ToolExecContext,  # 进程内工具:不消费沙箱
+    ) -> ToolReturn:
         args = _validate_search_schema(arguments)
         query = cast("str", args["query"])
-        max_results = _int_argument(args, "max_results", DEFAULT_MAX_RESULTS)
+        max_results = cast(int, args.get("max_results", DEFAULT_MAX_RESULTS))
         try:
             cfg = config_provider()
         except ValueError as error:

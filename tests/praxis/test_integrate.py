@@ -48,12 +48,12 @@ from praxis.protocol.agents import ChildActiveError
 from praxis.protocol.budget import UNLIMITED
 from praxis.protocol.items import ItemKind
 from praxis.protocol.json import JsonValue
+from praxis.protocol.messages import ToolCall
 from praxis.protocol.models import (
     ModelEvent,
     ModelMessage,
     ModelResponse,
     ModelSettings,
-    ModelToolCall,
     ModelToolCallDelta,
     Usage,
     WireRequest,
@@ -68,10 +68,9 @@ from praxis.protocol.tools import (
     ResolvedUse,
     ResultStatus,
     Tool,
-    ToolContentBlock,
     ToolDefinition,
     ToolEffect,
-    ToolResult,
+    ToolReturn,
 )
 from praxis.protocol.workspaces import ApplyResult, WorkspaceInspection
 from praxis.store.artifacts import ArtifactStore
@@ -92,7 +91,7 @@ def _sha(data: bytes) -> str:
 def _resp(content: str, calls: tuple[tuple[str, str, dict[str, Any]], ...] = ()) -> ModelResponse:
     return ModelResponse(
         content=content,
-        tool_calls=tuple(ModelToolCall(call_id=c, name=n, arguments=a) for c, n, a in calls),
+        tool_calls=tuple(ToolCall(call_id=c, name=n, input=a) for c, n, a in calls),
         usage=_ZERO_USAGE,
         finish_reason="tool_calls" if calls else "stop",
     )
@@ -170,7 +169,7 @@ class _ScriptRouter:
                     args["child_thread_id"] = self._latest_child_id()
                     if args.get("action") == "apply" and "bundle_id" not in args:
                         for item in reversed(self._holder[0].store.read_items(self._thread)):
-                            meta = item.payload.get("metadata", {})
+                            meta = item.payload.get("evidence", {})
                             if (item.kind == ItemKind.TOOL_RESULT and meta.get("action") == "inspect"
                                     and meta.get("child_thread_id") == args["child_thread_id"]):
                                 args["bundle_id"] = meta["bundle_id"]
@@ -228,8 +227,7 @@ def _integrate_payloads(session: Any, turn_id: str) -> list[Mapping[str, JsonVal
     return [
         item.payload
         for item in session.store.read_turn_items(turn_id)
-        if item.kind == ItemKind.TOOL_RESULT
-        and item.payload.get("tool_name") == "integrate_child_workspace"
+        if item.kind == ItemKind.TOOL_RESULT and item.payload.get("name") == "integrate_child_workspace"
     ]
 
 
@@ -256,7 +254,7 @@ def test_bundle_verification_requests_new_approval_when_parent_baseline_changes(
             _rescript(session, [_integrate_frame("inspect", ["a.txt"]), _resp("inspected")])
             first = await session.submit("Inspect the result")
             first_receipt, = _integrate_payloads(session, first.turn_id)
-            bundle = first_receipt["metadata"]["bundle_id"]
+            bundle = first_receipt["evidence"]["bundle_id"]
             pending = await session.verify_changes("check", bundle_id=bundle)
             assert pending.status is TurnStatus.PAUSED
             original_approval, = pending.pending_approvals
@@ -265,13 +263,13 @@ def test_bundle_verification_requests_new_approval_when_parent_baseline_changes(
             _rescript(session, [_integrate_frame("inspect", ["a.txt"]), _resp("inspected again")])
             second = await session.submit("Inspect the same child paths again")
             second_receipt, = _integrate_payloads(session, second.turn_id)
-            assert second_receipt["metadata"]["bundle_id"] == bundle
+            assert second_receipt["evidence"]["bundle_id"] == bundle
 
             retried = await session.resume(pending.turn_id, approval={original_approval.call_id: "allow"})
             assert retried.status is TurnStatus.PAUSED
             new_approval, = retried.pending_approvals
             assert new_approval.request_seq > original_approval.request_seq
-            assert all(item.kind != ItemKind.TOOL_CALL for item in session.store.read_turn_items(pending.turn_id))
+            assert all(item.kind != ItemKind.TOOL_DISPATCH for item in session.store.read_turn_items(pending.turn_id))
 
             verified = await session.resume(retried.turn_id, approval={new_approval.call_id: "allow"})
             assert verified.status is TurnStatus.COMPLETED
@@ -279,9 +277,9 @@ def test_bundle_verification_requests_new_approval_when_parent_baseline_changes(
                 item for item in session.store.read_turn_items(verified.turn_id) if item.kind == ItemKind.TOOL_RESULT
             ]
             receipt, = receipts
-            assert receipt.payload["metadata"]["bundle_id"] == bundle
-            assert receipt.payload["metadata"]["tree"] is None
-            assert receipt.payload["metadata"]["input_digest"]
+            assert receipt.payload["evidence"]["bundle_id"] == bundle
+            assert receipt.payload["evidence"]["tree"] is None
+            assert receipt.payload["evidence"]["input_digest"]
             assert (repo / "a.txt").read_text() != "child result\n"
         finally:
             await session.aclose()
@@ -354,31 +352,31 @@ def test_integrate_tool_surface_shapes_and_error_codes() -> None:
             {"child_thread_id": "c", "action": "inspect", "paths": ["a.txt"]}, ctx
         )
         assert result.status is ResultStatus.OK
-        assert result.metadata["paths"] == ("a.txt",)
-        assert result.metadata["diff_preview"] == stub.inspection.diff_preview
-        assert result.metadata["diff_truncated"] is False
-        assert result.metadata["postimages"] == {"a.txt": "post-sha"}
-        assert result.metadata["preimages"] == {"a.txt": "pre-sha"}
+        assert result.evidence["paths"] == ("a.txt",)
+        assert result.evidence["diff_preview"] == stub.inspection.diff_preview
+        assert result.evidence["diff_truncated"] is False
+        assert result.evidence["postimages"] == {"a.txt": "post-sha"}
+        assert result.evidence["preimages"] == {"a.txt": "pre-sha"}
         assert stub.calls[-1] == ("inspect", "c", ("a.txt",))
-        assert stub.inspection.diff_preview in result.text
+        assert stub.inspection.diff_preview in result.output
 
         result = await integrate.run({"child_thread_id": "c", "action": "apply"}, ctx)
         assert result.status is ResultStatus.OK
-        assert result.metadata["applied"] == ("a.txt",)
-        assert result.metadata["conflicts"] == ()
+        assert result.evidence["applied"] == ("a.txt",)
+        assert result.evidence["conflicts"] == ()
         assert stub.calls[-1] == ("apply", "c", None)
 
         stub.apply_result = ApplyResult(applied=[], conflicts=["a.txt", "b.txt"])
         result = await integrate.run({"child_thread_id": "c", "action": "apply"}, ctx)
         assert result.status is ResultStatus.ERROR
-        assert result.error_code == "integrate_conflict"
-        assert result.metadata["conflicts"] == ("a.txt", "b.txt")
-        assert result.metadata["applied"] == ()
-        assert "preserved" in result.text
+        assert result.error.code == "integrate_conflict"
+        assert result.evidence["conflicts"] == ("a.txt", "b.txt")
+        assert result.evidence["applied"] == ()
+        assert "preserved" in result.output
 
         for selection in ({"paths": ["a.txt"]}, {"bundle_id": "a" * 64}):
             rejected = await integrate.run({"child_thread_id": "c", "action": "discard", **selection}, ctx)
-            assert rejected.error_code == "invalid_discard_scope"
+            assert rejected.error.code == "invalid_discard_scope"
             assert not any(call[0] == "discard" for call in stub.calls)
 
         result = await integrate.run({"child_thread_id": "c", "action": "discard"}, ctx)
@@ -387,11 +385,11 @@ def test_integrate_tool_surface_shapes_and_error_codes() -> None:
 
         stub.exc = ChildActiveError("child 'c' is still active")
         result = await integrate.run({"child_thread_id": "c", "action": "apply"}, ctx)
-        assert result.error_code == "child_still_active"
+        assert result.error.code == "child_still_active"
 
         stub.exc = ValueError("unknown child thread 'ghost' (no allocation in parent thread)")
         result = await integrate.run({"child_thread_id": "ghost", "action": "inspect"}, ctx)
-        assert result.error_code == "child_not_found"
+        assert result.error.code == "child_not_found"
 
         # 其余 ValueError(如 read_only 子拒绝)如实上抛,管道唯一归一 tool_error。
         stub.exc = ValueError("child 'c' is read_only; no isolated workspace")
@@ -435,7 +433,7 @@ def test_inspect_end_to_end_then_apply_with_explicit_approval(repo: Path) -> Non
                 for item in session.store.read_turn_items(str(allocation["child_root_turn_id"]))
                 if item.kind == ItemKind.TOOL_RESULT
             ]
-            assert [p["tool_name"] for p in child_results] == ["read", "write", "write"]
+            assert [p["name"] for p in child_results] == ["read", "write", "write"]
             assert [p["status"] for p in child_results] == ["ok", "ok", "ok"]
             assert (child_ws / "a.txt").read_text(encoding="utf-8") == "child-a\n"
             assert (child_ws / "new.txt").read_text(encoding="utf-8") == "new\n"
@@ -444,27 +442,27 @@ def test_inspect_end_to_end_then_apply_with_explicit_approval(repo: Path) -> Non
             assert r2.status is TurnStatus.PAUSED
             assert r2.reason == "approval_required"
             (already_inspected,) = _integrate_payloads(session, r2.turn_id)
-            assert already_inspected["metadata"]["action"] == "inspect"
+            assert already_inspected["evidence"]["action"] == "inspect"
             assert (repo / "a.txt").read_text(encoding="utf-8") == "base-a\n"
             assert not (repo / "new.txt").exists()
             r3 = await _approve(session, r2)
             assert r3.status is TurnStatus.COMPLETED
             inspect_payload, apply_payload = _integrate_payloads(session, r2.turn_id)
             assert inspect_payload["status"] == "ok"
-            assert inspect_payload["metadata"]["paths"] == ("a.txt", "new.txt")
-            assert inspect_payload["metadata"]["preimages"] == {
+            assert inspect_payload["evidence"]["paths"] == ("a.txt", "new.txt")
+            assert inspect_payload["evidence"]["preimages"] == {
                 "a.txt": _sha(b"base-a\n"),
                 "new.txt": None,
             }
-            assert inspect_payload["metadata"]["postimages"] == {
+            assert inspect_payload["evidence"]["postimages"] == {
                 "a.txt": _sha(b"child-a\n"),
                 "new.txt": _sha(b"new\n"),
             }
-            assert "child-a" in str(inspect_payload["metadata"]["diff_preview"])
-            assert inspect_payload["metadata"]["diff_truncated"] is False
+            assert "child-a" in str(inspect_payload["evidence"]["diff_preview"])
+            assert inspect_payload["evidence"]["diff_truncated"] is False
             assert apply_payload["status"] == "ok"
-            assert apply_payload["metadata"]["applied"] == ("a.txt", "new.txt")
-            assert apply_payload["metadata"]["conflicts"] == ()
+            assert apply_payload["evidence"]["applied"] == ("a.txt", "new.txt")
+            assert apply_payload["evidence"]["conflicts"] == ()
             assert (repo / "a.txt").read_text(encoding="utf-8") == "child-a\n"
             assert (repo / "new.txt").read_text(encoding="utf-8") == "new\n"
         finally:
@@ -485,9 +483,9 @@ def test_apply_conflict_preserves_both_sides(repo: Path) -> None:
             _rescript(session, [_integrate_frame("inspect"), _resp("review")])
             review = await session.submit("Inspect before parent edit")
             initial, = _integrate_payloads(session, review.turn_id)
-            assert initial["metadata"]["parent_conflicts"] == ()
-            assert initial["metadata"]["base_commit"] == _git(repo, "rev-parse", "HEAD").stdout.decode().strip()
-            assert "new.txt" in initial["metadata"]["diff_preview"]
+            assert initial["evidence"]["parent_conflicts"] == ()
+            assert initial["evidence"]["base_commit"] == _git(repo, "rev-parse", "HEAD").stdout.decode().strip()
+            assert "new.txt" in initial["evidence"]["diff_preview"]
             # 快照后父并发改了 a.txt(preimage 不一致)。
             (repo / "a.txt").write_text("parent-moved\n", encoding="utf-8")
             _rescript(session, [_integrate_frame("inspect"), _integrate_frame("apply"), _resp("turn two done")])
@@ -495,12 +493,12 @@ def test_apply_conflict_preserves_both_sides(repo: Path) -> None:
             r3 = await _approve(session, r2)
             assert r3.status is TurnStatus.COMPLETED
             preview, payload = _integrate_payloads(session, r2.turn_id)
-            assert preview["metadata"]["parent_conflicts"] == ("a.txt",)
-            assert preview["metadata"]["bundle_id"] == initial["metadata"]["bundle_id"]
+            assert preview["evidence"]["parent_conflicts"] == ("a.txt",)
+            assert preview["evidence"]["bundle_id"] == initial["evidence"]["bundle_id"]
             assert payload["status"] == "error"
-            assert payload["error_code"] == "integrate_conflict"
-            assert payload["metadata"]["conflicts"] == ("a.txt",)
-            assert payload["metadata"]["applied"] == ()
+            assert payload["error"]["code"] == "integrate_conflict"
+            assert payload["evidence"]["conflicts"] == ("a.txt",)
+            assert payload["evidence"]["applied"] == ()
             # 双方字节都在:父保留自己的新字节,子快照保留子字节;整组零写。
             assert (repo / "a.txt").read_text(encoding="utf-8") == "parent-moved\n"
             assert (child_ws / "a.txt").read_text(encoding="utf-8") == "child-a\n"
@@ -512,14 +510,9 @@ def test_apply_conflict_preserves_both_sides(repo: Path) -> None:
 
 
 def _hang_tool(release: asyncio.Event) -> Tool:
-    async def hang_run(arguments: Mapping[str, JsonValue], exec_ctx: ToolExecContext) -> ToolResult:
+    async def hang_run(arguments: Mapping[str, JsonValue], exec_ctx: ToolExecContext) -> ToolReturn:
         await release.wait()
-        return ToolResult(
-            tool_call_id="pending",
-            tool_name="child_hang",
-            content=(ToolContentBlock(type="text", data={"text": "released"}),),
-            status=ResultStatus.OK,
-        )
+        return ToolReturn(output="released")
 
     return Tool(
         definition=ToolDefinition(
@@ -574,7 +567,7 @@ def test_apply_requires_terminal_child(repo: Path) -> None:
                     await asyncio.sleep(0.01)
             assert not settling.done()
             payload = _integrate_payloads(session, r1.turn_id)[0]
-            assert payload["error_code"] == "child_still_active"
+            assert payload["error"]["code"] == "child_still_active"
             assert (repo / "a.txt").read_text(encoding="utf-8") == "base-a\n"
             release.set()
             r2 = await asyncio.wait_for(settling, 5)
@@ -611,7 +604,7 @@ def test_discard_idempotent_and_inspect_after_discard_honest(repo: Path) -> None
             assert str(child_ws) not in _git(repo, "worktree", "list").stdout.decode()
             # discard 后 inspect:worktree 已不在,如实 tool_error(不发明第二套码)。
             assert payloads[2]["status"] == "error"
-            assert payloads[2]["error_code"] == "tool_error"
+            assert payloads[2]["error"]["code"] == "tool_error"
         finally:
             await session.aclose()
 
@@ -628,7 +621,7 @@ def test_default_apply_requires_exact_review_even_after_operator_approval(repo: 
             _rescript(session, [_integrate_frame("apply"), _resp("no review")])
             missing = await _approve(session, await session.submit("apply"))
             rejected, = _integrate_payloads(session, missing.turn_id)
-            assert rejected["status"] == "error" and "bundle_id" in rejected["error_message"]
+            assert rejected["status"] == "error" and "bundle_id" in rejected["error"]["message"]
             assert (repo / "a.txt").read_text() == "base-a\n"
             _rescript(session, [_integrate_frame("inspect"), _integrate_frame("apply"), _resp("review again")])
             pending = await session.submit("inspect then apply")
@@ -637,7 +630,7 @@ def test_default_apply_requires_exact_review_even_after_operator_approval(repo: 
             result = await _approve(session, pending)
             preview, rejected = _integrate_payloads(session, result.turn_id)
             assert preview["status"] == "ok"
-            assert rejected["status"] == "error" and "bundle changed" in rejected["error_message"]
+            assert rejected["status"] == "error" and "bundle changed" in rejected["error"]["message"]
             assert (repo / "a.txt").read_text() == "base-a\n"
             assert (child / "a.txt").read_text() == "changed after inspection"
         finally:
@@ -670,14 +663,14 @@ def test_apply_paths_subset(repo: Path) -> None:
             result = await _approve(session, r2)
             # 第一次子集 apply 之后:只有 a.txt 落父仓。
             payloads = _integrate_payloads(session, r2.turn_id)
-            assert payloads[1]["metadata"]["applied"] == ("a.txt",)
+            assert payloads[1]["evidence"]["applied"] == ("a.txt",)
             assert (repo / "a.txt").read_text(encoding="utf-8") == "child-a\n"
             assert (repo / "b.txt").read_text(encoding="utf-8") == "base-b\n"
             assert not (repo / "new.txt").exists()
             result = await _approve(session, result)
             assert result.status is TurnStatus.COMPLETED
             payloads = _integrate_payloads(session, r2.turn_id)
-            assert payloads[3]["metadata"]["applied"] == ("b.txt", "new.txt")
+            assert payloads[3]["evidence"]["applied"] == ("b.txt", "new.txt")
             assert (repo / "b.txt").read_text(encoding="utf-8") == "child-b\n"
             assert (repo / "new.txt").read_text(encoding="utf-8") == "new\n"
         finally:
@@ -699,8 +692,8 @@ def test_read_only_child_integrate_rejected(repo: Path) -> None:
             r2 = await _approve(session, r1)
             assert r2.status is TurnStatus.COMPLETED
             payload = _integrate_payloads(session, r1.turn_id)[0]
-            assert payload["error_code"] == "tool_error"
-            assert "read_only" in str(payload["error_message"])
+            assert payload["error"]["code"] == "tool_error"
+            assert "read_only" in str(payload["error"]["message"])
         finally:
             await session.aclose()
 
@@ -721,7 +714,7 @@ def test_unknown_child_integrate_not_found(repo: Path) -> None:
             r2 = await _approve(session, r1)
             assert r2.status is TurnStatus.COMPLETED
             payload = _integrate_payloads(session, r1.turn_id)[0]
-            assert payload["error_code"] == "child_not_found"
+            assert payload["error"]["code"] == "child_not_found"
         finally:
             await session.aclose()
 
@@ -737,7 +730,7 @@ def test_integrate_never_mode_denied(repo: Path) -> None:
             assert r1.status is TurnStatus.COMPLETED
             payload = _integrate_payloads(session, r1.turn_id)[0]
             assert payload["status"] == "denied"
-            assert payload["error_code"] == "permission_denied"
+            assert payload["error"]["code"] == "permission_denied"
         finally:
             await session.aclose()
 
@@ -787,7 +780,7 @@ def test_write_child_production_tools_edit_own_worktree(repo: Path) -> None:
                 if item.kind == ItemKind.TOOL_RESULT
             ]
             baseline, write, bash, patch = payloads
-            assert (baseline["tool_name"], baseline["status"]) == ("read", "ok")
+            assert (baseline["name"], baseline["status"]) == ("read", "ok")
             assert write["status"] == patch["status"] == "ok"
             assert (ws / "a.txt").read_text(encoding="utf-8") == "child-a\n"
             expected_paths = ["a.txt", "patched.txt"]
@@ -796,8 +789,10 @@ def test_write_child_production_tools_edit_own_worktree(repo: Path) -> None:
                 assert (ws / "b.txt").read_text(encoding="utf-8") == "child-b\n"
                 expected_paths.insert(1, "b.txt")
             else:
-                assert (bash["status"], bash["error_code"], bash["error_message"]) == (
-                    "denied", "permission_denied", "sandbox_unavailable",
+                assert (bash["status"], bash["error"]["code"], bash["error"]["message"]) == (
+                    "denied",
+                    "permission_denied",
+                    "sandbox_unavailable",
                 )
                 assert (ws / "b.txt").read_text(encoding="utf-8") == "base-b\n"
             assert (ws / "patched.txt").read_text(encoding="utf-8") == "patched\n"
@@ -850,11 +845,11 @@ def test_parent_production_tools_cannot_reach_child_worktree(repo: Path) -> None
                 if item.kind == ItemKind.TOOL_RESULT
             }
             # 沙箱拒:命令真实执行但非零退出(读/写都不可达)。
-            assert int(payloads["pb1"]["metadata"]["exit_code"]) != 0
-            assert int(payloads["pb2"]["metadata"]["exit_code"]) != 0
+            assert int(payloads["pb1"]["evidence"]["exit_code"]) != 0
+            assert int(payloads["pb2"]["evidence"]["exit_code"]) != 0
             # 工具根围栏:绝对路径越出父工作区 → invalid_input。
-            assert payloads["pw1"]["error_code"] == "invalid_input"
-            assert payloads["pr1"]["error_code"] == "invalid_input"
+            assert payloads["pw1"]["error"]["code"] == "invalid_input"
+            assert payloads["pr1"]["error"]["code"] == "invalid_input"
             assert (child_ws / "a.txt").read_text(encoding="utf-8") == "base-a\n"
         finally:
             await session.aclose()
@@ -884,14 +879,14 @@ def test_inspect_preview_truncation_flag_and_artifact_externalization(repo: Path
             r3 = await _approve(session, r2)
             assert r3.status is TurnStatus.COMPLETED
             payload = _integrate_payloads(session, r2.turn_id)[0]
-            metadata = payload["metadata"]
+            metadata = payload["evidence"]
             assert metadata["diff_truncated"] is True
             assert int(metadata["diff_bytes"]) > 200_000
             preview = str(metadata["diff_preview"])
             assert len(preview.encode("utf-8")) <= 200_000
             assert len(metadata["paths"]) == 601
             # 超 max_model_output_bytes(256_000)→ 写时外部化(既有机制)。
-            assert payload["truncated"] is True
+            assert metadata["output_truncated"] is True
             digest = str(metadata["artifact_digest"])
             artifacts = ArtifactStore(repo / ".praxis" / "artifacts")
             full = artifacts.get(digest)
@@ -938,9 +933,9 @@ def test_child_praxis_permissions_never_leak_through_integrate(repo: Path) -> No
             result = await _approve(session, result)
             assert result.status is TurnStatus.COMPLETED
             inspect_payload, apply_payload = _integrate_payloads(session, r2.turn_id)
-            assert ".praxis/permissions.json" not in inspect_payload["metadata"]["paths"]
-            assert ".praxis" not in str(inspect_payload["metadata"]["diff_preview"])
-            assert apply_payload["metadata"]["applied"] == ("a.txt",)
+            assert ".praxis/permissions.json" not in inspect_payload["evidence"]["paths"]
+            assert ".praxis" not in str(inspect_payload["evidence"]["diff_preview"])
+            assert apply_payload["evidence"]["applied"] == ("a.txt",)
             assert (repo / "a.txt").read_text(encoding="utf-8") == "child-a\n"
             # 父策略文件字节不动(子的 always 绝不渗父)。
             assert parent_policy.read_bytes() == before
@@ -974,7 +969,7 @@ def test_tracked_symlink_change_integrates_when_parent_untouched(repo: Path) -> 
             assert r3.status is TurnStatus.COMPLETED
             payload = _integrate_payloads(session, r2.turn_id)[1]
             assert payload["status"] == "ok"
-            assert payload["metadata"]["applied"] == ("link.txt",)
+            assert payload["evidence"]["applied"] == ("link.txt",)
             assert os.readlink(repo / "link.txt") == "b.txt"
             (child_ws / "a.txt").write_bytes(b"ordinary edit")
             (child_ws / "link.txt").unlink()
@@ -983,7 +978,7 @@ def test_tracked_symlink_change_integrates_when_parent_untouched(repo: Path) -> 
             _rescript(session, [_integrate_frame("inspect"), _integrate_frame("apply"), _resp("done")])
             mixed = await _approve(session, await session.submit("integrate mixed changes"))
             _, receipt = _integrate_payloads(session, mixed.turn_id)
-            assert receipt["metadata"]["applied"] == ("a.txt", "new-link")
+            assert receipt["evidence"]["applied"] == ("a.txt", "new-link")
             assert review_coverage(session.store.read_turn_items(mixed.turn_id)) == "partial"
         finally:
             await session.aclose()
@@ -1013,8 +1008,8 @@ def test_integrate_apply_conflicts_on_ancestor_symlink_escape(repo: Path, tmp_pa
             r3 = await _approve(session, r2)
             assert r3.status is TurnStatus.COMPLETED
             payload = _integrate_payloads(session, r2.turn_id)[1]
-            assert payload["error_code"] == "integrate_conflict"
-            assert payload["metadata"]["conflicts"] == ("link/pwned.txt",)
+            assert payload["error"]["code"] == "integrate_conflict"
+            assert payload["evidence"]["conflicts"] == ("link/pwned.txt",)
             assert not (outside / "pwned.txt").exists()
             assert (child_ws / "link" / "pwned.txt").read_text(encoding="utf-8") == "pwned\n"
         finally:

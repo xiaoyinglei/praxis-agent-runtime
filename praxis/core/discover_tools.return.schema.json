@@ -1,0 +1,39 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "discover_tools · 仅限内置工具的返回值",
+  "type": "object",
+  "properties": {
+    "output": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "uniqueItems": true
+    },
+    "evidence": {
+      "type": "object",
+      "properties": {
+        "tool_versions": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string",
+            "pattern": "^[a-f0-9]{64}$"
+          },
+          "propertyNames": {
+            "minLength": 1
+          }
+        }
+      },
+      "required": [
+        "tool_versions"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "required": [
+    "output",
+    "evidence"
+  ],
+  "additionalProperties": false
+}

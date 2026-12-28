@@ -174,7 +174,7 @@ def test_kill9_mid_pretooluse_hook_resume_fails_closed(
         assert len(started) == 1
         assert started[0].payload.get("hook") == "sleepy"
         assert started[0].payload.get("event") == "PreToolUse"
-        assert not any(i.kind == ItemKind.TOOL_CALL for i in items)  # hook 先于 dispatch
+        assert not any(i.kind == ItemKind.TOOL_DISPATCH for i in items)  # hook 先于 dispatch
         _kill9(proc)  # 真实 SIGKILL,宿主无任何用户态收尾
     finally:
         _cleanup(proc, store)
@@ -214,17 +214,15 @@ def test_kill9_mid_pretooluse_hook_resume_fails_closed(
         # 幂等折叠:全程恰一次 spawn,fold 不补写 settled。
         assert counter.read_text(encoding="utf-8").splitlines() == ["run"]
         assert [i.payload.get("phase") for i in _hook_items(items)] == ["started"]
-        # Both declarations reach the same fail-closed hook receipt without dispatch.
-        assert not any(
-            i.kind == ItemKind.TOOL_CALL and i.payload.get("call_id") == "c1" for i in items
-        )
+        # The interrupted declaration closes before dispatch. A fresh one sees the unfinished hook.
+        assert not any(i.kind == ItemKind.TOOL_DISPATCH and i.payload.get("call_id") == "c1" for i in items)
         results = [
             i for i in items if i.kind == ItemKind.TOOL_RESULT and i.payload.get("call_id") == "c1"
         ]
-        assert [r.payload.get("status") for r in results] == ["denied", "denied"]
+        assert [r.payload.get("status") for r in results] == ["not_executed", "denied"]
         denied = results[-1]
-        assert denied.payload.get("error_code") == "permission_denied"
-        assert denied.payload.get("error_message") == "hook:sleepy:unknown: crash before settlement"
+        assert denied.payload["error"]["code"] == "permission_denied"
+        assert denied.payload["error"]["message"] == "hook:sleepy:unknown: crash before settlement"
         _assert_interrupted_anchor(items)
     finally:
         store3.close()

@@ -168,9 +168,9 @@ def test_tool_name_split_across_frames_assembles() -> None:
     adapter = _stream_adapter(sse_transport(frames))
     events = asyncio.run(collect_events(adapter.stream(_request(adapter))))
     response = assemble_model_events(events)
-    assert [
-        (call.call_id, call.name, dict(call.arguments)) for call in response.tool_calls
-    ] == [("call_1", "read_file", {"path": "a.txt"})]
+    assert [(call.call_id, call.name, dict(call.input)) for call in response.tool_calls] == [
+        ("call_1", "read_file", {"path": "a.txt"})
+    ]
     assert response.finish_reason == "tool_calls"
 
 

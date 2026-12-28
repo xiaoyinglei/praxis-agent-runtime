@@ -17,8 +17,8 @@ from praxis.adapters.config import credentials
 from praxis.adapters.mcp import descriptors, http_transport
 from praxis.interfaces.sdk import (
     ModelResponse,
-    ModelToolCall,
     ScriptedAdapter,
+    ToolCall,
     ToolRule,
     Usage,
     connect_mcp_servers,
@@ -147,7 +147,7 @@ def test_warm_cache_connects_once_for_concurrent_first_calls(
             (tool,) = warm.tools
             assert server.methods == []
             results = await asyncio.gather(_call(tool), _call(tool))
-            assert all(not result.is_error for result in results)
+            assert all(not result.error for result in results)
             assert server.methods.count("initialize") == 1
             assert server.methods.count("tools/list") == 1
             assert server.methods.count("tools/call") == 2
@@ -202,11 +202,11 @@ def test_failed_remote_call_is_not_replayed_and_next_call_reconnects(
             (tool,) = warm.tools
             server.methods.clear()
             server.fail_call = True
-            assert (await _call(tool)).error_code == "mcp_transport_failed"
+            assert (await _call(tool)).error.code == "mcp_transport_failed"
             assert server.methods.count("tools/call") == 1
             assert server.transports[-1].closed
             server.fail_call = False
-            assert not (await _call(tool)).is_error
+            assert not (await _call(tool)).error
             assert server.methods.count("initialize") == server.methods.count("tools/call") == 2
         finally:
             await warm.aclose()
@@ -242,11 +242,11 @@ def test_structured_rpc_error_keeps_other_inflight_call(tmp_path: Path, server: 
             pending = asyncio.create_task(tool.run({"hold": True}, None))
             try:
                 await asyncio.wait_for(entered.wait(), timeout=1)
-                assert (await _call(tool)).error_code == "mcp_call_failed"
+                assert (await _call(tool)).error.code == "mcp_call_failed"
                 assert not transport.closed
             finally:
                 release.set()
-                assert not (await pending).is_error
+                assert not (await pending).error
         finally:
             await warm.aclose()
 
@@ -277,7 +277,7 @@ def test_first_use_rechecks_network_policy_before_each_wire(
         warm = await connect_mcp_servers(tmp_path, policy=policy)
         try:
             (tool,) = warm.tools
-            assert (await _call(tool)).is_error
+            assert (await _call(tool)).error
             assert server.methods == ["initialize"]
             assert transport.closed
         finally:
@@ -314,11 +314,11 @@ def test_bad_deferred_owner_does_not_block_other_servers(
             pending = asyncio.create_task(_call(slow))
             try:
                 await asyncio.wait_for(entered.wait(), timeout=1)
-                assert not (await _call(healthy)).is_error
+                assert not (await _call(healthy)).error
                 assert not pending.done()
             finally:
                 release.set()
-                assert (await pending).error_code == "mcp_server_unavailable"
+                assert (await pending).error.code == "mcp_server_unavailable"
         finally:
             await warm.aclose()
 
@@ -340,7 +340,7 @@ def test_first_use_does_not_borrow_a_rotated_bearer(
             assert warm.statuses[0].cached
             server.methods.clear()
             monkeypatch.setenv(variable, "synthetic-only-replacement-bearer")
-            assert (await _call(warm.tools[0])).error_code == "mcp_server_unavailable"
+            assert (await _call(warm.tools[0])).error.code == "mcp_server_unavailable"
             assert server.methods == []
         finally:
             await warm.aclose()
@@ -391,7 +391,7 @@ def test_actual_bearer_is_pinned_before_first_use(
             readings = iter((selected, selected, "synthetic-catalog-bearer-B", selected))
             monkeypatch.setattr(credentials, "load_mcp_bearer", lambda *_: next(readings))
             server.methods.clear()
-            assert (await _call(warm.tools[0])).error_code == "mcp_server_unavailable"
+            assert (await _call(warm.tools[0])).error.code == "mcp_server_unavailable"
             assert server.methods == []
         finally:
             await warm.aclose()
@@ -435,7 +435,7 @@ def test_established_owner_does_not_replay_under_replaced_oauth_grant(
         warm = await connect_mcp_servers(tmp_path, policy=_allow_network())
         try:
             assert warm.statuses[0].cached
-            assert (await _call(warm.tools[0])).is_error
+            assert (await _call(warm.tools[0])).error
             tool_bearers = [bearer for method, bearer in observations if method == "tools/call"]
             assert tool_bearers == ["Bearer synthetic-oauth-A"]
         finally:
@@ -446,7 +446,7 @@ def test_established_owner_does_not_replay_under_replaced_oauth_grant(
 
 def test_catalog_drift_republishes_and_invalidates_old_approval(tmp_path: Path, server: _Server) -> None:
     policy = _allow_network().model_copy(update={"tools": (ToolRule(pattern="mcp__remote__alpha", decision="ask"),)})
-    call = ModelToolCall("old-approval", "mcp__remote__alpha", {})
+    call = ToolCall("old-approval", "mcp__remote__alpha", {})
     declaration = ModelResponse(content="", tool_calls=(call,), usage=Usage(0, 0), finish_reason="tool_calls")
     done = ModelResponse(content="finished", tool_calls=(), usage=Usage(0, 0), finish_reason="stop")
 
@@ -466,7 +466,7 @@ def test_catalog_drift_republishes_and_invalidates_old_approval(tmp_path: Path, 
         drift = await connect_mcp_servers(tmp_path, policy=policy)
         try:
             (stale,) = drift.tools
-            assert (await _call(stale)).error_code == "mcp_catalog_changed"
+            assert (await _call(stale)).error.code == "mcp_catalog_changed"
             assert server.methods.count("tools/call") == before
         finally:
             await drift.aclose()
@@ -480,7 +480,7 @@ def test_catalog_drift_republishes_and_invalidates_old_approval(tmp_path: Path, 
             assert again.status == "paused"
             obsolete, = [item for item in resumed.items() if item.kind == "tool_result"]
             assert obsolete.payload["status"] == "not_executed"
-            assert obsolete.payload["metadata"]["reason"] == "request_changed"
+            assert obsolete.payload["error"]["code"] == "request_changed"
             (replacement,) = again.pending_approvals
             assert replacement.request_seq is not None and replacement.request_seq > pending.request_seq
             assert server.methods.count("tools/call") == before
@@ -489,5 +489,20 @@ def test_catalog_drift_republishes_and_invalidates_old_approval(tmp_path: Path, 
             assert server.methods.count("tools/call") == before + 1
         finally:
             await resumed.aclose()
+
+    asyncio.run(check())
+
+
+def test_explicit_reconnect_replaces_cached_discovery(tmp_path: Path, server: _Server) -> None:
+    async def check() -> None:
+        first = await connect_mcp_servers(tmp_path, policy=_allow_network())
+        await first.aclose()
+        server.methods.clear()
+        fresh = await connect_mcp_servers(tmp_path, policy=_allow_network(), refresh_catalog=True)
+        try:
+            assert server.methods.count("tools/list") == 1
+            assert fresh.statuses[0].connected and not fresh.statuses[0].cached
+        finally:
+            await fresh.aclose()
 
     asyncio.run(check())

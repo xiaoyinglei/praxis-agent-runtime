@@ -63,15 +63,14 @@ def known_scopes(items: Sequence[Item], turn_id: str) -> tuple[str, ...]:
         if item.kind == ItemKind.MODEL_RESPONSE:
             if changing_scope:
                 break
-            basis = item.payload.get("request_basis")
-            seen = basis.get("instructions") if isinstance(basis, Mapping) else None
+            basis = item.payload.get("request")
+            seen = basis.get("instruction_versions") if isinstance(basis, Mapping) else None
             if isinstance(seen, Mapping):
                 paths.update(seen)
                 break
         if item.kind == ItemKind.TOOL_RESULT:
-            meta = item.payload.get("metadata")
-            scopes = meta.get("instruction_scopes") if isinstance(meta, Mapping) else None
-            if isinstance(scopes, tuple) and isinstance(meta, Mapping) and meta.get("reason") == "request_changed":
+            scopes = item.payload.get("instruction_scopes")
+            if isinstance(scopes, tuple):
                 changing_scope = True
                 paths.update(p for p in scopes if isinstance(p, str))
     return tuple(sorted(paths, key=lambda path: (path.count("/"), path))[:_MAX_SCOPES])
@@ -103,7 +102,7 @@ def project_instructions(
             body = data[:remaining]
             remaining -= len(body)
             truncated = len(body) != len(data)
-            facts[name] = {"sha256": hashlib.sha256(body).hexdigest(), "truncated": truncated}
+            facts[name] = hashlib.sha256(bytes([truncated]) + body).hexdigest()
             suffix = "\n[truncated]" if truncated else ""
             sections.append(f"--- {name} ---\n" + body.decode("utf-8", "replace") + suffix)
         except (OSError, RuntimeError, ValueError, TypeError):

@@ -63,6 +63,9 @@ def test_wheel_contains_runtime_and_excludes_legacy_agent(tmp_path: Path) -> Non
     legacy_agent_prefix = "rag/" + "agent/"
 
     assert "praxis/interfaces/cli/__main__.py" in names
+    assert "praxis/core/discover_tools.return.schema.json" in names
+    assert "praxis/tools/builtins/inspect_data_file.return.schema.json" in names
+    assert "praxis/tools/builtins/program_worker.py" in names
     assert not any(name.startswith("agent_runtime/") for name in names)
     assert not any(name.startswith(legacy_agent_prefix) for name in names)
     assert _entry_point(wheel, "agent") == "praxis.interfaces.cli:app"

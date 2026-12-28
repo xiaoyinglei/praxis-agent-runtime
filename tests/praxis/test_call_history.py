@@ -14,8 +14,10 @@ from praxis.interfaces.cli import app
 from praxis.protocol.json import thaw_json
 from praxis.store.artifacts import ArtifactStore
 from praxis.store.log import ItemEntry, Store
+from praxis.store.tool_records import snapshot
 from praxis.store.tool_state import read_declared_call_tx
 from praxis.store.verify import verify_store
+from tests.praxis.tool_facts import allow_permission
 
 
 def _append(store: Store, turn: str, kind: str, **data):
@@ -24,30 +26,68 @@ def _append(store: Store, turn: str, kind: str, **data):
 
 
 def _declare(store: Store, turn: str):
-    return _append(store, turn, "model_response", tool_calls=[
-        {"call_id": "c", "name": "read", "arguments": {"path": "same.txt"}},
-    ]).seq
+    return _append(
+        store,
+        turn,
+        "model_response",
+        tool_calls=[
+            {"type": "tool_call", "call_id": "c", "name": "read", "input": {"path": "same.txt"}},
+        ],
+    ).seq
 
 
-def _dispatch(store: Store, turn: str, seq: int):
-    return _append(store, turn, "tool_call", window_seq=seq, call_id="c", tool_name="read", source="builtin").item_id
+def _dispatch(store: Store, turn: str, seq: int, retry_of: str | None = None):
+    version = store.transact(lambda conn: snapshot(conn, {"mode": "test"}))
+    return _append(
+        store,
+        turn,
+        "tool_dispatch",
+        declaration_seq=seq,
+        call_id="c",
+        name="read",
+        permission={**allow_permission(), "policy_version": version},
+        source="builtin",
+        input={"path": "same.txt"},
+        **({"retry_of": retry_of} if retry_of else {}),
+    ).item_id
 
 
-def _finish(store: Store, turn: str, seq: int, dispatch: str, status: str = "ok"):
-    return _append(store, turn, "tool_result", call_id="c", tool_name="read",
-                   window_seq=seq, dispatch_item_id=dispatch, status=status)
+def _finish(store: Store, turn: str, seq: int, dispatch: str, status: str = "ok", **extra):
+    return _append(
+        store,
+        turn,
+        "tool_result",
+        call_id="c",
+        name="read",
+        declaration_seq=seq,
+        dispatch_id=dispatch,
+        status=status,
+        **extra,
+        **({"output": "ok"} if status == "ok" else {"error": {"code": status, "message": status}}),
+    )
 
 
 @pytest.mark.parametrize("status", ["ok", "error"])
 @pytest.mark.parametrize("fault", [None, "missing", "checkpoint", "session", "paths", "pending", "turn", "digest"])
 def test_only_exact_empty_command_receipts_cover_a_dispatch(store: Store, status: str, fault: str | None):
     tool = "bash"
-    window = _append(store, "t", "model_response", tool_calls=[{"call_id": "c", "name": tool, "arguments": {}}])
-    ref = dict(tool_name=tool, call_id="c", window_seq=window.seq)
+    window = _append(
+        store, "t", "model_response", tool_calls=[{"type": "tool_call", "call_id": "c", "name": tool, "input": {}}]
+    )
+    ref = dict(name=tool, call_id="c", declaration_seq=window.seq)
     checkpoint = dict(checkpoint_id="a" * 40, tree="b" * 40, trigger="pre_write", origin_id="test",
                       protected=[".git"], unsupported=[])
-    dispatch = _append(store, "t", "tool_call", **ref, source="builtin", workspace_writable=True,
-                       effects=["execute_process", "write_workspace"], checkpoint=checkpoint)
+    dispatch = _append(
+        store,
+        "t",
+        "tool_dispatch",
+        permission=allow_permission(),
+        **ref,
+        source="builtin",
+        workspace_writable=True,
+        effects=["execute_process", "write_workspace"],
+        checkpoint=checkpoint,
+    )
     digest = "d" * 64
     receipt = dict(
         session_id="cmd_" + dispatch.item_id, checkpoint_id=checkpoint["checkpoint_id"], workspace="/tmp/work",
@@ -64,9 +104,23 @@ def test_only_exact_empty_command_receipts_cover_a_dispatch(store: Store, status
         _append(store, "other" if fault == "turn" else "t", "workspace_bundle", **receipt)
     if fault == "digest":
         receipt["bundle_id"] = "e" * 64
-    _append(store, "t", "tool_result", **ref, status=status, dispatch_item_id=dispatch.item_id,
-            metadata=dict(receipt, state="completed", exit_code=int(status == "error"), timed_out=False,
-                          bundle_collection_pending=fault == "pending"))
+    _append(
+        store,
+        "t",
+        "tool_result",
+        **ref,
+        status=status,
+        dispatch_id=dispatch.item_id,
+        output="done",
+        **({"error": {"code": "failed", "message": "failed"}} if status == "error" else {}),
+        evidence=dict(
+            receipt,
+            state="completed",
+            exit_code=int(status == "error"),
+            timed_out=False,
+            bundle_collection_pending=fault == "pending",
+        ),
+    )
     assert review_coverage(store.read_items("thread")) == ("exact" if fault is None else "unknown")
 
 
@@ -97,31 +151,45 @@ def test_interleaved_reuse_does_not_hide_a_missing_result(store: Store, turn: st
 def test_old_dispatch_receipt_cannot_settle_a_retry(store: Store) -> None:
     window = _declare(store, "t")
     first = _dispatch(store, "t", window)
-    _finish(store, "t", window, first, "error")
-    second = _dispatch(store, "t", window)
+    second = _dispatch(store, "t", window, first)
     _finish(store, "t", window, first)
     hot = store.snapshot(lambda conn: read_declared_call_tx(conn, "t", "c", window))
     assert hot.dispatch_item_id == second and hot.result_seq is None
-    assert pair_tool_results(store.read_items("thread"))[0] == {}
+    assert pair_tool_results(store.read_items("thread")) == {}
     assert [p.dispatch_item_id for p in unclosed_windows(store.read_items("thread"), {})] == [second]
     assert not verify_store(store).ok
     result = _finish(store, "t", window, second)
-    assert pair_tool_results(store.read_items("thread"))[0]["t", window, "c"][0] == result.seq
+    assert pair_tool_results(store.read_items("thread"))["t", window, "c"][0] == result.seq
 
 
-def test_dual_operator_window_is_reconstructed_after_upgrade(tmp_path: Path) -> None:
+def test_dual_operator_window_is_reconstructed_from_facts(tmp_path: Path) -> None:
     db = tmp_path / "test.sqlite"
     store = Store(db)
     try:
-        window = _append(store, "t", "operator_request", source="selected_skill_and_browser", tool_calls=[
-            {"call_id": "a", "name": "invoke_skill"}, {"call_id": "b", "name": "share_browser"},
-        ]).seq
+        window = _append(
+            store,
+            "t",
+            "operator_request",
+            source="selected_skill_and_browser",
+            tool_calls=[
+                {"type": "tool_call", "call_id": "a", "name": "invoke_skill", "input": {}},
+                {"type": "tool_call", "call_id": "b", "name": "share_browser", "input": {}},
+            ],
+        ).seq
         assert len(unclosed_windows(store.read_items("thread"), {})) == 2
         assert store.snapshot(lambda c: c.execute("SELECT COUNT(*) FROM tool_windows").fetchone()[0]) == 2
-        _append(store, "t", "tool_result", window_seq=window, call_id="a", status="ok")
+        _append(
+            store,
+            "t",
+            "tool_result",
+            declaration_seq=window,
+            call_id="a",
+            status="not_executed",
+            error={"code": "skipped", "message": "skipped"},
+        )
         store.transact(lambda c: c.execute("DELETE FROM tool_windows"))
         assert not verify_store(store).ok
-        store.transact(lambda c: c.execute("UPDATE store_metadata SET value='1' WHERE key='tool_state_projection'"))
+        store.transact(lambda c: c.execute("DELETE FROM store_metadata WHERE key='tool_state_projection'"))
     finally:
         store.close()
     reopened = Store(db)
@@ -138,8 +206,8 @@ def test_compacted_receipt_reflects_resolution_and_its_origin(store: Store, tmp_
     artifacts = ArtifactStore(tmp_path / "objects")
     window = _declare(store, "t")
     first = _dispatch(store, "t", window)
-    _finish(store, "t", window, first, "outcome_unknown")
-    settled = _finish(store, "t", window, first)
+    unknown = _finish(store, "t", window, first, "outcome_unknown")
+    settled = _finish(store, "t", window, first, resolves_seq=unknown.seq)
     other = _declare(store, "next")
     _finish(store, "next", other, _dispatch(store, "next", other))
     records = _evidence_records(store.read_items("thread"))
@@ -172,24 +240,51 @@ def test_verify_selects_existing_database_without_initializing_a_workspace(tmp_p
 def test_late_write_does_not_reenter_delivery(store: Store, tmp_path: Path) -> None:
     from praxis.core.delivery import attributed_file_edits
 
-    seq = _append(store, "t", "model_response", tool_calls=[{"call_id": "c", "name": "write"}]).seq
-    payload = {"call_id": "c", "tool_name": "write", "source": "builtin", "window_seq": seq}
-    first = _append(store, "t", "tool_call", **payload)
-    _append(store, "t", "tool_call", **payload)
-    _append(store, "t", "tool_result", **payload, status="ok", dispatch_item_id=first.item_id,
-            metadata={"file_changes": [{"path": str(tmp_path / "manual"), "before": None,
-                                       "after": {"sha256": "b" * 64, "mode": 0o644}}]})
+    seq = _append(
+        store, "t", "model_response", tool_calls=[{"type": "tool_call", "call_id": "c", "name": "write", "input": {}}]
+    ).seq
+    payload = {"call_id": "c", "name": "write", "source": "builtin", "declaration_seq": seq}
+    first = _append(store, "t", "tool_dispatch", **payload, permission=allow_permission())
+    _append(store, "t", "tool_dispatch", **payload, permission=allow_permission(), retry_of=first.item_id)
+    _append(
+        store,
+        "t",
+        "tool_result",
+        **payload,
+        status="ok",
+        output="late",
+        dispatch_id=first.item_id,
+        evidence={
+            "file_changes": [
+                {"path": str(tmp_path / "manual"), "before": None, "after": {"sha256": "b" * 64, "mode": 0o644}}
+            ]
+        },
+    )
     assert not attributed_file_edits(store.read_items("thread"), tmp_path)
 
 
-@pytest.mark.parametrize("field", ["tool_name", "window_seq", "dispatch_item_id"])
+@pytest.mark.parametrize("decision", [None, "ask", "deny"])
+def test_dispatch_without_allow_cannot_authorize_a_result(store: Store, decision: str | None) -> None:
+    seq = _declare(store, "t")
+    fields = {} if decision is None else {"permission": {**allow_permission(), "decision": decision}}
+    dispatch = _append(
+        store, "t", "tool_dispatch", declaration_seq=seq, call_id="c", name="read", input={"path": "same.txt"}, **fields
+    )
+    _finish(store, "t", seq, dispatch.item_id)
+    hot = store.snapshot(lambda db: read_declared_call_tx(db, "t", "c", seq))
+    assert hot.dispatch_item_id is None and hot.result_seq is None
+    assert not pair_tool_results(store.read_items("thread"))
+    assert not verify_store(store).ok
+
+
+@pytest.mark.parametrize("field", ["call_id", "declaration_seq", "dispatch_id"])
 def test_bad_reference_does_not_close_a_real_call(store: Store, field: str) -> None:
     window = _declare(store, "t")
     dispatch = _dispatch(store, "t", window)
-    data = {"call_id": "c", "window_seq": window, "tool_name": "read", "dispatch_item_id": dispatch}
-    data[field] = 4321 if field == "window_seq" else "invalid"
-    _append(store, "t", "tool_result", **data)
-    assert not pair_tool_results(store.read_items("thread"))[0]
+    data = {"call_id": "c", "declaration_seq": window, "name": "read", "dispatch_id": dispatch}
+    data[field] = 4321 if field == "declaration_seq" else "invalid"
+    _append(store, "t", "tool_result", **data, status="ok", output="wrong")
+    assert not pair_tool_results(store.read_items("thread"))
     assert store.snapshot(lambda conn: read_declared_call_tx(conn, "t", "c", window)).result_seq is None
     assert not verify_store(store).ok
 

@@ -46,10 +46,10 @@ def test_write_atomic_and_confined(tmp_path: Path) -> None:
 
 def test_bash_exit_code_and_output(tmp_path: Path) -> None:
     r = run(create_bash_tool(tmp_path), {"command": "echo out; echo err >&2; exit 3"})
-    assert r.metadata["exit_code"] == 3
-    assert "out" in r.text
-    assert "err" in r.text
-    assert not r.is_error
+    assert r.evidence["exit_code"] == 3
+    assert "out" in r.output["text"]
+    assert "err" in r.output["text"]
+    assert not (r.error is not None)
     assert r.status is ResultStatus.OK
 
 
@@ -57,9 +57,9 @@ def test_bash_timeout_kills_process_group(tmp_path: Path) -> None:
     pidfile = tmp_path / "pid"
     r = run(create_bash_tool(tmp_path), {"command": "echo $$ > pid; sleep 30", "timeout_seconds": 1})
     assert r.status is ResultStatus.TIMEOUT
-    assert r.metadata["timed_out"]
-    assert r.is_error
-    assert r.error_code == "timeout"
+    assert r.evidence["timed_out"]
+    assert r.error is not None
+    assert r.error.code == "timeout"
     assert_dead(pidfile)
 
 
@@ -85,8 +85,8 @@ def test_bash_background_child_does_not_hang(tmp_path: Path) -> None:
         )
 
     r = asyncio.run(drive())
-    assert "done" in r.text
-    assert r.metadata["exit_code"] == 0
+    assert "done" in r.output["text"]
+    assert r.evidence["exit_code"] == 0
 
 
 # ---------------------------------------------------------------------------
@@ -201,9 +201,9 @@ def test_bash_setsid_escaped_grandchild_does_not_hostage(tmp_path: Path, capfd: 
 
     r, elapsed = asyncio.run(drive())
     assert elapsed < 5
-    assert "done" in r.text
-    assert r.metadata["timed_out"] is False
-    assert r.metadata["exit_code"] == 0
+    assert "done" in r.output["text"]
+    assert r.evidence["timed_out"] is False
+    assert r.evidence["exit_code"] == 0
     assert "Event loop is closed" not in capfd.readouterr().err
 
 
@@ -212,8 +212,8 @@ def test_bash_chatty_output_is_capped(tmp_path: Path) -> None:
     tool = create_bash_tool(tmp_path)
     r = run(tool, {"command": "yes", "timeout_seconds": 1})
     assert r.status is ResultStatus.TIMEOUT
-    assert len(r.text) <= 30_000
-    assert r.truncated
+    assert len(r.output["text"]) <= 30_000
+    assert r.output["truncated"]
 
 
 def test_bash_large_output_no_pipe_deadlock(tmp_path: Path) -> None:
@@ -222,9 +222,9 @@ def test_bash_large_output_no_pipe_deadlock(tmp_path: Path) -> None:
     started = time.monotonic()
     r = run(tool, {"command": 'python3 -c "import sys; sys.stdout.write(\'x\' * 200_000)"'})
     assert time.monotonic() - started < 10
-    assert r.metadata["exit_code"] == 0
-    assert len(r.text) <= 30_000
-    assert r.truncated
+    assert r.evidence["exit_code"] == 0
+    assert len(r.output["text"]) <= 30_000
+    assert r.output["truncated"]
 
 
 def test_bash_cancellation_cleans_up(tmp_path: Path, capfd: Any) -> None:
@@ -269,6 +269,6 @@ def test_command_limits_are_published_and_long_diagnostics_keep_both_streams(tmp
         "python3 - <<'PY'\nimport sys\nprint('out'+'a'*20000+'out-end')\n"
         "print('err'+'b'*20000+'err-end',file=sys.stderr)\nPY"
     )})
-    assert result.truncated and len(result.text.encode()) <= tool.max_model_output_bytes
-    assert result.text.startswith("out") and result.text.endswith("err-end\n")
-    assert "out-end" in result.text and "\nerr" in result.text
+    assert result.output["truncated"] and len(result.output["text"].encode()) <= tool.max_model_output_bytes
+    assert result.output["text"].startswith("out") and result.output["text"].endswith("err-end\n")
+    assert "out-end" in result.output["text"] and "\nerr" in result.output["text"]

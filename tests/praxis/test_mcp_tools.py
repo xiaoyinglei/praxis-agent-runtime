@@ -50,9 +50,10 @@ from praxis.adapters.mcp.lifecycle import McpConnection, owned_connection
 from praxis.adapters.mcp.output import normalize_mcp_output
 from praxis.core import permission
 from praxis.core.events import EventBus
-from praxis.core.pipeline import ExecCtx, execute
+from praxis.core.pipeline import ExecCtx
 from praxis.protocol.items import ItemKind
 from praxis.protocol.json import thaw_json
+from praxis.protocol.messages import ToolCall
 from praxis.protocol.permission import PermissionContext
 from praxis.protocol.policy import PermissionPolicy, ToolRule
 from praxis.protocol.sandbox import ToolExecContext
@@ -61,13 +62,13 @@ from praxis.protocol.tools import (
     InterruptBehavior,
     ResultStatus,
     Tool,
-    ToolCall,
     ToolEffect,
     ToolSource,
     ToolTarget,
 )
 from praxis.store.log import Store
 from praxis.store.turns import create_turn
+from tests.praxis.tool_facts import dispatch
 
 # ---------------------------------------------------------------------------
 # 脚手架:配置 / 假 session / 假连接 / 最小 ExecCtx
@@ -468,21 +469,19 @@ def _normalize(raw: object) -> Any:
 
 def test_normalize_text_block() -> None:
     result = _normalize({"content": [{"type": "text", "text": "hello"}]})
-    assert result.tool_name == "mcp__srv__do_it"
+    assert not hasattr(result, "name")
     assert result.status is ResultStatus.OK
-    assert result.is_error is False
-    assert len(result.content) == 1
-    assert result.content[0].type == "text"
-    assert result.content[0].data["text"] == "hello"
-    assert result.metadata == {"mcp_server": "Srv", "mcp_tool": "do-it"}
+    assert (result.error is not None) is False
+    assert result.output == "hello"
+    assert result.evidence == {"mcp_server": "Srv", "mcp_tool": "do-it"}
 
 
 def test_normalize_image_block_keeps_legacy_mime_type_key() -> None:
     result = _normalize(
         {"content": [{"type": "image", "data": "aGk=", "mimeType": "image/png"}]}
     )
-    assert result.content[0].type == "image"
-    assert result.content[0].data == {"data": "aGk=", "mime_type": "image/png"}
+    assert result.output["content"][0]["type"] == "image"
+    assert result.output["content"][0]["data"] == {"data": "aGk=", "mime_type": "image/png"}
 
 
 def test_normalize_embedded_resource_with_text_becomes_text_block() -> None:
@@ -496,8 +495,8 @@ def test_normalize_embedded_resource_with_text_becomes_text_block() -> None:
             ]
         }
     )
-    assert result.content[0].type == "text"
-    assert result.content[0].data == {
+    assert result.output["content"][0]["type"] == "text"
+    assert result.output["content"][0]["data"] == {
         "text": "body",
         "resource_uri": "file:///w/note.txt",
         "truncated": False,
@@ -515,11 +514,11 @@ def test_normalize_embedded_blob_resource_becomes_resource_block() -> None:
             ]
         }
     )
-    assert result.content[0].type == "resource"
-    assert result.content[0].data == {"uri": "file:///w/blob.bin"}
+    assert result.output["content"][0]["type"] == "resource"
+    assert result.output["content"][0]["data"] == {"uri": "file:///w/blob.bin"}
 
 
-def test_normalize_structured_content_is_preserved_in_metadata() -> None:
+def test_normalize_structured_content_is_preserved_in_output() -> None:
     # praxis protocol 删除了 structured_content 字段;结构化值进 metadata,
     # 与 mcp_server/mcp_tool 同仓(旧 NormalizedToolOutput.structured_content 的落点)。
     result = _normalize(
@@ -528,30 +527,38 @@ def test_normalize_structured_content_is_preserved_in_metadata() -> None:
             "structuredContent": {"count": 2, "items": ["a", "b"]},
         }
     )
-    assert thaw_json(result.metadata["structured_content"]) == {"count": 2, "items": ["a", "b"]}
+    assert thaw_json(result.output["structured"]) == {"count": 2, "items": ["a", "b"]}
 
 
 def test_normalize_is_error_maps_to_mcp_tool_error() -> None:
     result = _normalize({"content": [{"type": "text", "text": "boom\n"}], "isError": True})
     assert result.status is ResultStatus.ERROR
-    assert result.is_error is True
-    assert result.error_code == "mcp_tool_error"
-    assert result.error_message == "boom\n"
-    assert result.metadata == {"mcp_server": "Srv", "mcp_tool": "do-it"}
+    assert (result.error is not None) is True
+    assert result.error.code == "mcp_tool_error"
+    assert result.error.message == "boom\n"
+    assert result.evidence == {"mcp_server": "Srv", "mcp_tool": "do-it"}
 
 
 def test_normalize_is_error_without_text_uses_fallback_message() -> None:
     result = _normalize({"content": [], "isError": True})
-    assert result.error_code == "mcp_tool_error"
-    assert result.error_message == "MCP tool reported an error"
+    assert result.error.code == "mcp_tool_error"
+    assert result.error.message == "MCP tool reported an error"
 
 
-def test_normalize_legacy_fallback_text_images_resources() -> None:
-    result = _normalize({"text": "legacy", "images": ["aW1n"], "resources": ["file:///r"]})
-    assert [block.type for block in result.content] == ["text", "image", "resource"]
-    assert result.content[0].data["text"] == "legacy"
-    assert result.content[1].data["data"] == "aW1n"
-    assert result.content[2].data["uri"] == "file:///r"
+def test_normalize_mixed_content() -> None:
+    result = _normalize(
+        {
+            "content": [
+                {"type": "text", "text": "legacy"},
+                {"type": "image", "data": "aW1n"},
+                {"type": "resource", "uri": "file:///r"},
+            ]
+        }
+    )
+    assert [block["type"] for block in result.output["content"]] == ["text", "image", "resource"]
+    assert result.output["content"][0]["data"]["text"] == "legacy"
+    assert result.output["content"][1]["data"]["data"] == "aW1n"
+    assert result.output["content"][2]["data"]["uri"] == "file:///r"
 
 
 def test_normalize_real_sdk_call_tool_result() -> None:
@@ -561,8 +568,8 @@ def test_normalize_real_sdk_call_tool_result() -> None:
             structuredContent={"n": 1},
         )
     )
-    assert result.content[0].data["text"] == "sdk"
-    assert result.metadata["structured_content"] == {"n": 1}
+    assert result.output["content"][0]["data"]["text"] == "sdk"
+    assert result.output["structured"] == {"n": 1}
 
 
 # ---------------------------------------------------------------------------
@@ -579,13 +586,13 @@ def test_config_sha_drift_is_refused_before_the_call(store: Store, workspace: Pa
     )
     holder["sha"] = "sha-after"
 
-    result = asyncio.run(execute(ToolCall("c1", tool.definition.name, {}), _ctx(store, workspace, tool)))
+    result = asyncio.run(dispatch(ToolCall("c1", tool.definition.name, {}), _ctx(store, workspace, tool)))
 
     assert result.status is ResultStatus.ERROR
-    assert result.error_code == "mcp_config_changed"
+    assert result.error.code == "mcp_config_changed"
     # 常量文案固定且不回显任何 sha 值(运维只看到"重连"指示)。
-    assert result.error_message == "config changed; reconnect"
-    assert holder["sha"] not in result.error_message
+    assert result.error.message == "config changed; reconnect"
+    assert holder["sha"] not in result.error.message
     assert session.calls == []
 
 
@@ -597,11 +604,11 @@ def test_sdk_exception_group_failure_is_bounded_and_call_scoped(store: Store, wo
     connection = _connection(tools=(_mcp_tool("echo"),), session=_FakeSession(error=error))
     (tool,) = mcp_tools_for_connection(connection, _stdio_config(), config_sha_provider=lambda: "sha-a")
 
-    result = asyncio.run(execute(ToolCall("c1", tool.definition.name, {}), _ctx(store, workspace, tool)))
+    result = asyncio.run(dispatch(ToolCall("c1", tool.definition.name, {}), _ctx(store, workspace, tool)))
 
     assert result.status is ResultStatus.ERROR
-    assert result.error_code == "mcp_call_failed"
-    message = result.error_message or ""
+    assert result.error.code == "mcp_call_failed"
+    message = result.error.message or ""
     assert "transport exploded" in message
     assert "unhandled errors in a TaskGroup" not in message
     assert len(message) <= 512
@@ -638,8 +645,8 @@ def test_mcp_owner_disconnect_releases_an_inflight_tool_call() -> None:
                 drop_transport.set()
                 result = await asyncio.wait_for(call, 3)
             assert call_closed.is_set()
-            assert result.status is ResultStatus.ERROR and result.error_code == "mcp_call_failed"
-            assert result.error_message == "ConnectionError: MCP connection closed"
+            assert result.status is ResultStatus.ERROR and result.error.code == "mcp_call_failed"
+            assert result.error.message == "ConnectionError: MCP connection closed"
 
     asyncio.run(scenario())
 
@@ -652,11 +659,11 @@ def test_malformed_structured_content_maps_to_mcp_call_failed(store: Store, work
     connection = _connection(tools=(_mcp_tool("echo"),), session=session)
     (tool,) = mcp_tools_for_connection(connection, _stdio_config(), config_sha_provider=lambda: "sha-a")
 
-    result = asyncio.run(execute(ToolCall("c1", tool.definition.name, {}), _ctx(store, workspace, tool)))
+    result = asyncio.run(dispatch(ToolCall("c1", tool.definition.name, {}), _ctx(store, workspace, tool)))
 
     assert result.status is ResultStatus.ERROR
-    assert result.error_code == "mcp_call_failed"
-    assert "invalid MCP tool output (TypeError)" in (result.error_message or "")
+    assert result.error.code == "mcp_call_failed"
+    assert "invalid MCP tool output (TypeError)" in (result.error.message or "")
 
 
 def test_deeply_nested_exception_group_is_bounded(store: Store, workspace: Path) -> None:
@@ -668,11 +675,11 @@ def test_deeply_nested_exception_group_is_bounded(store: Store, workspace: Path)
     connection = _connection(tools=(_mcp_tool("echo"),), session=_FakeSession(error=error))
     (tool,) = mcp_tools_for_connection(connection, _stdio_config(), config_sha_provider=lambda: "sha-a")
 
-    result = asyncio.run(execute(ToolCall("c1", tool.definition.name, {}), _ctx(store, workspace, tool)))
+    result = asyncio.run(dispatch(ToolCall("c1", tool.definition.name, {}), _ctx(store, workspace, tool)))
 
     assert result.status is ResultStatus.ERROR
-    assert result.error_code == "mcp_call_failed"
-    assert len(result.error_message or "") <= 512
+    assert result.error.code == "mcp_call_failed"
+    assert len(result.error.message or "") <= 512
 
 
 def test_is_error_result_flows_through_pipeline(store: Store, workspace: Path) -> None:
@@ -682,12 +689,12 @@ def test_is_error_result_flows_through_pipeline(store: Store, workspace: Path) -
     connection = _connection(tools=(_mcp_tool("echo"),), session=session)
     (tool,) = mcp_tools_for_connection(connection, _stdio_config(), config_sha_provider=lambda: "sha-a")
 
-    result = asyncio.run(execute(ToolCall("c1", tool.definition.name, {}), _ctx(store, workspace, tool)))
+    result = asyncio.run(dispatch(ToolCall("c1", tool.definition.name, {}), _ctx(store, workspace, tool)))
 
     assert result.status is ResultStatus.ERROR
-    assert result.error_code == "mcp_tool_error"
-    assert result.metadata["mcp_server"] == "srv"
-    assert result.metadata["mcp_tool"] == "echo"
+    assert result.error.code == "mcp_tool_error"
+    assert result.evidence["mcp_server"] == "srv"
+    assert result.evidence["mcp_tool"] == "echo"
 
 
 def test_oversized_output_is_truncated_at_the_declared_budget(store: Store, workspace: Path) -> None:
@@ -696,10 +703,10 @@ def test_oversized_output_is_truncated_at_the_declared_budget(store: Store, work
     (tool,) = mcp_tools_for_connection(connection, _stdio_config(), config_sha_provider=lambda: "sha-a")
     assert tool.max_model_output_bytes == 1_000_000
 
-    result = asyncio.run(execute(ToolCall("c1", tool.definition.name, {}), _ctx(store, workspace, tool)))
+    result = asyncio.run(dispatch(ToolCall("c1", tool.definition.name, {}), _ctx(store, workspace, tool)))
 
-    assert result.truncated is True
-    assert len(result.text.encode("utf-8")) <= 1_000_000
+    assert result.evidence["output_truncated"] is True
+    assert len(result.output.encode("utf-8")) <= 1_000_000
 
 
 # ---------------------------------------------------------------------------
@@ -749,11 +756,11 @@ def test_same_mcp_tool_is_identical_across_three_entries(store: Store, workspace
     for index, entry in enumerate(("model", "cli", "resume")):
         turn_id = f"turn-{entry}"
         ctx = _ctx(store, workspace, tool, turn_id=turn_id)
-        result = asyncio.run(execute(ToolCall(f"c{index}", tool.definition.name, {}), ctx))
+        result = asyncio.run(dispatch(ToolCall(f"c{index}", tool.definition.name, {}), ctx))
         items = ctx.store.read_turn_items(turn_id)
-        call_payload = _calls(items, ItemKind.TOOL_CALL)[0]
+        call_payload = _calls(items, ItemKind.TOOL_DISPATCH)[0]
         assert call_payload["source"] == "mcp"
-        outcomes.append((result.status, result.text, result.error_code, call_payload["source"]))
+        outcomes.append((result.status, result.output, result.error, call_payload["source"]))
 
     assert outcomes[0] == outcomes[1] == outcomes[2]
     assert len(session.calls) == 3
@@ -773,7 +780,6 @@ def test_praxis_contains_no_integration_mcp_prefix_classification() -> None:
 def test_auxiliary_json_payload_is_bounded() -> None:
     # 形状样本:结构化值必须是 JSON 兼容(与 protocol/freeze_json 同口径)。
     result = _normalize({"content": [], "structuredContent": {"ok": True}})
-    payload = thaw_json(result.metadata)
-    assert isinstance(payload, dict)
-    assert payload["structured_content"] == {"ok": True}
-    assert json.loads(json.dumps(payload))["structured_content"] == {"ok": True}
+    payload = thaw_json(result.output)
+    assert payload == {"ok": True}
+    assert json.loads(json.dumps(payload)) == {"ok": True}

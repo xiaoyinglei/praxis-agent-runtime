@@ -17,7 +17,7 @@ core.sandbox(Task 6/7 落地);本模块只定义跨层传递的不可变形状�
 from __future__ import annotations
 
 import signal
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -27,7 +27,7 @@ from praxis.protocol.policy import ResolvedPolicy, path_access
 if TYPE_CHECKING:
     from praxis.protocol.json import JsonValue
     from praxis.protocol.permission import PermissionContext
-    from praxis.protocol.tools import ResolvedUse
+    from praxis.protocol.tools import ResolvedUse, ToolTarget
 
 _MAX_REFUSAL_REASON_CHARS = 512
 
@@ -93,23 +93,11 @@ class SandboxSpec:
 
 @dataclass(frozen=True, slots=True)
 class ToolExecContext:
-    """工具执行环境上下文:随每次 tool.run 调用传入(双参 ToolRunner)。
+    """Per-dispatch context. Targets are the exact objects authorized by the host.
 
-    阶段 2 Task 1:仅 sandbox 字段(无沙箱即 None,阶段 1 行为不变);
-    后续字段(审批通道、取消令牌等)按需在后续任务扩展,只增不改。
-
-    ``permissions``(R-T11-2):该次调用的权限快照。目录型读取工具(search_text/
-    list_files)在触达**每一个具体文件**时用它做执行侧 deny 过滤:``decide`` 仍
-    是唯一裁决函数,这里只是把已由 ``decide`` 授权的目录级 target 细化为逐条目
-    检查(规则代数复用 ``protocol.policy.path_access``,不是第二套决策入口)。
-    None = 无快照(单测直跑路径),不做逐条目过滤。
-
-    ``active_skill_ids``(T9):本回合**已提交成功**的 ``invoke_skill`` 结果投影
-    出的 skill id 集合(``store.tool_state.read_active_skills_tx``)。它是
-    ``materialize_skill_asset`` 的执行侧事实查询输入——与 ``permissions`` 的
-    目录型过滤同构(D16):``decide`` 仍是唯一裁决入口,这里只回答"该 skill 在
-    本回合是否已被激活"这一事实,不是第二决策入口。默认空集 = 无激活(单测直跑
-    路径/空回合),既有 ``ToolExecContext()`` 构造零改动。
+    Directory tools filter individual entries with the permission snapshot. Writes,
+    process launches and program calls receive their own execution capabilities.
+    These handles are never serialized into a tool definition or result.
     """
 
     sandbox: SandboxSpec | None = None
@@ -120,11 +108,18 @@ class ToolExecContext:
     workspace_write_fd: int | None = None
     resolved_use: ResolvedUse | None = None
     active_skill_fingerprints: Mapping[str, str | None] | None = None
-    dispatch_item_id: str | None = None
+    dispatch_id: str | None = None
+    workspace: Path | None = None
+    timeout_seconds: float | None = None
     turn_id: str | None = None
     workspace_preimages: Mapping[str, tuple[str, int]] | None = None
     process_workspace: Path | None = None
     process_checkpoint_id: str | None = None
     write_intent: Mapping[str, JsonValue] | None = None
     begin_write: Callable[[], None] | None = None
+    program_call: Callable[[str, Mapping[str, JsonValue]], Awaitable[Mapping[str, JsonValue]]] | None = None
     record_staged: Callable[[tuple[int, ...]], None] | None = None
+
+    @property
+    def targets(self) -> tuple[ToolTarget, ...]:
+        return self.resolved_use.targets if self.resolved_use is not None else ()

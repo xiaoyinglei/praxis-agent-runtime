@@ -347,7 +347,8 @@ class Publication:
             items = read_thread_items_tx(conn, thread_id, kinds=(ItemKind.PUBLICATION_QUEUED,))
             for item in reversed(items):
                 if (
-                    item.payload.get("workspace") == workspace and item.payload.get("dispatch_item_id") == dispatch_id
+                    item.payload.get("workspace") == workspace
+                    and item.payload.get("dispatch_id") == dispatch_id
                     and item.payload.get("kind") == kind
                 ):
                     return {**item.payload, "state": "queued"}
@@ -395,10 +396,23 @@ class Publication:
                     kind=current.request.kind, text="", now=now, expires_at=current.expires_at,
                 )
             if approval is not None:
-                append_items_tx(conn, current.thread_id, approval[0], [ItemEntry(ItemKind.PUBLICATION_QUEUED, {
-                    "workspace": workspace, "kind": current.request.kind, "dispatch_item_id": approval[1],
-                    "operation_id": current.operation_id, "preview_id": current.preview_id,
-                })])
+                append_items_tx(
+                    conn,
+                    current.thread_id,
+                    approval[0],
+                    [
+                        ItemEntry(
+                            ItemKind.PUBLICATION_QUEUED,
+                            {
+                                "workspace": workspace,
+                                "kind": current.request.kind,
+                                "dispatch_id": approval[1],
+                                "operation_id": current.operation_id,
+                                "preview_id": current.preview_id,
+                            },
+                        )
+                    ],
+                )
             return self._view(current, "queued")
 
         return self._store.transact(commit)
@@ -434,38 +448,50 @@ class Publication:
             raise ChannelForbiddenError()
         self._check_turn_audience(conn, intent.workspace, intent.thread_id, turn_id, intent.request)
         items = read_turn_items_tx(conn, turn_id)
-        call = next((item for item in items if item.item_id == dispatch_id and item.kind == ItemKind.TOOL_CALL), None)
+        call = next(
+            (item for item in items if item.item_id == dispatch_id and item.kind == ItemKind.TOOL_DISPATCH), None
+        )
         if (
-            call is None or call.payload.get("source") != ToolSource.BUILTIN
-            or call.payload.get("tool_name") != expected_tool
+            call is None
+            or call.payload.get("source") != ToolSource.BUILTIN
+            or call.payload.get("name") != expected_tool
         ):
             raise ChannelForbiddenError()
         arguments = {"preview_id": intent.preview_id}
-        window = call.payload.get("window_seq")
-        if type(window) is not int or call.payload.get("arguments") != arguments:
+        window = call.payload.get("declaration_seq")
+        if type(window) is not int or call.payload.get("input") != arguments:
             raise ChannelForbiddenError()
-        if call.payload.get("args_digest") != args_digest(arguments):
+        if call.payload.get("input_hash") != args_digest(arguments):
             raise ChannelForbiddenError()
 
         def matches(item: Item) -> bool:
             return window < item.seq < call.seq and all(
-                item.payload.get(key) == call.payload.get(key) for key in ("call_id", "window_seq")
+                item.payload.get(key) == call.payload.get(key) for key in ("call_id", "declaration_seq")
             )
 
         request = next((
             item for item in reversed(items) if item.kind == ItemKind.APPROVAL_REQUEST and matches(item)
         ), None)
-        if request is None or any(request.payload.get(key) != call.payload.get(key) for key in (
-            "tool_name", "arguments", "args_digest", "targets", "effects",
-        )):
+        if request is None or any(
+            request.payload.get(key) != call.payload.get(key)
+            for key in (
+                "name",
+                "input",
+                "input_hash",
+                "targets",
+                "effects",
+            )
+        ):
             raise ChannelForbiddenError()
         decision = next((
             item for item in reversed(items) if item.kind == ItemKind.APPROVAL_DECISION
             and matches(item) and item.payload.get("request_seq") == request.seq
         ), None)
         if (
-            decision is None or decision.seq <= request.seq or decision.payload.get("verdict") != "allow"
-            or any(decision.payload.get(key) != request.payload.get(key) for key in ("args_digest", "policy_revision"))
+            decision is None
+            or decision.seq <= request.seq
+            or decision.payload.get("decision") != "allow"
+            or any(decision.payload.get(key) != request.payload.get(key) for key in ("input_hash", "policy_revision"))
         ):
             raise ChannelForbiddenError()
         consumed = next((

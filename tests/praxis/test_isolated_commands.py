@@ -32,13 +32,17 @@ def _start_background_candidate(parent: Path, candidate: Path, sandbox: SandboxS
     sessions = CommandSessions(parent, jobs_dir=parent.parent / "jobs")
     tool = create_bash_tool(parent, sessions=sessions, isolated=True)
     context = ToolExecContext(
-        sandbox=sandbox, resolved_use=tool.resolve_use(_PARTIAL_COMMAND), process_workspace=candidate,
-        process_checkpoint_id="b" * 40, dispatch_item_id="e" * 32, handoff_sandbox=lambda: None,
+        sandbox=sandbox,
+        resolved_use=tool.resolve_use(_PARTIAL_COMMAND),
+        process_workspace=candidate,
+        process_checkpoint_id="b" * 40,
+        dispatch_id="e" * 32,
+        handoff_sandbox=lambda: None,
     )
     result = asyncio.run(tool.run(_PARTIAL_COMMAND, context))
-    assert result.status is ResultStatus.OK and result.metadata["state"] == "running", result
+    assert result.status is ResultStatus.OK and result.evidence["state"] == "running", result
     temporary = receipt.with_suffix(".tmp")
-    temporary.write_text(str(result.metadata["session_id"]), encoding="utf-8")
+    temporary.write_text(str(result.evidence["session_id"]), encoding="utf-8")
     temporary.rename(receipt)
     while True:
         time.sleep(1)
@@ -99,22 +103,26 @@ def test_isolated_commands_retain_only_the_candidate_after_a_real_sandbox_run(
     (candidate / "pkg" / "build.py").write_text(code, encoding="utf-8")
     handed_off: list[bool] = []
     context = ToolExecContext(
-        sandbox=sandbox, resolved_use=use, process_workspace=candidate, process_checkpoint_id="a" * 40,
-        dispatch_item_id="d" * 32, handoff_sandbox=lambda: handed_off.append(True),
+        sandbox=sandbox,
+        resolved_use=use,
+        process_workspace=candidate,
+        process_checkpoint_id="a" * 40,
+        dispatch_id="d" * 32,
+        handoff_sandbox=lambda: handed_off.append(True),
     )
 
     async def run() -> None:
         result = await tool.run(arguments, context)
         assert result.status is ResultStatus.OK, result
-        session_id = result.metadata["session_id"]
+        session_id = result.evidence["session_id"]
         assert isinstance(session_id, str)
         reopened = CommandSessions(parent, jobs_dir=tmp_path / "jobs")
         try:
             if kind == "bash_background":
-                assert result.metadata["state"] == "running"
+                assert result.evidence["state"] == "running"
                 assert reopened.retained_workspace(session_id) is None
             else:
-                assert result.metadata["exit_code"] == 0
+                assert result.evidence["exit_code"] == 0
             view = await reopened.wait(session_id, 5)
             assert view.status == "completed" and view.exit_code == 0
             assert reopened.retained_workspace(session_id) == candidate

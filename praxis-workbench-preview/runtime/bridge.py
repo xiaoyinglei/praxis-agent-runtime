@@ -164,8 +164,8 @@ def wire_item(item, redact, *, workspace=None):
         payload.pop("reasoning_content", None)
         payload["has_text"] = bool(payload.get("content"))
         payload["tool_call_count"] = len(payload.get("tool_calls") or ())
-    if workspace and item.kind == "approval_request" and payload.get("tool_name") == "verify_changes":
-        name = payload.get("arguments", {}).get("check")
+    if workspace and item.kind == "approval_request" and payload.get("name") == "verify_changes":
+        name = payload.get("input", {}).get("check")
         try:
             command, _, revision = verification_check(workspace, name)
         except DeliveryUnavailableError:
@@ -418,7 +418,7 @@ class Bridge:
                 if turn.binding.get("operator_tool") == "verify_changes":
                     command = next((item for item in facts if item.kind == "operator_request"), None)
                     declared = command.payload.get("tool_calls", ()) if command else ()
-                    args = declared[0].get("arguments", {}) if declared else {}
+                    args = declared[0].get("input", {}) if declared else {}
                     source = args.get("source_turn_id")
                     if checkpoint := args.get("checkpoint_id"):
                         source = next((
@@ -438,7 +438,7 @@ class Bridge:
                 plan = latest_plan(facts)
                 for item in facts:
                     if item.kind in {
-                        "tool_call",
+                        "tool_dispatch",
                         "tool_result",
                         "model_attempt",
                         "model_response",
@@ -479,7 +479,7 @@ class Bridge:
                     if item.kind != "operator_request" or item.turn_id is None:
                         continue
                     calls = item.payload.get("tool_calls", ())
-                    args = calls[0].get("arguments", {}) if calls else {}
+                    args = calls[0].get("input", {}) if calls else {}
                     if args.get("checkpoint_id") != snapshot.checkpoint_id:
                         continue
                     result = operator_tool_result(session.store.read_turn_items(item.turn_id), "verify_changes")
@@ -1036,9 +1036,9 @@ class Bridge:
                 item = items[0] if items and items[0].seq == seq and items[0].kind == "tool_result" else None
                 if item is None:
                     raise ValueError("证据条目不存在。")
-                metadata = item.payload.get("metadata") or {}
+                metadata = item.payload.get("evidence") or {}
                 digest = metadata.get("artifact_digest")
-                if item.payload.get("tool_name") == "verify_changes":
+                if item.payload.get("name") == "verify_changes":
                     digest = metadata.get("log_digest")
                 if not isinstance(digest, str):
                     raise ValueError("这条证据没有独立工件。")

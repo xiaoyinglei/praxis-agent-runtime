@@ -1,54 +1,12 @@
-"""``mcp_servers.yaml`` 的唯一加载、校验与信任门入口(3B 笔记 §2.1;Q1)。
+"""Trusted host configuration for MCP discovery and connection.
 
-**来源序**:显式 ``path`` > ``PRAXIS_MCP_CONFIG`` > 旧版 ``AGENT_MCP_CONFIG`` >
-``host_config_dir()/mcp_servers.yaml``。旧 ``resolve_product_mcp_config`` 的
-个人配置 → workspace ``configs/`` → 产品内置链在本阶段坍缩为宿主配置目录:
-workspace 与产品目录都不是 Praxis 的授权来源,因此 ``trust_workspace`` 与
-"外部白名单"开关一并删除。显式参数/环境变量指向的文件缺失 ⇒ 带路径的
-``ValueError``(裁决 R-T3-c 先例:拼写错误不得被静默吞掉);只有隐式默认
-``host_config_dir()/mcp_servers.yaml`` 缺失才返回 ``()``。
+An explicit path or host environment override must exist. Otherwise read the
+host default, which may be absent. The configuration and its parent must be
+owned by this user, protected from other writers and outside the workspace.
 
-**信任门**(旧 ``decide_mcp_config_trust`` 的个人配置卫生标准,与 T3 hooks
-一致):文件与其父目录都属当前 uid、非 group/world 可写;配置必须位于
-workspace 之外。来源分类只剩 ``user``(在 ``host_config_dir()`` 之内)与
-``external``(显式参数/``PRAXIS_MCP_CONFIG`` 指向的其它宿主文件);两者
-要求同样的卫生。``config_sha256`` 是配置字节漂移的唯一实现(T16/T17 复用)。
-
-**默认值/校验语义**逐条对齐旧 ``_load_enabled_servers``(``runtime/mcp.py:
-702-814``):``enabled`` 默认 False(disabled 条目在字段校验前跳过,与旧一致;
-``include_disabled=True`` 供 CLI list/show,此时所有条目逐条完整校验)、
-transport 默认 stdio、``tools_allowlist``/``allow_all_tools`` 至少其一、
-``startup_timeout_seconds`` 默认 20.0 且正有限、HTTP ``read_only`` 默认
-True、HTTP URL 仅 https 且无凭证/query/fragment(``validate_public_url``
-已把端口限制在 80/443,与旧 ``validate_http_mcp_url`` 的 ``validate_public_url``
-腿完全一致——不存在 8443 分歧)。``${VAR}`` 在加载期用 ``os.environ`` 展开
-(stdio ``env`` 与 HTTP ``headers`` 值),缺失即抛且**只点名变量**;展开值
-只进内存,任何错误消息都不得包含展开值。
-
-**有意差异**:
-- (R-PF-4)stdio ``cwd`` 必须落在 workspace 之内(相对路径按 workspace
-  解析,不再相对配置文件目录):沙箱编译只授权 workspace+scratch。
-- OAuth 配置仅用于 HTTP，端点和附加授权域由受信宿主配置指定。
-- HTTP ``headers`` 值也支持 ``${VAR}`` 展开(加载期一次性),使密钥不必
-  写进 YAML;展开值绝不进入消息,且 ``env``/``headers`` 字段 ``repr=False``
-  (展开后的秘密不可被 repr 带出)。``${VAR}`` 与旧实现一样**没有转义形态**
-  (在 ``$`` 前加反斜杠仍会被展开;要写字面量就不要使用该形状)。
-- URL 存储形态取旧实现同源:``str(httpx.URL(...))``(host 小写/IDNA、
-  IPv6 保留方括号、非 ASCII path 百分号编码、省略 443);``validate_public_url``
-  仍只承担拒绝语义。T18 的 endpoint 逐字相等守卫因此与请求侧同源。
-- (M3)server 名必须能规范化为非空串(全 unicode/全标点 ⇒ 加载期可诊断
-  拒绝);这是相对旧实现"到运行期才拼出 ``mcp____*`` 垃圾"的有意收紧。
-  T18 修复轮再加一条:**归一化后同名**(``a-b`` vs ``a_b``)也在加载期拒绝
-  并点名两个原始名——它们共享同一凭据 service 与工具前缀,不能共存。
-- **stdio 工具的 effects 有意差异(T17)**:``StdioServerConfig`` 的工具
-  声明**空** ``static_effects``(不声明 NETWORK;只有 HTTP server 的工具
-  带 NETWORK)。stdio server 进程的网络能力已由 T19 编译的沙箱 profile
-  决定,与 bash 同一 D9 面;因此默认策略下 stdio 调用可经 ``policy-grant``
-  自动放行,直到 tool-name 规则/hook 收紧。这是 controller 钉死的值,
-  T21 对照表保留该 parity 行(旧实现对所有 transport 都声明 NETWORK)。
-- ``StdioServerConfig``/``HttpServerConfig`` 字段逐一对齐旧两型,唯末位
-  新增 ``enabled``(默认 True):默认加载仍只返回 enabled 条目,CLI 需要
-  disabled 的可见状态时经 ``include_disabled=True`` 取完整记录。
+Preview and connection share server identity checks. Only the full loader
+resolves environment references, validates target URLs and constructs command
+or HTTP settings. Never include expanded credentials in repr or diagnostics.
 """
 
 from __future__ import annotations
@@ -58,7 +16,7 @@ import math
 import os
 import re
 import stat
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
@@ -69,12 +27,12 @@ import yaml
 from praxis.adapters.mcp.names import normalize_mcp_name
 from praxis.adapters.web.urls import PublicWebError, validate_public_url
 from praxis.protocol.floor import host_config_dir
+from praxis.protocol.tool_preview import McpServerPreview
 
 _ENV_VAR = "PRAXIS_MCP_CONFIG"
 _LEGACY_ENV_VAR = "AGENT_MCP_CONFIG"
 _DEFAULT_FILENAME = "mcp_servers.yaml"
-# 修复轮 #4:结构性上界——server 名与 HTTP URL 是诊断/消息的插值来源,
-# 加载期就拒绝超长值,避免无界字符串进入任何 readout。
+# Names and URLs appear in bounded status messages.
 _MAX_NAME_CHARS = 256
 _MAX_URL_CHARS = 4096
 _ENV_REFERENCE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
@@ -99,7 +57,7 @@ _TOKEN_ENV_ERROR = "bearer_token_env_var must name an environment variable"
 
 @dataclass(frozen=True, slots=True)
 class StdioServerConfig:
-    """一个 stdio MCP server 的已校验配置(旧 ``_StdioServerConfig`` 等价物)。"""
+    """Validated command and environment for a sandboxed stdio server."""
 
     name: str
     command: str
@@ -110,8 +68,7 @@ class StdioServerConfig:
     tools_allowlist: frozenset[str]
     allow_all_tools: bool
     startup_timeout_seconds: float
-    # 解析层默认 enabled=False(旧语义);直接构造(测试/T16-T18)默认 True。
-    # 经 load_mcp_configs 的条目永远携带显式状态。
+    # Entries parsed from YAML always pass their explicit state (default disabled).
     enabled: bool = True
 
 
@@ -129,8 +86,7 @@ class HttpServerConfig:
     tools_allowlist: frozenset[str]
     allow_all_tools: bool
     startup_timeout_seconds: float
-    # 解析层默认 enabled=False(旧语义);直接构造(测试/T17/T18)默认 True。
-    # 经 load_mcp_configs 的条目永远携带显式状态。
+    # Entries parsed from YAML always pass their explicit state (default disabled).
     enabled: bool = True
     oauth: bool = False
     oauth_allowed_domains: tuple[str, ...] = ()
@@ -168,12 +124,7 @@ def decide_mcp_config_trust(
     *,
     workspace: Path,
 ) -> McpConfigTrustDecision:
-    """在加载任何配置字节之前授权确切路径与卫生。
-
-    旧 ``decide_mcp_config_trust`` 的来源分类是 product/workspace/external/user;
-    本阶段只保留 user/external(见模块 docstring),且不再有 ``trust_workspace``
-    开关——workspace 内的配置文件一律拒绝。
-    """
+    """Verify path, ownership and permissions before trusting the file contents."""
     root = _normalize_workspace(workspace)
     expanded = Path(config_path).expanduser()
     if not expanded.is_absolute():
@@ -243,29 +194,16 @@ def load_mcp_configs(
     *,
     include_disabled: bool = False,
 ) -> tuple[McpServerConfig, ...]:
-    """加载、校验并返回 MCP server 配置。
+    """Resolve server settings for execution, optionally including disabled entries.
 
-    Parameters:
-        workspace: 真实工作区(realpath 规范化)。配置与 stdio ``cwd`` 都必须
-            落在其之外/之内(见模块 docstring);绝不用进程 cwd 代替。
-        path: 显式配置路径(优先于 ``PRAXIS_MCP_CONFIG``)。
-        include_disabled: ``False``(默认)逐字保留旧语义——disabled 条目在
-            字段校验前跳过,只返回 enabled 配置;``True`` 时所有条目完整校验
-            并保留 ``enabled`` 状态(CLI list/show 用)。
-
-    Missing-file semantics:
-        显式 ``path``/``PRAXIS_MCP_CONFIG`` 指向不存在的文件 ⇒ 带路径
-        ``ValueError``;只有隐式默认 ``host_config_dir()/mcp_servers.yaml``
-        缺失才返回 ``()``。
-
-    Raises:
-        ValueError: 路径/缺失/信任门/YAML 形状/条目校验任一失败。
+    By default disabled entries are skipped before validating their fields.
+    Administration commands may request full validation of every entry.
     """
     root = _normalize_workspace(workspace)
     source = resolve_mcp_config_path(root, path)
     if source is None:
         return ()
-    return _parse_servers(_read_payload(source), source, root, include_disabled)
+    return _parse_servers(_read_payload(source), root, include_disabled)
 
 
 def _normalize_workspace(workspace: Path) -> Path:
@@ -334,21 +272,16 @@ def _read_payload(source: Path) -> object:
     return payload or {}
 
 
-def _parse_servers(
-    payload: object,
-    source: Path,
-    workspace: Path,
-    include_disabled: bool,
-) -> tuple[McpServerConfig, ...]:
+def _server_entries(
+    payload: object, *, include_disabled: bool,
+) -> Iterator[tuple[Mapping[object, object], str, str, bool]]:
+    """Validate identities before reading any server's credential-bearing fields."""
     if not isinstance(payload, Mapping):
         raise ValueError(_SHAPE_ERROR)
     raw_servers = payload.get("servers", ())
     if not isinstance(raw_servers, list):
         raise ValueError(_SERVERS_ERROR)
-
-    configs: list[McpServerConfig] = []
-    names: set[str] = set()
-    normalized_names: dict[str, str] = {}
+    names: dict[str, str] = {}
     for raw in raw_servers:
         if not isinstance(raw, Mapping):
             raise ValueError(_ENTRY_ERROR)
@@ -357,33 +290,43 @@ def _parse_servers(
             continue
         name = _required_text(raw, "name")
         if len(name) > _MAX_NAME_CHARS:
-            raise ValueError(
-                f"MCP server name exceeds {_MAX_NAME_CHARS} characters; shorten it"
-            )
+            raise ValueError(f"MCP server name exceeds {_MAX_NAME_CHARS} characters; shorten it")
+        if not name.isprintable():
+            raise ValueError("invalid MCP server name")
         normalized = normalize_mcp_name(name)
         if not normalized:
-            # M3:边界拒绝,不让运行期拼出空名字的通配/工具名。
-            raise ValueError(
-                f"MCP server name must normalize to a non-empty value: {_bounded(name)}"
-            )
-        if name in names:
+            raise ValueError(f"MCP server name must normalize to a non-empty value: {_bounded(name)}")
+        # The credential store and tool prefix both use the normalized name.
+        previous = names.get(normalized)
+        if previous == name:
             raise ValueError(f"duplicate MCP server: {_bounded(name)}")
-        # M3(T18 修复轮):归一化后同名 ⇒ 同一凭据 service/工具前缀,必须在
-        # 加载期拒绝并点名两个原始名字(旧 mcp_admin 的 normalized==name 意图)。
-        colliding = normalized_names.get(normalized)
-        if colliding is not None:
+        if previous is not None:
             raise ValueError(
                 "MCP server names collide after normalization: "
-                f"{_bounded(colliding)!r} and {_bounded(name)!r} both normalize to "
+                f"{_bounded(previous)!r} and {_bounded(name)!r} both normalize to "
                 f"{_bounded(normalized)!r}"
             )
-        names.add(name)
-        normalized_names[normalized] = name
-        transport = str(raw.get("transport", "stdio"))
-        if transport not in {"stdio", "http"}:
-            raise ValueError(
-                f"unsupported MCP transport for {_bounded(name)}: {_bounded(transport)}"
-            )
+        names[normalized] = name
+        transport = raw.get("transport", "stdio")
+        if not isinstance(transport, str) or transport not in {"stdio", "http"}:
+            raise ValueError(f"unsupported MCP transport for {_bounded(name)}")
+        yield raw, name, transport, enabled
+
+
+def preview_mcp_servers(workspace: Path) -> tuple[McpServerPreview, ...]:
+    """Read only names and state from trusted configuration. Never resolve credentials."""
+    path = resolve_mcp_config_path(workspace)
+    if path is None:
+        return ()
+    return tuple(
+        McpServerPreview(name, transport, "not_probed" if enabled else "disabled")
+        for _, name, transport, enabled in _server_entries(_read_payload(path), include_disabled=True)
+    )
+
+
+def _parse_servers(payload: object, workspace: Path, include_disabled: bool) -> tuple[McpServerConfig, ...]:
+    configs: list[McpServerConfig] = []
+    for raw, name, transport, enabled in _server_entries(payload, include_disabled=include_disabled):
         allowlist = frozenset(
             _string_sequence(raw.get("tools_allowlist", ()), field="tools_allowlist")
         )

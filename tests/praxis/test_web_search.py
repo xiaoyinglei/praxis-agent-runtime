@@ -45,14 +45,14 @@ from praxis.adapters.web.search import (
     SearchProviderConfig,
     create_web_search_tools,
     load_web_search_config,
-    run_web_search,
 )
 from praxis.composition import make_web_authorizer
 from praxis.core.events import EventBus
-from praxis.core.pipeline import ExecCtx, execute
+from praxis.core.pipeline import ExecCtx
 from praxis.interfaces.cli import app as cli_app
 from praxis.interfaces.cli import web_cli
 from praxis.protocol.items import ItemKind
+from praxis.protocol.messages import ToolCall
 from praxis.protocol.permission import PermissionContext
 from praxis.protocol.policy import NetworkPolicy, PermissionPolicy, ToolRule
 from praxis.protocol.sandbox import ToolExecContext
@@ -61,7 +61,6 @@ from praxis.protocol.tools import (
     InterruptBehavior,
     ResultStatus,
     Tool,
-    ToolCall,
     ToolEffect,
     ToolSource,
     ToolValidationError,
@@ -76,6 +75,7 @@ from tests.praxis.test_web_urls_dns import (
     make_client,
     response_chunks,
 )
+from tests.praxis.tool_facts import dispatch
 
 KEY = "sk-WEBSECRET"
 QUERY = "praxis web search"
@@ -257,13 +257,13 @@ def test_config_is_live_not_snapshotted(tmp_path: Path) -> None:
     first = tool.resolve_use({"query": QUERY})
     assert [target.value for target in first.targets] == [SEARCH_ENDPOINTS["brave"]]
     # run 现读:重写文件前的调用命中 brave(GET)。
-    assert run_tool(tool).metadata["provider"] == "brave"
+    assert run_tool(tool).evidence["provider"] == "brave"
 
     write_config(path, provider="deepseek", api_key_env="DEEPSEEK_SEARCH_KEY")
     second = tool.resolve_use({"query": QUERY})
     assert [target.value for target in second.targets] == [SEARCH_ENDPOINTS["deepseek"]]
     # 同一次调用后的下一次 run 立刻看到新 provider(POST)。
-    assert run_tool(tool).metadata["provider"] == "deepseek"
+    assert run_tool(tool).evidence["provider"] == "deepseek"
     assert request_parts(_backend.issued[0])[0] == "GET"
     assert request_parts(_backend.issued[1])[0] == "POST"
     assert len(resolver.calls) == 2
@@ -287,11 +287,11 @@ def test_credential_binding_is_atomic_with_live_config(tmp_path: Path) -> None:
         credential_provider=credential_provider,
     )
     first = run_tool(tool)
-    assert first.metadata["provider"] == "brave"
+    assert first.evidence["provider"] == "brave"
     assert request_parts(backend.issued[0])[2]["x-subscription-token"] == "key-brave"
 
     second = run_tool(tool)
-    assert second.metadata["provider"] == "deepseek"
+    assert second.evidence["provider"] == "deepseek"
     assert request_parts(backend.issued[1])[2]["authorization"] == "Bearer key-deepseek"
     assert seen == [
         ("brave", "BRAVE_SEARCH_KEY"),
@@ -373,8 +373,8 @@ def test_schema_accepts_in_range(arguments: dict[str, Any]) -> None:
 def test_integral_float_max_results_is_coerced() -> None:
     tool, _, _ = make_tool([json_stream(_PAYLOADS["deepseek"])])
     result = run_tool(tool, {"max_results": 2.0})
-    assert result.is_error is False
-    assert result.metadata["result_count"] == 2
+    assert (result.error is not None) is False
+    assert result.evidence["result_count"] == 2
 
 
 def test_cancellation_propagates_from_await_point() -> None:
@@ -448,12 +448,12 @@ def test_deepseek_request_shape_and_normalization() -> None:
     resolver = FakeResolver([PUBLIC_IP])
     tool, backend, _ = make_tool([json_stream(_PAYLOADS["deepseek"])], config=DEEPSEEK, resolver=resolver)
     result = run_tool(tool, {"max_results": 3})
-    assert result.is_error is False
-    assert result.text.splitlines() == [
+    assert (result.error is not None) is False
+    assert result.output["text"].splitlines() == [
         "1. Deep Title — deep snippet (https://example.com/deep)",
         "2. Deep Two — second (https://example.com/two)",
     ]
-    assert result.metadata == {"provider": "deepseek", "result_count": 2, "truncated": False}
+    assert result.evidence == {"provider": "deepseek", "result_count": 2, "truncated": False}
     assert resolver.calls == [("api.deepseek.com", 443)]
 
     stream = backend.issued[0]
@@ -469,9 +469,9 @@ def test_tavily_request_shape_and_normalization() -> None:
     resolver = FakeResolver([PUBLIC_IP])
     tool, backend, _ = make_tool([json_stream(_PAYLOADS["tavily"])], config=TAVILY, resolver=resolver)
     result = run_tool(tool, {"max_results": 4})
-    assert result.is_error is False
-    assert result.text == "1. Tavily Title — tavily snippet (https://example.com/tavily)"
-    assert result.metadata["provider"] == "tavily"
+    assert (result.error is not None) is False
+    assert result.output["text"] == "1. Tavily Title — tavily snippet (https://example.com/tavily)"
+    assert result.evidence["provider"] == "tavily"
     assert resolver.calls == [("api.tavily.com", 443)]
 
     method, target, headers, body = request_parts(backend.issued[0])
@@ -493,9 +493,9 @@ def test_brave_request_shape_and_normalization() -> None:
     resolver = FakeResolver([PUBLIC_IP])
     tool, backend, _ = make_tool([json_stream(_PAYLOADS["brave"])], config=BRAVE, resolver=resolver)
     result = run_tool(tool, {"max_results": 5})
-    assert result.is_error is False
-    assert result.text == "1. Brave Title — brave snippet (https://example.com/brave)"
-    assert result.metadata["provider"] == "brave"
+    assert (result.error is not None) is False
+    assert result.output["text"] == "1. Brave Title — brave snippet (https://example.com/brave)"
+    assert result.evidence["provider"] == "brave"
     assert resolver.calls == [("api.search.brave.com", 443)]
 
     method, target, headers, body = request_parts(backend.issued[0])
@@ -520,7 +520,7 @@ def test_search_rejects_redirects_without_second_hop(config: SearchProviderConfi
     )
     tool, backend, resolver = make_tool([stream], config=config)
     result = run_tool(tool)
-    assert result.error_code == "web_search_failed:invalid_redirect"
+    assert result.error.code == "web_search_failed:invalid_redirect"
     assert len(backend.connects) == 1
     assert len(resolver.calls) == 1
 
@@ -528,9 +528,9 @@ def test_search_rejects_redirects_without_second_hop(config: SearchProviderConfi
 def test_max_results_caps_and_reports_truncated() -> None:
     tool, _, _ = make_tool([json_stream(_PAYLOADS["deepseek"])])
     capped = run_tool(tool, {"max_results": 1})
-    assert capped.metadata["result_count"] == 1
-    assert capped.metadata["truncated"] is True
-    assert len(capped.text.splitlines()) == 1
+    assert capped.evidence["result_count"] == 1
+    assert capped.evidence["truncated"] is True
+    assert len(capped.output["text"].splitlines()) == 1
 
 
 def test_result_text_fields_stay_one_line() -> None:
@@ -545,9 +545,7 @@ def test_result_text_fields_stay_one_line() -> None:
     }
     tool, _, _ = make_tool([json_stream(payload)])
     result = run_tool(tool)
-    assert result.text.splitlines() == [
-        "1. Line one 2. Forged line — snip more (https://example.com/lines)"
-    ]
+    assert result.output["text"].splitlines() == ["1. Line one 2. Forged line — snip more (https://example.com/lines)"]
 
 
 def test_private_result_urls_are_skipped_not_fatal() -> None:
@@ -559,10 +557,8 @@ def test_private_result_urls_are_skipped_not_fatal() -> None:
     }
     tool, _, _ = make_tool([json_stream(payload)])
     result = run_tool(tool)
-    assert result.is_error is False
-    assert [line for line in result.text.splitlines()] == [
-        "1. Public — yes (https://example.com/ok)"
-    ]
+    assert (result.error is not None) is False
+    assert [line for line in result.output["text"].splitlines()] == ["1. Public — yes (https://example.com/ok)"]
 
 
 # ---------------------------------------------------------------------------
@@ -574,18 +570,16 @@ def test_unconfigured_is_actionable() -> None:
     tool, backend, _ = make_tool([], config=None)
     result = run_tool(tool)
     assert result.status is ResultStatus.ERROR
-    assert result.error_code == "web_search_unconfigured"
-    assert "praxis web login" in (result.error_message or "")
+    assert result.error.code == "web_search_unconfigured"
+    assert "praxis web login" in (result.error.message or "")
     assert backend.connects == []
 
 
 def test_missing_credential_is_unconfigured_login_hint() -> None:
     tool, backend, _ = make_tool([], key=None)
     result = run_tool(tool)
-    assert result.error_code == "web_search_unconfigured"
-    assert "praxis web login deepseek --key-env DEEPSEEK_SEARCH_KEY" in (
-        result.error_message or ""
-    )
+    assert result.error.code == "web_search_unconfigured"
+    assert "praxis web login deepseek --key-env DEEPSEEK_SEARCH_KEY" in (result.error.message or "")
     assert backend.connects == []
 
 
@@ -595,8 +589,8 @@ def test_malformed_config_in_run_is_unconfigured_not_invalid_input(tmp_path: Pat
     tool, _, _ = make_tool([], config_provider=lambda: load_web_search_config(path))
     assert tool.resolve_use({"query": QUERY}).targets == ()
     result = run_tool(tool)
-    assert result.error_code == "web_search_unconfigured"
-    assert str(path) in (result.error_message or "")
+    assert result.error.code == "web_search_unconfigured"
+    assert str(path) in (result.error.message or "")
 
 
 @pytest.mark.parametrize("status", ["401 Unauthorized", "403 Forbidden"])
@@ -608,29 +602,29 @@ def test_rejected_credential_is_bounded_without_body_echo(status: str) -> None:
     tool, _, _ = make_tool([stream])
     result = run_tool(tool)
     assert result.status is ResultStatus.ERROR
-    assert result.error_code == "web_search_failed:unauthorized"
-    outputs = [result.text, result.error_message or "", str(dict(result.metadata))]
+    assert result.error.code == "web_search_failed:unauthorized"
+    outputs = [str(result.public("c").to_dict()), str(dict(result.evidence))]
     for output in outputs:
         assert KEY not in output
         assert "secret-body-marker" not in output
-    assert status[:3] in (result.error_message or "")
+    assert status[:3] in (result.error.message or "")
 
 
 def test_provider_rate_limit_class() -> None:
     stream = FakeStream(response_chunks("429 Too Many Requests", body=b"slow down"))
     tool, _, _ = make_tool([stream])
     result = run_tool(tool)
-    assert result.error_code == "web_search_failed:rate_limited"
-    assert "slow down" not in (result.error_message or "")
+    assert result.error.code == "web_search_failed:rate_limited"
+    assert "slow down" not in (result.error.message or "")
 
 
 def test_other_non_2xx_is_http_error() -> None:
     stream = FakeStream(response_chunks("503 Service Unavailable", body=b"backend detail"))
     tool, _, _ = make_tool([stream])
     result = run_tool(tool)
-    assert result.error_code == "web_search_failed:http_error"
-    assert "503" in (result.error_message or "")
-    assert "backend detail" not in (result.error_message or "")
+    assert result.error.code == "web_search_failed:http_error"
+    assert "503" in (result.error.message or "")
+    assert "backend detail" not in (result.error.message or "")
 
 
 def test_credential_echo_marks_response_invalid() -> None:
@@ -641,25 +635,25 @@ def test_credential_echo_marks_response_invalid() -> None:
     }
     tool, _, _ = make_tool([json_stream(payload)])
     result = run_tool(tool)
-    assert result.error_code == "web_search_failed:invalid_response"
-    assert KEY not in result.text
-    assert KEY not in str(dict(result.metadata))
+    assert result.error.code == "web_search_failed:invalid_response"
+    assert KEY not in str(result.public("c").to_dict())
+    assert KEY not in str(dict(result.evidence))
 
 
 def test_malformed_provider_response_is_invalid_response() -> None:
     tool, _, _ = make_tool([json_stream({"web": {}})])  # brave shape on deepseek
-    assert run_tool(tool).error_code == "web_search_failed:invalid_response"
+    assert run_tool(tool).error.code == "web_search_failed:invalid_response"
 
     body_stream = FakeStream(response_chunks("200 OK", body=b"not json"))
     tool, _, _ = make_tool([body_stream])
-    assert run_tool(tool).error_code == "web_search_failed:invalid_response"
+    assert run_tool(tool).error.code == "web_search_failed:invalid_response"
 
 
 def test_success_output_never_contains_key() -> None:
     tool, _, _ = make_tool([json_stream(_PAYLOADS["deepseek"])])
     result = run_tool(tool)
-    assert KEY not in result.text
-    assert KEY not in str(dict(result.metadata))
+    assert KEY not in str(result.public("c").to_dict())
+    assert KEY not in str(dict(result.evidence))
 
 
 # ---------------------------------------------------------------------------
@@ -706,7 +700,7 @@ def test_pipeline_ask_deny_and_allow_use_url_target(
     )
     holder["ctx"] = PermissionContext(workspace=str(workspace), policy=ask_policy, mode="on-request")
     paused = asyncio.run(
-        execute(
+        dispatch(
             ToolCall("c-ask", WEB_SEARCH_TOOL_NAME, {"query": QUERY}),
             _exec_ctx(store, workspace, tool, holder["ctx"], turn_id="turn-ask"),
         )
@@ -722,13 +716,13 @@ def test_pipeline_ask_deny_and_allow_use_url_target(
     )
     holder["ctx"] = PermissionContext(workspace=str(workspace), policy=deny_policy, mode="on-request")
     denied = asyncio.run(
-        execute(
+        dispatch(
             ToolCall("c-deny", WEB_SEARCH_TOOL_NAME, {"query": QUERY}),
             _exec_ctx(store, workspace, tool, holder["ctx"], turn_id="turn-deny"),
         )
     )
     assert denied.status is ResultStatus.DENIED
-    assert denied.error_code == "permission_denied"
+    assert denied.error.code == "permission_denied"
     assert backend.connects == []
 
     allow_policy = PermissionPolicy(
@@ -737,14 +731,14 @@ def test_pipeline_ask_deny_and_allow_use_url_target(
     )
     holder["ctx"] = PermissionContext(workspace=str(workspace), policy=allow_policy, mode="on-request")
     allowed = asyncio.run(
-        execute(
+        dispatch(
             ToolCall("c-allow", WEB_SEARCH_TOOL_NAME, {"query": QUERY}),
             _exec_ctx(store, workspace, tool, holder["ctx"], turn_id="turn-allow"),
         )
     )
     assert allowed.status is ResultStatus.OK
-    assert allowed.is_error is False
-    assert "1. Deep Title" in allowed.text
+    assert allowed.error is None
+    assert "1. Deep Title" in allowed.output["text"]
     assert len(backend.connects) == 1
 
 

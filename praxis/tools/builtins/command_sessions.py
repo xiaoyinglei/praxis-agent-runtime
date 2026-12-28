@@ -22,6 +22,7 @@ from typing import Any, Literal, cast
 from praxis.process_identity import in_process_group, process_birth_identity
 from praxis.protocol.floor import command_jobs_dir, ensure_host_state_dir, legacy_command_jobs_dir
 from praxis.protocol.json import JsonValue
+from praxis.protocol.messages import ToolError
 from praxis.protocol.sandbox import ToolExecContext
 from praxis.protocol.tools import (
     CancellationMode,
@@ -29,10 +30,9 @@ from praxis.protocol.tools import (
     ResolvedUse,
     ResultStatus,
     Tool,
-    ToolContentBlock,
     ToolDefinition,
     ToolEffect,
-    ToolResult,
+    ToolReturn,
     ToolTarget,
     json_schema_input,
 )
@@ -54,7 +54,6 @@ from praxis.tools.builtins.process import (
     try_job_lock,
     write_job_record,
 )
-from praxis.tools.builtins.results import PENDING_TOOL_CALL_ID
 
 SessionStatus = Literal["running", "completed", "cancelled", "lost"]
 
@@ -619,7 +618,21 @@ class CommandSessions:
                 and in_process_group(worker_pid, worker_pid, birth)
             )
             if not running:
-                result = self._record(job / "result.json")
+                # On macOS the PID can disappear before the kernel releases the
+                # worker's descriptors. Recovery must be able to claim the job
+                # before we report a missing result as terminal.
+                try:
+                    lock = try_job_lock(job / "run.lock", create=False)
+                except FileNotFoundError:
+                    result = self._record(job / "result.json")
+                except OSError as exc:
+                    raise CommandSessionError("command_session_unavailable", "cannot inspect command lock") from exc
+                else:
+                    if lock is None:
+                        running = True
+                    else:
+                        with lock:
+                            result = self._record(job / "result.json")
         else:
             running = False
         if type(pid) is not int or pid < 0:
@@ -672,7 +685,7 @@ class CommandSessions:
         receipt = self._dispatch_result(Path(database), (device, inode), dispatch_id)
         if receipt is None:
             return False
-        metadata = receipt.get("metadata")
+        metadata = receipt.get("evidence")
         if not isinstance(metadata, Mapping):
             return False
         if metadata.get("reconciled") is True:
@@ -736,30 +749,29 @@ class CommandSessions:
         )
 
 
-def _error_result(code: str, message: str) -> ToolResult:
-    return ToolResult(
-        tool_call_id=PENDING_TOOL_CALL_ID,
-        tool_name="manage_command",
-        content=(ToolContentBlock(type="text", data={"text": f"{code}: {message}"}),),
-        status=ResultStatus.ERROR,
-        is_error=True,
-        error_code=code,
-        error_message=message,
+def _error_result(code: str, message: str, session_id: str) -> ToolReturn:
+    return ToolReturn(
+        error=ToolError(code, message),
+        evidence={"session_id": session_id, "status": "lost"} if code == "command_session_lost" else {},
     )
 
 
-def _view_result(view: CommandSessionHandle) -> ToolResult:
+def _view_result(view: CommandSessionHandle) -> ToolReturn:
     text = view.stdout
     if view.stderr:
         text = f"{text}\n{view.stderr}" if text else view.stderr
     if not text:
         text = f"command session {view.session_id} is {view.status}"
-    return ToolResult(
-        tool_call_id=PENDING_TOOL_CALL_ID,
-        tool_name="manage_command",
-        content=(ToolContentBlock(type="text", data={"text": text}),),
-        status=ResultStatus.OK,
-        metadata={
+    return ToolReturn(
+        output={
+            "text": text,
+            "session_id": view.session_id,
+            "state": view.status,
+            "exit_code": view.exit_code,
+            "timed_out": view.timed_out,
+            "truncated": view.truncated,
+        },
+        evidence={
             "session_id": view.session_id,
             "pid": view.pid,
             "pgid": view.pgid,
@@ -771,18 +783,24 @@ def _view_result(view: CommandSessionHandle) -> ToolResult:
     )
 
 
-def _read_result(view: CommandSessionHandle, chunk: CommandLogChunk) -> ToolResult:
+def _read_result(view: CommandSessionHandle, chunk: CommandLogChunk) -> ToolReturn:
     """action=read 的结果:文本是本次字节窗口,metadata 带续读游标。"""
     text = chunk.data or (
         f"no data at offset {chunk.next_offset} "
         f"(end_offset={chunk.end_offset}, stream truncated={chunk.truncated})"
     )
-    return ToolResult(
-        tool_call_id=PENDING_TOOL_CALL_ID,
-        tool_name="manage_command",
-        content=(ToolContentBlock(type="text", data={"text": text}),),
-        status=ResultStatus.OK,
-        metadata={
+    return ToolReturn(
+        output={
+            "text": text,
+            "session_id": view.session_id,
+            "state": view.status,
+            "exit_code": view.exit_code,
+            "timed_out": view.timed_out,
+            "truncated": chunk.truncated,
+            "next_offset": chunk.next_offset,
+            "end_offset": chunk.end_offset,
+        },
+        evidence={
             "session_id": view.session_id,
             "pid": view.pid,
             "pgid": view.pgid,
@@ -847,16 +865,17 @@ def create_manage_command_tool(sessions: CommandSessions) -> Tool:
         "required": ("session_id",),
         "additionalProperties": False,
     }
-    validate_input = json_schema_input(schema, normalize_integers=True)
+    validate_input = json_schema_input(schema)
 
     async def run(
         arguments: Mapping[str, JsonValue],
         exec_ctx: ToolExecContext,
-    ) -> ToolResult:
+    ) -> ToolReturn:
         args = validate_input(arguments)
         session_id = cast("str", args["session_id"])
         action = cast("str", args.get("action", "wait"))
         wait_seconds = cast("float", args.get("wait_seconds", 10.0))
+        chunk = None
         try:
             if action == "status":
                 view = sessions.get(session_id)
@@ -871,22 +890,17 @@ def create_manage_command_tool(sessions: CommandSessions) -> Tool:
                     max_bytes=cast("int", args.get("max_bytes", 16_000)),
                 )
                 view = sessions.get(session_id, output=False)
-                if view.status == "lost":
-                    return _error_result(
-                        "command_session_lost",
-                        f"command session {session_id!r} lost its process before completion",
-                    )
-                return _read_result(view, chunk)
             else:
                 view = await sessions.wait(session_id, wait_seconds)
         except CommandSessionError as exc:
-            return _error_result(exc.code, exc.message)
+            return _error_result(exc.code, exc.message, session_id)
         if view.status == "lost":
             return _error_result(
                 "command_session_lost",
-                f"command session {session_id!r} lost its process before completion",
+                f"command session {session_id!r} has no confirmed terminal outcome",
+                session_id,
             )
-        return _view_result(view)
+        return _read_result(view, chunk) if chunk is not None else _view_result(view)
 
     def resolve_use(arguments: Mapping[str, JsonValue]) -> ResolvedUse:
         return ResolvedUse(

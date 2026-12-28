@@ -12,7 +12,8 @@ from praxis.adapters.models.scripted import ScriptedAdapter
 from praxis.core.approval_review import ApprovalReviewRequest, ModelApprovalReviewer
 from praxis.core.budget import BudgetTracker
 from praxis.protocol.budget import Limits
-from praxis.protocol.models import CostMicros, ModelResponse, ModelSpec, ModelToolCall, Usage, WireRequest
+from praxis.protocol.messages import ToolCall
+from praxis.protocol.models import CostMicros, ModelResponse, ModelSpec, Usage, WireRequest
 from praxis.protocol.retry import ModelDispatchRefusedError
 from praxis.protocol.tools import ToolTarget
 from praxis.store.log import Store
@@ -54,25 +55,28 @@ def test_reviewer_uses_a_bounded_tool_free_model_request(decision: str) -> None:
     assert json.loads(user.content) == {
         "user_request": request.user_request,
         "proposed_action": {
-            "arguments": {"command": request.arguments["command"]},
+            "input": {"command": request.arguments["command"]},
             "effects": list(request.effects),
             "targets": [{"kind": "network", "value": "docs.example.org"}],
-            "tool_name": request.tool_name,
+            "name": request.tool_name,
         },
         "policy_reason": request.reason,
     }
 
 
-@pytest.mark.parametrize("response", [
-    _response('```json\n{"decision":"allow","reason":"yes"}\n```'),
-    _response('{"decision":"allow","decision":"deny","reason":"yes"}'),
-    _response('{"decision":"allow","reason":"yes","other":0}'),
-    _response('{"decision":"Allow","reason":"yes"}'),
-    _response('{"decision":"allow","reason":123}'),
-    _response('{"decision":"allow","reason":"   "}'),
-    _response('{"decision":"allow","reason":"yes"}', finish="length"),
-    replace(_response('{"decision":"allow","reason":"yes"}'), tool_calls=(ModelToolCall("c", "shell", {}),)),
-])
+@pytest.mark.parametrize(
+    "response",
+    [
+        _response('```json\n{"decision":"allow","reason":"yes"}\n```'),
+        _response('{"decision":"allow","decision":"deny","reason":"yes"}'),
+        _response('{"decision":"allow","reason":"yes","other":0}'),
+        _response('{"decision":"Allow","reason":"yes"}'),
+        _response('{"decision":"allow","reason":123}'),
+        _response('{"decision":"allow","reason":"   "}'),
+        _response('{"decision":"allow","reason":"yes"}', finish="length"),
+        replace(_response('{"decision":"allow","reason":"yes"}'), tool_calls=(ToolCall("c", "shell", {}),)),
+    ],
+)
 def test_invalid_model_output_is_forwarded_for_human_review(response: ModelResponse) -> None:
     result = asyncio.run(ModelApprovalReviewer(ScriptedAdapter([response])).review(_request()))
     assert result.decision == "human"
@@ -95,7 +99,7 @@ def test_request_freezes_arguments_for_review() -> None:
     asyncio.run(ModelApprovalReviewer(adapter).review(request))
 
     assert adapter.last_request is not None
-    assert json.loads(adapter.last_request.messages[-1].content)["proposed_action"]["arguments"] == {
+    assert json.loads(adapter.last_request.messages[-1].content)["proposed_action"]["input"] == {
         "command": {"words": ["before"]},
     }
 

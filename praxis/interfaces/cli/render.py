@@ -9,9 +9,37 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 
-from praxis.interfaces.sdk import Item, ItemKind
+from praxis.interfaces.sdk import Item, ItemKind, ToolPreview
+from praxis.protocol.json import canonical_json
 
 _PREVIEW_LIMIT = 100
+
+
+def render_tool_preview(preview: ToolPreview, *, queried: bool) -> str:
+    """Show publication and discovery separately from runtime authorization."""
+    lines = [
+        f"Offline initial request · {preview.tool_mode} · approval {preview.permission_mode}",
+        f"{len(preview.published)} published · {preview.openai_tool_bytes:,} bytes of OpenAI tool definitions",
+        "Before MCP discovery and model limits. Targets still require permission.",
+        "",
+        f"{'Tool':<28} {'Source':<10} {'Group':<14} Reason",
+    ]
+    for tool in preview.tools:
+        lines.append(f"{tool.name:<28} {tool.source:<10} {tool.group or '-':<14} {tool.reason}")
+    for server in preview.mcp_servers:
+        lines.append(f"{server.name:<28} {'mcp':<10} {server.transport:<14} {server.state}")
+    page = preview.search
+    if page is not None:
+        lines.extend(("", "Next request    " + (", ".join(page.next_request) or "no new definitions")))
+        if page.already_available:
+            lines.append("Already visible " + ", ".join(page.already_available))
+        if page.unmatched:
+            lines.append("Unmatched       " + ", ".join(repr(name) for name in page.unmatched))
+        if page.next_offset is not None:
+            lines.append(f"More results    --offset {page.next_offset}")
+    elif queried:
+        lines.append("Discovery is unavailable. All allowed local definitions are already published.")
+    return "\n".join(lines)
 
 
 def render_item(item: Item, *, tool_details: bool = False) -> str:
@@ -56,17 +84,21 @@ def _dispatch(item: Item) -> str:
         return _render_model_response(payload)
     if kind in (ItemKind.MODEL_BUDGET_CLAIM, ItemKind.MODEL_BUDGET_DISPATCH, ItemKind.MODEL_BUDGET_SETTLED):
         return _render_model_budget(item)
-    if kind == ItemKind.TOOL_CALL:
+    if kind == ItemKind.TOOL_DISPATCH:
         return (
-            f"tool_call {_str_field(payload, 'tool_name')} call={_str_field(payload, 'call_id')} "
+            f"tool_dispatch {_str_field(payload, 'name')} call={_str_field(payload, 'call_id')} "
             f"digest={_short_digest(payload)}"
         )
     if kind == ItemKind.TOOL_RESULT:
-        meta = payload.get("metadata")
-        if (payload.get("tool_name") == "integrate_child_workspace" and isinstance(meta, Mapping)
-                and meta.get("action") == "inspect" and isinstance(meta.get("bundle_id"), str)
-                and isinstance(paths := meta.get("paths"), tuple)
-                and isinstance(conflicts := meta.get("parent_conflicts"), tuple)):
+        meta = payload.get("evidence")
+        if (
+            payload.get("name") == "integrate_child_workspace"
+            and isinstance(meta, Mapping)
+            and meta.get("action") == "inspect"
+            and isinstance(meta.get("bundle_id"), str)
+            and isinstance(paths := meta.get("paths"), tuple)
+            and isinstance(conflicts := meta.get("parent_conflicts"), tuple)
+        ):
             return (
                 f"tool_result integrate_child_workspace call={_str_field(payload, 'call_id')} "
                 f"[{_str_field(payload, 'status', '?')}] inspect {_str_field(meta, 'child_thread_id')} "
@@ -74,7 +106,7 @@ def _dispatch(item: Item) -> str:
                 f"parent_conflicts={len(conflicts)}"
             )
         return (
-            f"tool_result {_str_field(payload, 'tool_name')} call={_str_field(payload, 'call_id')} "
+            f"tool_result {_str_field(payload, 'name')} call={_str_field(payload, 'call_id')} "
             f"[{_str_field(payload, 'status', '?')}] {_preview(_result_text(payload))}"
         )
     if kind == ItemKind.TURN_STATUS:
@@ -85,7 +117,7 @@ def _dispatch(item: Item) -> str:
         effects = _str_field(payload, "effects", "") or _joined_effects(payload)
         tail = f" effects={effects}" if effects else ""
         return (
-            f"approval_request {_str_field(payload, 'tool_name')} "
+            f"approval_request {_str_field(payload, 'name')} "
             f"call={_str_field(payload, 'call_id')} digest={_short_digest(payload)}{tail}"
         )
     if kind == ItemKind.APPROVAL_REVIEW:
@@ -93,14 +125,14 @@ def _dispatch(item: Item) -> str:
         request_seq = payload.get("request_seq")
         if phase == "started":
             return f"automatic review request=#{request_seq} started"
-        verdict = _str_field(payload, "verdict", "?")
+        verdict = _str_field(payload, "decision", "?")
         model = _str_field(payload, "model", "reviewer")
         reason = _preview(_str_field(payload, "reason"))
         return f"automatic review request=#{request_seq} [{model}: {verdict}] {reason}"
     if kind == ItemKind.APPROVAL_DECISION:
         return (
             f"approval_decision call={_str_field(payload, 'call_id')} "
-            f"verdict={_str_field(payload, 'verdict', '?')} source={_str_field(payload, 'source', 'human')}"
+            f"verdict={_str_field(payload, 'decision', '?')} source={_str_field(payload, 'source', 'human')}"
         )
     if kind == ItemKind.PERMISSION_NOTICE:
         return f"notice: {_str_field(payload, 'text')}"
@@ -188,21 +220,14 @@ def _joined_effects(payload: Mapping[str, object]) -> str:
 
 
 def _result_text(payload: Mapping[str, object]) -> str:
-    """tool_result 文本预览:content 文本块优先,退回 error_message,皆无则空。"""
-    texts: list[str] = []
-    blocks = payload.get("content")
-    if isinstance(blocks, (list, tuple)):
-        for block in blocks:
-            if not isinstance(block, Mapping) or block.get("type") != "text":
-                continue
-            data = block.get("data")
-            if isinstance(data, Mapping) and isinstance(data.get("text"), str):
-                texts.append(data["text"])
-    if not texts:
-        error_message = payload.get("error_message")
-        if isinstance(error_message, str) and error_message:
-            texts.append(error_message)
-    return " | ".join(texts)
+    parts = []
+    if "output" in payload:
+        output = payload["output"]
+        parts.append(output if isinstance(output, str) else canonical_json(output))
+    error = payload.get("error")
+    if isinstance(error, Mapping):
+        parts.append(f"{error.get('code')}: {error.get('message')}")
+    return " | ".join(parts)
 
 
 def _str_field(payload: Mapping[str, object], key: str, default: str = "") -> str:
@@ -211,7 +236,7 @@ def _str_field(payload: Mapping[str, object], key: str, default: str = "") -> st
 
 
 def _short_digest(payload: Mapping[str, object]) -> str:
-    digest = _str_field(payload, "args_digest")
+    digest = _str_field(payload, "input_hash")
     return digest[:12] if digest else "?"
 
 

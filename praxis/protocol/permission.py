@@ -82,6 +82,7 @@ class Decision:
     reason: str
     suggestions: tuple[PermissionUpdate, ...] = ()
     reviewable: bool = False
+    approval_seq: int | None = None
 
     @classmethod
     def allow(cls, reason: str) -> Decision:
@@ -92,8 +93,8 @@ class Decision:
         return cls(verdict="ask", reason=reason)
 
     @classmethod
-    def deny(cls, reason: str) -> Decision:
-        return cls(verdict="deny", reason=reason)
+    def deny(cls, reason: str, *, approval_seq: int | None = None) -> Decision:
+        return cls(verdict="deny", reason=reason, approval_seq=approval_seq)
 
     @property
     def is_allow(self) -> bool:

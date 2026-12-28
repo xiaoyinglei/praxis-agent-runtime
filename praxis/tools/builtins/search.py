@@ -41,24 +41,24 @@ from typing import Any, cast
 
 from praxis.protocol.floor import host_private_paths
 from praxis.protocol.json import JsonValue
+from praxis.protocol.messages import Missing
 from praxis.protocol.sandbox import ToolExecContext
 from praxis.protocol.tools import (
     CancellationMode,
+    ExecutionError,
     InterruptBehavior,
     ResolvedUse,
     ResultStatus,
     Tool,
-    ToolContentBlock,
     ToolDefinition,
     ToolEffect,
-    ToolResult,
+    ToolReturn,
     json_schema_input,
 )
 from praxis.tools.builtins.child_env import child_env, scratch_dir_for
 from praxis.tools.builtins.paths import bound_workspace_path, workspace_target
 from praxis.tools.builtins.process import await_main_exit, sandbox_python_executable, signal_group
 from praxis.tools.builtins.read_access import permission_declarations
-from praxis.tools.builtins.results import PENDING_TOOL_CALL_ID
 from praxis.tools.builtins.search_worker import LIMITS
 
 _DEFAULT_CONTEXT_LINES = 2
@@ -140,18 +140,24 @@ def _result(
     error_message: str | None = None,
     metadata: Mapping[str, Any] | None = None,
     truncated: bool = False,
-) -> ToolResult:
+) -> ToolReturn:
     is_error = status in {ResultStatus.ERROR, ResultStatus.TIMEOUT}
-    return ToolResult(
-        tool_call_id=PENDING_TOOL_CALL_ID,
-        tool_name="search_text",
-        content=(ToolContentBlock(type="text", data={"text": content}),),
-        status=status,
-        is_error=is_error,
-        error_code=error_code if is_error else None,
-        error_message=error_message if is_error else None,
-        truncated=truncated,
-        metadata=dict(metadata or {}),
+    return ToolReturn(
+        output={
+            "text": content,
+            "truncated": truncated,
+            **{
+                k: v
+                for k, v in (metadata or {}).items()
+                if k in ("total_matches", "skipped_denied", "next_offset", "source_truncated")
+            },
+        }
+        if not is_error
+        else Missing.OUTPUT,
+        error=ExecutionError(error_code or status.value, error_message or content or status.value, status)
+        if is_error
+        else None,
+        evidence=dict(metadata or {}),
     )
 
 
@@ -238,11 +244,12 @@ def create_search_text_tool(workspace: Path) -> Tool:
         "required": ("pattern",),
         "additionalProperties": False,
     }
-    validate_input = json_schema_input(schema, normalize_integers=True)
+    validate_input = json_schema_input(schema)
 
     async def run(
-        arguments: Mapping[str, JsonValue], exec_ctx: ToolExecContext  # S-1:EXECUTE_PROCESS → 消费沙箱
-    ) -> ToolResult:
+        arguments: Mapping[str, JsonValue],
+        exec_ctx: ToolExecContext,  # S-1:EXECUTE_PROCESS → 消费沙箱
+    ) -> ToolReturn:
         args = validate_input(arguments)
         pattern = cast("str", args["pattern"])
         path_value = cast("str", args.get("path") or ".")
@@ -394,6 +401,7 @@ def create_search_text_tool(workspace: Path) -> Tool:
         )
 
     return Tool(
+        overflow_group="files", search_hint="search text grep 搜索文本",
         definition=ToolDefinition(
             name="search_text",
             description=(

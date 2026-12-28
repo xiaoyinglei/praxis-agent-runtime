@@ -50,7 +50,7 @@ extend-after    extend item 写**后**:缝 = Store.transact,提交后检测到�
 
 responses.json 形状(剧本每条一个对象,与 model_response item payload 同构):
     {"content": str,
-     "tool_calls": [{"call_id": str, "name": str, "arguments": {}}],
+     "tool_calls": [{"type":"tool_call","call_id": str, "name": str, "input": {}}],
      "usage": {"input_tokens": int, "output_tokens": int},
      "finish_reason": str}
 
@@ -87,12 +87,12 @@ from praxis.protocol.budget import Limits  # noqa: E402
 from praxis.protocol.floor import legacy_command_jobs_dir  # noqa: E402
 from praxis.protocol.items import ItemKind  # noqa: E402
 from praxis.protocol.json import JsonValue  # noqa: E402
+from praxis.protocol.messages import ToolCall
 from praxis.protocol.models import (  # noqa: E402
     ModelEvent,
     ModelMessage,
     ModelResponse,
     ModelSettings,
-    ModelToolCall,
     ModelToolCallDelta,
     Usage,
     WireRequest,
@@ -105,11 +105,9 @@ from praxis.protocol.tools import (  # noqa: E402
     CancellationMode,
     InterruptBehavior,
     ResolvedUse,
-    ResultStatus,
     Tool,
-    ToolContentBlock,
     ToolDefinition,
-    ToolResult,
+    ToolReturn,
 )
 from praxis.store.log import ItemEntry, Store  # noqa: E402
 from praxis.tools.builtins.command import create_bash_tool  # noqa: E402
@@ -143,8 +141,7 @@ def _load_specs(path: str) -> list[Mapping[str, Any]]:
 
 def _to_response(spec: Mapping[str, Any]) -> ModelResponse:
     calls = tuple(
-        ModelToolCall(call_id=c["call_id"], name=c["name"], arguments=dict(c["arguments"]))
-        for c in spec.get("tool_calls", [])
+        ToolCall(call_id=c["call_id"], name=c["name"], input=dict(c["input"])) for c in spec.get("tool_calls", [])
     )
     usage = spec.get("usage", {"input_tokens": 1, "output_tokens": 1})
     return ModelResponse(
@@ -382,19 +379,14 @@ def _child_hold_tool(workspace: Path) -> Tool:
     保持中的调用被 kill/取消后按 started+非幂等走 outcome_unknown 对账。
     """
 
-    async def run(arguments: Mapping[str, JsonValue], exec_ctx: ToolExecContext) -> ToolResult:
+    async def run(arguments: Mapping[str, JsonValue], exec_ctx: ToolExecContext) -> ToolReturn:
         marker = workspace / "hold-marker"
         deadline = time.monotonic() + 50.0
         while time.monotonic() < deadline:
             if marker.exists():
                 break
             await asyncio.sleep(0.05)  # 与父 turn 共享事件循环:绝不能阻塞父推进
-        return ToolResult(
-            tool_call_id="pending",
-            tool_name="child_hold",
-            content=(ToolContentBlock(type="text", data={"text": "hold finished"}),),
-            status=ResultStatus.OK,
-        )
+        return ToolReturn(output="hold finished")
 
     return Tool(
         definition=ToolDefinition(
@@ -483,7 +475,7 @@ async def _amain(workspace: Path, specs: list[Mapping[str, Any]], thread_id: str
             assert allow_external is False
             tool = create_write(root, allow_external=allow_external)
 
-            async def run(arguments: Mapping[str, JsonValue], ctx: ToolExecContext) -> ToolResult:
+            async def run(arguments: Mapping[str, JsonValue], ctx: ToolExecContext) -> ToolReturn:
                 if variant == "after-write":
                     result = await tool.run(arguments, ctx)
                     if result.status == "ok":
@@ -502,7 +494,7 @@ async def _amain(workspace: Path, specs: list[Mapping[str, Any]], thread_id: str
         def held_bash(root: Path, *, sessions: CommandSessions | None = None, isolated: bool = False) -> Tool:
             tool = create_bash(root, sessions=sessions, isolated=isolated)
 
-            async def run(arguments: Mapping[str, JsonValue], ctx: ToolExecContext) -> ToolResult:
+            async def run(arguments: Mapping[str, JsonValue], ctx: ToolExecContext) -> ToolReturn:
                 result = await tool.run(arguments, ctx)
                 await asyncio.sleep(_HOLD_SECONDS)
                 return result

@@ -45,6 +45,7 @@ verify_base() {
     "$python" -I - "$artifact" <<'PY'
 import json
 import sys
+import tarfile
 from importlib.metadata import distribution, distributions
 from importlib.util import find_spec
 from importlib.resources import files
@@ -73,6 +74,14 @@ assert {
 }.isdisjoint(installed)
 for module in ("pandas", "openpyxl", "pymupdf", "docx", "scipy", "matplotlib"):
     __import__(module)
+
+if sys.argv[1].endswith(".tar.gz"):
+    with tarfile.open(sys.argv[1]) as source:
+        for member in source:
+            path = Path(member.name)
+            if "praxis-workbench-preview" in path.parts:
+                assert not set(path.parts) & {".build", "Release", "xcuserdata"}, path
+                assert not any(part.endswith(".app") for part in path.parts), path
 
 agent_data = files("praxis")
 assert agent_data.joinpath("_data", "models.yaml").is_file()
@@ -104,14 +113,14 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from praxis import TurnStatus, open_controls, open_session
+from praxis import SessionOptions, ToolCall, ToolResult, TurnStatus, open_controls, open_session
 
 workspace = Path.cwd()
 launcher = Path(sys.executable).with_name("agent")
 script = workspace / "scripted-provider.json"
 script.write_text(json.dumps([
     {"content": "", "tool_calls": [
-        {"call_id": "command", "name": "bash", "arguments": {"command": "printf installed-seatbelt"}},
+        {"type": "tool_call", "call_id": "command", "name": "bash", "input": {"command": "printf installed-seatbelt"}},
     ]},
     {"content": "installed CLI and host"},
 ]))
@@ -131,7 +140,7 @@ with open_controls(workspace) as session:
     assert session.turns()[0].status == "completed"
     if sys.platform == "darwin":
         (receipt,) = [item for item in session.items() if item.kind == "tool_result"]
-        assert receipt.payload["status"] == "ok" and "installed-seatbelt" in str(receipt.payload["content"])
+        assert receipt.payload["status"] == "ok" and "installed-seatbelt" in receipt.payload["output"]["text"]
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -169,6 +178,35 @@ async def sdk_smoke() -> None:
         result = await session.submit("Smoke test the public SDK.")
         assert result.status is TurnStatus.COMPLETED and result.output == "installed SDK"
         assert session.result(result.turn_id).output == result.output
+
+    if sys.platform == "darwin":
+        (workspace / "report.csv").write_text("item,count\npens,12\n", encoding="utf-8")
+        code = f"""try:
+    open({str(workspace / "report.csv")!r})
+except PermissionError:
+    print("isolated")
+report = await inspect_data_file(path="report.csv")
+print(report["tables"][0]["rows"][1][1])
+"""
+        actions = [
+            ToolCall("lookup", "discover_tools", {"query": "inspect_data_file"}),
+            ToolCall("program", "code_execution", {"code": code}),
+        ]
+        responses = [{"content": "", "tool_calls": [call.to_dict()]} for call in actions]
+        path = workspace / "program.json"
+        path.write_text(json.dumps([*responses, {"content": "done"}]), encoding="utf-8")
+        async with open_session(
+            workspace, thread_id="program", scripted=path, options=SessionOptions(enable_program=True),
+        ) as session:
+            result = await session.submit("Read the count in the local report.")
+            assert result.status is TurnStatus.COMPLETED
+            replies = [m["content"][0] for m in session.messages() if m["role"] == "tool"]
+            assert replies == [
+                ToolResult("lookup", ["inspect_data_file"]).to_dict(),
+                ToolResult("program", "isolated\n12\n").to_dict(),
+            ]
+            assert sum(item.kind == "program_request" for item in session.items()) == 1
+        print("PASS installed macOS isolated program and SDK tool history")
 
 
 try:

@@ -17,13 +17,14 @@ from dataclasses import replace
 from typing import TYPE_CHECKING, Final, TypeGuard
 
 from praxis.core.planning import retained_plan_message
-from praxis.core.tool_output import render_tool_observation
+from praxis.core.tool_output import artifact_guidance
 from praxis.protocol.attachments import ATTACHMENTS_KEY, AttachmentRef, read_attachments
 from praxis.protocol.call_history import DeclarationKey
 from praxis.protocol.call_history import pair_tool_results as pair_tool_results
 from praxis.protocol.items import Item, ItemKind
 from praxis.protocol.json import JsonValue, canonical_json
-from praxis.protocol.models import ModelMessage, ModelToolCall, reconstruct_tool_calls
+from praxis.protocol.messages import ToolCall, ToolResult
+from praxis.protocol.models import ModelMessage, reconstruct_tool_calls
 from praxis.protocol.models import declared_tool_calls as declared_tool_calls
 from praxis.protocol.skills import (
     MAX_CATALOG_LISTING_CHARS,
@@ -39,7 +40,6 @@ if TYPE_CHECKING:
 _SUPPORTED_BOUNDARY_VERSION: Final = "v1"
 CONTEXT_CHECKPOINT_VERSION: Final = "v4"
 _SUMMARY_PREFIX: Final = "[conversation summary]\n"
-_UNPAIRED_TOOL_RESULT_NOTE: Final = "[tool result unavailable: turn ended before execution]"
 
 # 省略策略阈值(D15:数据,不进 core 的 if 字面量)。保持最后 12 条工具输出完整,
 # 更早且正文 > 2 KiB 的才省略——旧输出仍留在 store,模型可经 artifact 指针回读。
@@ -157,7 +157,7 @@ def operator_tool_result(items: Sequence[Item], tool_name: str) -> Item | None:
     calls = declared_tool_calls(declaration)
     if calls is None or calls[0].name != tool_name:
         return None
-    paired, _ = pair_tool_results(items)
+    paired = pair_tool_results(items)
     result = paired.get((declaration.turn_id, declaration.seq, calls[0].call_id))
     return items[result[1]] if result is not None else None
 
@@ -173,7 +173,7 @@ def event_span(item: Item) -> tuple[int, int]:
 
 def journal_result(item: Item, name: object = None, arguments: object = None) -> bool:
     """Journal pages may contain private steering. Keep the call pair, never share its body."""
-    metadata = item.payload.get("metadata")
+    metadata = item.payload.get("evidence")
     if isinstance(metadata, Mapping) and metadata.get("journal_page") is True:
         return True
     if name != "read_artifact" or not isinstance(arguments, Mapping):
@@ -191,35 +191,10 @@ _JOURNAL_OMITTED = "[Turn-local journal page omitted]"
 
 def to_messages(
     items: Sequence[Item], *, attachment_content: Callable[[AttachmentRef], str] | None = None,
-    plan_item: Item | None = None, active_turn_id: str | None = None,
+    plan_item: Item | None = None, active_turn_id: str | None = None, can_read_artifacts: bool = True,
 ) -> list[ModelMessage]:
-    """把(已折叠的)Item 序列投影为模型可见消息;未知 kind 与畸形 payload 跳过,永不抛。
+    """Project effective public results in declaration order. Pending approvals have no result."""
 
-    - user_message/steering → user(payload["text"])
-    - model_response → assistant(payload["content"] + tool_calls 重建);content 缺失/非 str
-      但 tool_calls 可重建时投 content=""(R7 读端 fail-open,保住配对 tool_result)。
-      有来源标识的 reasoning 作为独立字段交给适配器，由适配器核对能否回传。
-    - tool_result → tool(执行事实头部 + ToolResult.text 正文,tool_call_id=payload["call_id"])
-    - v2 summary occupies the covered range's position. Legacy summaries retain
-      their original prefix projection.
-    - 其余 kind(turn_status/approval_*/tool_call/未知)→ 跳过
-
-    配对(B31/R9/R10,判据唯一来源是 ``pair_tool_results``):非摘要 item 的投影
-    按 seq 顺序进行(列表顺序不是事实,seq 才是),紧跟每个携带 tool_calls 的
-    assistant 消息之后,按声明顺序逐条输出该声明的配对结果;没有可用结果
-    (未闭合声明,或结果 payload 不可重建)时补 ``_UNPAIRED_TOOL_RESULT_NOTE``
-    合成消息(R9,覆盖 cancelled/failed/abandoned-paused 轮次;INTERRUPTED 轮次
-    由 recovery 写入真实 not_executed/outcome_unknown 结果,属已配结果)。
-    同一声明窗口内多条结果只投影最新 seq 的一条(R10;reconcile 在
-    outcome_unknown 之后追加对账结果时旧结果仅留库审计),同一响应重复声明
-    同一 call_id 时第一次消费真实结果、后续声明补合成——每个声明恰有一条
-    tool 消息,provider 的 tool_use/tool_result 配对校验不会因复用 call_id
-    或中断轮次而失败。
-
-    配不上任何声明的**孤儿结果**在自身位置原样投影(fail-open 读:CLI 直调
-    遗留等旧数据不静默丢失);配对成功的结果只在声明 assistant 后出现一次。
-    turn_id 为 None 的 item 退化为 (None, seq, call_id),单线程行为不变。
-    """
     def projection_key(entry: tuple[int, Item]) -> tuple[int, int, int, int]:
         position, item = entry
         if item.kind == ItemKind.SUMMARY:
@@ -240,7 +215,7 @@ def to_messages(
     if saved_plan is not None and plan_item is not None:
         projection.append((len(items), plan_item))
     projection_order = sorted(projection, key=projection_key)
-    paired, orphans = pair_tool_results(items)
+    paired = pair_tool_results(items)
     latest_position = {key: position for key, (_seq, position) in paired.items()}
     # A completed explicit wait already delivers the result in its own
     # tool window. Keep the durable notice for replay after that window folds.
@@ -248,9 +223,11 @@ def to_messages(
         (child, "completed" if state == "done" else state): receipt.seq
         for position in sorted(latest_position.values())
         if (receipt := items[position]).turn_id == active_turn_id
-        and receipt.payload.get("tool_name") == "wait_subagent" and receipt.payload.get("status") == "ok"
-        and isinstance(meta := receipt.payload.get("metadata"), Mapping)
-        and isinstance(state := meta.get("state"), str) and state != "running"
+        and receipt.payload.get("name") == "wait_subagent"
+        and receipt.payload.get("status") == "ok"
+        and isinstance(meta := receipt.payload.get("evidence"), Mapping)
+        and isinstance(state := meta.get("state"), str)
+        and state != "running"
         and isinstance(child := meta.get("child_thread_id"), str)
     }
     # A resumed child can have several blocked transitions before its one final result.
@@ -260,7 +237,6 @@ def to_messages(
         and isinstance(child := notice.payload.get("child_thread_id"), str)
     }
     messages: list[ModelMessage] = []
-    used_keys: set[DeclarationKey] = set()
     for _position, item in projection_order:
         if item.kind == ItemKind.CHILD_RESULT:
             child = item.payload.get("child_thread_id")
@@ -276,18 +252,11 @@ def to_messages(
             messages.append(saved_plan)
             continue
         if item.kind == ItemKind.TOOL_RESULT:
-            call_id = item.payload.get("call_id")
-            if not isinstance(call_id, str):
-                continue
-            if (item.turn_id, item.seq, call_id) in orphans:
-                message = _to_message(item)
-                if message and active_turn_id and item.turn_id != active_turn_id and journal_result(item):
-                    message = replace(message, content=_JOURNAL_OMITTED)
-                if message is not None:
-                    messages.append(message)
-            # 已配对/被更新结果覆盖的结果由其声明窗口统一投影,自身位置不再重复
             continue
-        message = _to_message(item, historical=active_turn_id is not None and item.turn_id != active_turn_id)
+        message = _to_message(
+            item, historical=active_turn_id is not None and item.turn_id != active_turn_id,
+            can_read_artifacts=can_read_artifacts,
+        )
         if message is None:
             continue
         if attachment_content is not None and item.kind == ItemKind.USER_MESSAGE and ATTACHMENTS_KEY in item.payload:
@@ -299,22 +268,13 @@ def to_messages(
             continue
         for call in message.tool_calls:
             key: DeclarationKey = (item.turn_id, item.seq, call.call_id)
-            result_message: ModelMessage | None = None
-            if key not in used_keys:
-                used_keys.add(key)
-                result_position = latest_position.get(key)
-                if result_position is not None:
-                    result = items[result_position]
-                    result_message = _to_message(result)
-                    if (result_message and active_turn_id and item.turn_id != active_turn_id
-                            and journal_result(result, call.name, call.arguments)):
-                        result_message = replace(result_message, content=_JOURNAL_OMITTED)
-            if result_message is None:  # 未闭合/不可重建 → R9 合成
-                result_message = ModelMessage(
-                    role="tool",
-                    content=_UNPAIRED_TOOL_RESULT_NOTE,
-                    tool_call_id=call.call_id,
-                )
+            position = latest_position.get(key)
+            if position is None:
+                continue
+            result = items[position]
+            result_message = _tool_result_message(result.payload, can_read_artifacts=can_read_artifacts)
+            if active_turn_id and item.turn_id != active_turn_id and journal_result(result, call.name, call.input):
+                result_message = ModelMessage(role="tool", result=ToolResult(call.call_id, _JOURNAL_OMITTED))
             messages.append(result_message)
     return messages
 
@@ -521,14 +481,14 @@ def elide_old_tool_outputs(
         text = tool_result_text(payload)
         if len(text.encode("utf-8")) <= min_bytes:
             continue
-        tool_name = payload.get("tool_name")
+        tool_name = payload.get("name")
         marker = _ELIDED_MARKER.format(
             chars=len(text),
             tool_name=tool_name if isinstance(tool_name, str) else "unknown",
         )
         # Keep the precise lookup key and process outcome even when the body is
         # too large. A successful tool invocation can still have a nonzero exit.
-        metadata = payload.get("metadata")
+        metadata = payload.get("output")
         if isinstance(metadata, Mapping) and type(code := metadata.get("exit_code")) is int:
             timeout = " timed_out=true" if metadata.get("timed_out") is True else ""
             marker += f" [seq:{item.seq} exit_code={code}{timeout}]"
@@ -546,10 +506,9 @@ def elide_old_tool_outputs(
                         break
         if pointer_lines:
             marker = "\n".join([marker, *pointer_lines])
-        block: JsonValue = {"type": "text", "data": {"text": marker}}
         new_payload: dict[str, JsonValue] = {
             **payload,
-            "content": (block,),
+            "output": marker,
             _ELIDED_FLAG: True,
         }
         out[position] = replace(item, payload=new_payload)
@@ -586,7 +545,7 @@ def _boundary_range(payload: Mapping[str, JsonValue]) -> tuple[int, int] | None:
 # ---------------------------------------------------------------------------
 
 
-def _to_message(item: Item, *, historical: bool = False) -> ModelMessage | None:
+def _to_message(item: Item, *, can_read_artifacts: bool, historical: bool = False) -> ModelMessage | None:
     # payload 为 Mapping 由 Item 契约保证,不做运行时 isinstance 防御
     kind = item.kind
     payload = item.payload
@@ -600,7 +559,7 @@ def _to_message(item: Item, *, historical: bool = False) -> ModelMessage | None:
     }:
         return _model_response_message(payload)
     if kind == ItemKind.TOOL_RESULT:
-        return _tool_result_message(payload)
+        return _tool_result_message(payload, can_read_artifacts=can_read_artifacts)
     if kind == ItemKind.SUMMARY:
         text = _text_field(payload, "text")
         prior = _text_field(payload, "prior_text")
@@ -619,7 +578,7 @@ def _to_message(item: Item, *, historical: bool = False) -> ModelMessage | None:
             allowed = {r for r in refs_in_window if type(r) is int} if isinstance(refs_in_window, tuple) else set()
             text = checked_summary_text(text, allowed)
         dialogue = payload.get("dialogue_seqs")
-        if text and isinstance(dialogue, tuple) and dialogue:
+        if can_read_artifacts and text and isinstance(dialogue, tuple) and dialogue:
             refs = ", ".join(f"event:{n}" for n in dialogue[-8:] if type(n) is int)
             text += f"\n[Historical dialogue, current Turn only. read_artifact find=history: or {refs}]"
         evidence = _text_field(payload, "evidence_artifact")
@@ -630,11 +589,12 @@ def _to_message(item: Item, *, historical: bool = False) -> ModelMessage | None:
                     f"seq:{seq} {notes[seq]}" for seq in sorted(notes, key=lambda key: (len(key), key))
                     if isinstance(notes[seq], str)
                 )
-            text += (
-                f"\n[Original tool evidence index: {evidence}. "
-                "Use read_artifact with find=seq:N or an exact original tool argument in this Turn, "
-                "or use a digest to read a stored artifact.]"
-            )
+            if can_read_artifacts:
+                text += (
+                    f"\n[Original tool evidence index: {evidence}. "
+                    "Use read_artifact with find=seq:N or an exact original tool argument in this Turn, "
+                    "or use a digest to read a stored artifact.]"
+                )
         return None if text is None else ModelMessage(role="user", content=_SUMMARY_PREFIX + text)
     return None  # turn_status / approval_* / tool_call / 未知 kind → 跳过
 
@@ -647,7 +607,7 @@ def _text_field(payload: Mapping[str, JsonValue], key: str) -> str | None:
 def _model_response_message(payload: Mapping[str, JsonValue]) -> ModelMessage | None:
     content = _text_field(payload, "content")
     raw_calls = payload.get("tool_calls")
-    calls: list[ModelToolCall] | None = None  # None=key 缺失;list=重建成功(可为空)
+    calls: list[ToolCall] | None = None  # None=key 缺失;list=重建成功(可为空)
     if raw_calls is not None:
         calls = reconstruct_tool_calls(raw_calls)
         if calls is None:  # tool_calls 畸形/条目非法 → 整个 item 跳过(不部分抢救)
@@ -666,51 +626,17 @@ def _model_response_message(payload: Mapping[str, JsonValue]) -> ModelMessage | 
 
 
 def tool_result_text(payload: Mapping[str, JsonValue]) -> str:
-    """``tool_result`` 的原始正文(不含模型投影附加的执行事实)。
-
-    与投影不同,这里对畸形块**逐块跳过**而不是整条放弃:省略函数永不抛,
-    且只关心"这段正文有多大 / 有没有指针"。
-    """
-    raw_blocks = payload.get("content")
-    if not isinstance(raw_blocks, (list, tuple)):
-        return ""
-    parts: list[str] = []
-    for block in raw_blocks:
-        if not isinstance(block, Mapping):
-            continue
-        if block.get("type") != "text":
-            continue
-        data = block.get("data")
-        if not isinstance(data, Mapping):
-            continue
-        value = data.get("text")
-        if isinstance(value, str):
-            parts.append(value)
-    return "\n".join(parts)
+    """A textual rendering for journals, size measurements and compaction."""
+    if "output" in payload:
+        output = payload["output"]
+        return output if isinstance(output, str) else canonical_json(output)
+    error = payload.get("error")
+    return str(error.get("message", "")) if isinstance(error, Mapping) else ""
 
 
-def _tool_result_message(payload: Mapping[str, JsonValue]) -> ModelMessage | None:
-    call_id = payload.get("call_id")
-    if not isinstance(call_id, str):
-        return None
-    raw_blocks = payload.get("content")
-    blocks: Sequence[JsonValue] = ()
-    if raw_blocks is not None:
-        if not isinstance(raw_blocks, (list, tuple)):
-            return None
-        blocks = raw_blocks
-    # 文本口径逐字镜像 protocol.tools.ToolResult.text:type=="text" 块取 data["text"],
-    # 非字符串跳过,"\n".join;Task 12 的 tool_result item 按同一形状写入 payload。
-    parts: list[str] = []
-    for block in blocks:
-        if not isinstance(block, Mapping):
-            return None
-        if block.get("type") != "text":
-            continue
-        data = block.get("data")
-        if not isinstance(data, Mapping):
-            continue
-        value = data.get("text")
-        if isinstance(value, str):
-            parts.append(value)
-    return ModelMessage(role="tool", content=render_tool_observation(payload, "\n".join(parts)), tool_call_id=call_id)
+def _tool_result_message(payload: Mapping[str, JsonValue], *, can_read_artifacts: bool) -> ModelMessage:
+    result = ToolResult.from_payload(payload)
+    evidence = payload.get("evidence")
+    if isinstance(evidence, Mapping) and isinstance(result.output, str) and "artifact_digest" in evidence:
+        result = replace(result, output=artifact_guidance(evidence, result.output, can_read_artifacts))
+    return ModelMessage(role="tool", result=result)

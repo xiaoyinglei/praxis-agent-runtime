@@ -1,62 +1,97 @@
-"""Compare completed workspace reads in a Turn. Never bypass a tool dispatch."""
+"""Resolve durable tool observations once for all Turn-local consumers."""
 
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Sequence
-from dataclasses import replace
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, replace
 
 from praxis.core.context import tool_result_text
 from praxis.protocol.call_history import call_history
 from praxis.protocol.items import Item, ItemKind
 from praxis.protocol.json import canonical_json
+from praxis.protocol.messages import ToolCall
 from praxis.protocol.tools import ToolEffect
 
 
-class ReadObservations:
-    """Index only digests and receipt sequences, rebuilt from the Turn on resume."""
+@dataclass(frozen=True, slots=True)
+class ToolObservation:
+    """An effective receipt, with the exact declaration and any verified dispatch."""
 
-    def __init__(self, turn_id: str, prior: Sequence[Item]) -> None:
+    declaration: Item
+    call: ToolCall
+    dispatch: Item | None
+    result: Item
+
+    @property
+    def builtin(self) -> bool:
+        return self.dispatch is not None and self.dispatch.payload.get("source") == "builtin"
+
+
+def effective_observations(
+    items: Sequence[Item],
+    batch: Sequence[Item],
+    *,
+    after_seq: int,
+) -> dict[int, ToolObservation]:
+    """Pair just the additions unless a late result requires an earlier window."""
+    results = [item for item in batch if item.kind == ItemKind.TOOL_RESULT]
+    if not results:
+        return {}
+    late = any(
+        type(window := item.payload.get("declaration_seq")) is not int or window <= after_seq for item in results
+    )
+    source = items if late else batch
+    history = call_history(source)
+    declarations = {i.seq: i for i in source if i.kind in (ItemKind.MODEL_RESPONSE, ItemKind.OPERATOR_REQUEST)}
+    dispatches = {i.item_id: i for i in source if i.kind == ItemKind.TOOL_DISPATCH}
+    observed: dict[int, ToolObservation] = {}
+    for item in results:
+        owner = history.owners.get(item.seq)
+        if (
+            owner is None
+            or owner[1] not in declarations
+            or owner not in history.results
+            or history.results[owner][0] != item.seq
+        ):
+            continue
+        dispatch_id = item.payload.get("dispatch_id")
+        dispatch = dispatches.get(dispatch_id) if isinstance(dispatch_id, str) else None
+        observed[item.seq] = ToolObservation(declarations[owner[1]], history.declarations[owner], dispatch, item)
+    return observed
+
+
+class ReadObservations:
+    """Track identical successful reads without ever bypassing a dispatch."""
+
+    def __init__(self, turn_id: str) -> None:
         self._turn_id = turn_id
         self._last: dict[bytes, tuple[bytes, int]] = {}
         self._previous: dict[int, int] = {}
-        self._through = 0
-        self.observe(prior)
 
-    def observe(self, items: Sequence[Item]) -> None:
-        """Only compare effective, successful reads of the same target and arguments."""
-        recent = [i for i in items if i.seq > self._through and i.turn_id == self._turn_id]
-        results = [i for i in recent if i.kind == ItemKind.TOOL_RESULT]
-        if not results:
+    def record(self, observation: ToolObservation) -> None:
+        if observation.dispatch is None or not observation.builtin:
             return
-        # A resumed batch can finish a declaration from before the watermark.
-        # In the common case, pair just the newly completed batch.
-        window = recent if all(
-            type(owner := i.payload.get("window_seq")) is int and owner > self._through for i in results
-        ) else items
-        history = call_history(window)
-        calls = {i.item_id: i.payload for i in window if i.kind == ItemKind.TOOL_CALL}
-        for seq, pos in sorted(history.results.values()):
-            item = window[pos]
-            if seq <= self._through or item.turn_id != self._turn_id:
-                continue
-            result = item.payload
-            dispatch = result.get("dispatch_item_id")
-            call = calls.get(dispatch) if isinstance(dispatch, str) else None
-            if (not call or call.get("source") != "builtin" or call.get("idempotent") is not True
-                    or call.get("effects") != (ToolEffect.READ_WORKSPACE,) or call.get("workspace_writable")
-                    or result.get("status") != "ok" or result.get("is_error") or result.get("truncated")
-                    or not isinstance(args := call.get("args_digest"), str)):
-                continue
-            target = canonical_json((call.get("tool_name"), args, call.get("targets")))
-            key = hashlib.sha256(target.encode()).digest()
-            body = canonical_json((result.get("metadata"), result.get("content")))
-            digest = hashlib.sha256(body.encode()).digest()
-            prior = self._last.get(key)
-            if prior and prior[0] == digest:
-                self._previous[seq] = prior[1]
-            self._last[key] = digest, seq
-        self._through = max(i.seq for i in recent)
+        call = observation.dispatch.payload
+        seq, result = observation.result.seq, observation.result.payload
+        if (
+            call.get("idempotent") is not True
+            or call.get("effects") != (ToolEffect.READ_WORKSPACE,)
+            or call.get("workspace_writable")
+            or result.get("status") != "ok"
+            or isinstance(output := result.get("output"), Mapping)
+            and output.get("truncated")
+            or not isinstance(args := call.get("input_hash"), str)
+        ):
+            return
+        target = canonical_json((call.get("name"), args, call.get("targets")))
+        key = hashlib.sha256(target.encode()).digest()
+        body = canonical_json((result.get("evidence"), result.get("output")))
+        digest = hashlib.sha256(body.encode()).digest()
+        prior = self._last.get(key)
+        if prior and prior[0] == digest:
+            self._previous[seq] = prior[1]
+        self._last[key] = digest, seq
 
     def retain(self, visible: Sequence[Item]) -> None:
         """Only prune after a committed checkpoint, never during candidate measurement."""
@@ -89,7 +124,11 @@ class ReadObservations:
                 text = f"[seq:{seq} unchanged from the same read at seq:{previous}]\n{tool_result_text(item.payload)}"
             else:
                 continue
-            visible[index] = replace(item, payload={
-                **item.payload, "content": ({"type": "text", "data": {"text": text}},),
-            })
+            visible[index] = replace(
+                item,
+                payload={
+                    **item.payload,
+                    **({"output": text} if seq in latest or isinstance(item.payload.get("output"), str) else {}),
+                },
+            )
         return matches

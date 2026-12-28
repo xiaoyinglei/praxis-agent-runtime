@@ -27,7 +27,7 @@ from urllib.parse import urlsplit
 import httpx
 
 from praxis.adapters.models.base import WIRE_OWNED_FIELDS, paired_messages, to_openai_tools, wire_json
-from praxis.protocol.json import thaw_json
+from praxis.protocol.json import canonical_json, thaw_json
 from praxis.protocol.models import (
     ModelEvent,
     ModelMessage,
@@ -99,11 +99,11 @@ def to_ollama_messages(messages: Sequence[ModelMessage]) -> list[dict[str, Any]]
     """
     out: list[dict[str, Any]] = []
     for message in messages:
-        entry: dict[str, Any] = {"role": message.role, "content": message.content}
+        content = canonical_json(message.result.value()) if message.result is not None else message.content
+        entry: dict[str, Any] = {"role": message.role, "content": content}
         if message.tool_calls:
             entry["tool_calls"] = [
-                {"function": {"name": call.name, "arguments": thaw_json(call.arguments)}}
-                for call in message.tool_calls
+                {"function": {"name": call.name, "arguments": thaw_json(call.input)}} for call in message.tool_calls
             ]
         out.append(entry)
     return out

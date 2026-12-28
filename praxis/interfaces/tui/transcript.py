@@ -151,9 +151,10 @@ class Transcript:
             self._usage_seq = item.seq
             self.latest_usage = self._read_usage(item.payload.get("usage"))
         if (
-            item.seq > self._plan_seq and item.kind == ItemKind.TOOL_RESULT
-            and item.payload.get("tool_name") == "update_plan"
-            and item.payload.get("status") == "ok" and item.payload.get("is_error") is not True
+            item.seq > self._plan_seq
+            and item.kind == ItemKind.TOOL_RESULT
+            and item.payload.get("name") == "update_plan"
+            and item.payload.get("status") == "ok"
         ):
             self._plan_seq = item.seq
             self._plan = latest_plan((item,))

@@ -52,7 +52,7 @@ def test_read_huge_start_line_yields_to_event_loop(tmp_path: Path) -> None:
 
     result = asyncio.run(scenario())
     assert result.status is ResultStatus.OK
-    assert "line 18999" in result.text  # 跳过 18999 行后从第 19000 行开始
+    assert "line 18999" in result.output["text"]  # 跳过 18999 行后从第 19000 行开始
     assert ticker_ticks >= 10, f"event loop made no progress during skip: {ticker_ticks}"
 
 

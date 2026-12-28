@@ -45,6 +45,7 @@ from typing import Any
 import pytest
 
 from praxis.adapters.mcp.config import StdioServerConfig
+
 # _stdio_parameters 是刻意直取的私有构造点:argv 形态护栏必须钉在"重新引入
 # 旧病灶的那一行"上,而不是只靠运行面探针(见模块 docstring 的盲区说明)。
 from praxis.adapters.mcp.lifecycle import McpConnection, _stdio_parameters, owned_stdio_connection

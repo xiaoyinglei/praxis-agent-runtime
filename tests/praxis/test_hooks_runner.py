@@ -51,9 +51,10 @@ _REQUEST: dict[str, Any] = {
     "thread_id": "thread-1",
     "turn_id": "turn-1",
     "workspace": "/tmp/workspace",
-    "tool_call_id": "call-1",
-    "tool_name": "apply_patch",
-    "arguments": {"path": "a.txt", "text": "héllo"},
+    "declaration_seq": 3,
+    "call_id": "call-1",
+    "name": "apply_patch",
+    "input": {"path": "a.txt", "text": "héllo"},
     "effects": ["write_workspace"],
     "input_revision": 3,
 }

@@ -21,7 +21,7 @@ from praxis.core.locks import thread_execution_lock
 from praxis.core.recovery import PendingCall, classify_pending, sweep
 from praxis.core.statemachine import TurnStatus, transition
 from praxis.protocol.items import Item, ItemKind
-from praxis.protocol.models import ModelToolCall
+from praxis.protocol.messages import ToolCall
 from praxis.protocol.tools import (
     CancellationMode,
     InterruptBehavior,
@@ -29,11 +29,12 @@ from praxis.protocol.tools import (
     Tool,
     ToolDefinition,
     ToolEffect,
-    ToolResult,
+    ToolReturn,
 )
 from praxis.store.log import ItemEntry, Store
 from praxis.store.turns import get_turn
 from tests.praxis.conftest import make_turn
+from tests.praxis.tool_facts import allow_permission
 
 # ---------------------------------------------------------------------------
 # sweep
@@ -147,7 +148,7 @@ def _tool(name: str, *, idempotent: bool) -> Tool:
     return Tool(
         definition=definition,
         validate_input=lambda arguments: arguments,
-        run=lambda arguments, exec_ctx: ToolResult(tool_call_id="c", tool_name=name),
+        run=lambda arguments, exec_ctx: ToolReturn(output=""),
         static_effects=frozenset({ToolEffect.READ_WORKSPACE}),
         resolve_use=lambda arguments: ResolvedUse(effects=frozenset({ToolEffect.READ_WORKSPACE}), targets=()),
         idempotent=idempotent,
@@ -176,7 +177,7 @@ def _model_response(seq: int, calls: object) -> Item:
 
 
 def _call(call_id: str, name: str, arguments: Mapping[str, object] | None = None) -> dict[str, object]:
-    return {"call_id": call_id, "name": name, "arguments": arguments or {}}
+    return {"type": "tool_call", "call_id": call_id, "name": name, "input": arguments or {}}
 
 
 _TOOLS: Mapping[str, Tool] = {
@@ -206,7 +207,7 @@ def test_classify_pending_not_started_uses_last_response() -> None:
     pending = classify_pending(items, _TOOLS)
     assert pending == [
         PendingCall(
-            call=ModelToolCall(call_id="c1", name="read_file", arguments={"path": "a.md"}),
+            call=ToolCall(call_id="c1", name="read_file", input={"path": "a.md"}),
             started=False,
             idempotent=True,
         )
@@ -216,12 +217,16 @@ def test_classify_pending_not_started_uses_last_response() -> None:
 def test_classify_started_true_when_tool_call_item_exists() -> None:
     items = [
         _model_response(1, [_call("c1", "write_file", {"path": "a.md"})]),
-        _item(2, ItemKind.TOOL_CALL.value, {"call_id": "c1", "tool_name": "write_file", "arguments": {"path": "a.md"}}),
+        _item(
+            2,
+            ItemKind.TOOL_DISPATCH.value,
+            {"permission": allow_permission(), "declaration_seq": 1, "call_id": "c1", "name": "write_file", "input": {"path": "a.md"}},
+        ),
     ]
     pending = classify_pending(items, _TOOLS)
     assert pending == [
         PendingCall(
-            call=ModelToolCall(call_id="c1", name="write_file", arguments={"path": "a.md"}),
+            call=ToolCall(call_id="c1", name="write_file", input={"path": "a.md"}),
             started=True,
             idempotent=False,  # 非幂等工具:续跑前必须先人工确认
         )
@@ -234,8 +239,14 @@ def test_classify_excludes_call_ids_with_tool_result() -> None:
             1,
             [_call("c1", "read_file"), _call("c2", "read_file")],
         ),
-        _item(2, ItemKind.TOOL_CALL.value, {"call_id": "c1", "tool_name": "read_file", "arguments": {}}),
-        _item(3, ItemKind.TOOL_RESULT.value, {"call_id": "c1", "status": "ok"}),
+        _item(
+            2, ItemKind.TOOL_DISPATCH.value, {"permission": allow_permission(), "declaration_seq": 1, "call_id": "c1", "name": "read_file", "input": {}}
+        ),
+        _item(
+            3,
+            ItemKind.TOOL_RESULT.value,
+            {"call_id": "c1", "declaration_seq": 1, "status": "ok", "dispatch_id": "item-2", "output": "read"},
+        ),
     ]
     pending = classify_pending(items, _TOOLS)
     assert [p.call.call_id for p in pending] == ["c2"]  # c1 已有结果,被排除
@@ -252,7 +263,9 @@ def test_classify_uses_last_model_response_only() -> None:
     items = [
         _model_response(1, [_call("c1", "read_file")]),  # 没有任何 result——但已被取代
         _model_response(3, [_call("c2", "write_file", {"path": "b.md"})]),
-        _item(4, ItemKind.TOOL_CALL.value, {"call_id": "c2", "tool_name": "write_file", "arguments": {}}),
+        _item(
+            4, ItemKind.TOOL_DISPATCH.value, {"permission": allow_permission(), "declaration_seq": 3, "call_id": "c2", "name": "write_file", "input": {}}
+        ),
     ]
     pending = classify_pending(items, _TOOLS)
     assert [(p.call.call_id, p.started) for p in pending] == [("c2", True)]
@@ -268,8 +281,19 @@ def test_classify_mixed_statuses_preserve_order() -> None:
                 _call("c3", "read_file"),
             ],
         ),
-        _item(2, ItemKind.TOOL_RESULT.value, {"call_id": "c1", "status": "ok"}),
-        _item(3, ItemKind.TOOL_CALL.value, {"call_id": "c3", "tool_name": "read_file", "arguments": {}}),
+        _item(
+            2,
+            ItemKind.TOOL_RESULT.value,
+            {
+                "call_id": "c1",
+                "declaration_seq": 1,
+                "status": "error",
+                "error": {"code": "invalid_input", "message": "bad"},
+            },
+        ),
+        _item(
+            3, ItemKind.TOOL_DISPATCH.value, {"permission": allow_permission(), "declaration_seq": 1, "call_id": "c3", "name": "read_file", "input": {}}
+        ),
     ]
     pending = classify_pending(items, _TOOLS)
     assert [(p.call.call_id, p.started, p.idempotent) for p in pending] == [
@@ -282,14 +306,14 @@ def test_classify_accepts_frozen_shapes() -> None:
     """Store 读出的 payload 是冻结形态:tool_calls=tuple,条目=mappingproxy。"""
     frozen_calls = (
         MappingProxyType(
-            {"call_id": "c1", "name": "read_file", "arguments": MappingProxyType({"path": "x"})}
+            {"type": "tool_call", "call_id": "c1", "name": "read_file", "input": MappingProxyType({"path": "x"})}
         ),
     )
     items = [_item(1, ItemKind.MODEL_RESPONSE.value, {"content": "", "tool_calls": frozen_calls})]
     pending = classify_pending(items, _TOOLS)
     assert len(pending) == 1
-    assert pending[0].call == ModelToolCall(call_id="c1", name="read_file", arguments={"path": "x"})
-    assert dict(pending[0].call.arguments) == {"path": "x"}
+    assert pending[0].call == ToolCall(call_id="c1", name="read_file", input={"path": "x"})
+    assert dict(pending[0].call.input) == {"path": "x"}
 
 
 def test_classify_skips_malformed_entries() -> None:
@@ -301,16 +325,16 @@ def test_classify_skips_malformed_entries() -> None:
                 "not-a-mapping",
                 {"call_id": 7, "name": "read_file"},  # call_id 非 str
                 {"name": "read_file"},  # 缺 call_id
-                {"call_id": "c1", "arguments": {"path": "a"}},  # 缺 name
+                {"call_id": "c1", "input": {"path": "a"}},  # 缺 name
                 _call("c2", "read_file", "not-a-mapping"),  # arguments 非 mapping → {}
             ],
         )
     ]
     pending = classify_pending(items, _TOOLS)
-    assert [(p.call.call_id, dict(p.call.arguments)) for p in pending] == [("c2", {})]
+    assert pending == []  # malformed declaration invalidates the batch
 
 
 def test_pending_call_is_frozen() -> None:
-    pc = PendingCall(call=ModelToolCall(call_id="c", name="n", arguments={}), started=False, idempotent=False)
+    pc = PendingCall(call=ToolCall(call_id="c", name="n", input={}), started=False, idempotent=False)
     with pytest.raises(FrozenInstanceError):
         pc.started = True  # type: ignore[misc]

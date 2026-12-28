@@ -120,13 +120,29 @@ def test_public_resume_reuses_original_web_budget_and_workspace_policy(tmp_path:
         "network": {"decision": "ask", "denied_domains": [_BLOCKED]},
     })
     _write_json(cli.db.parent / "permissions.json", declared.model_dump(mode="json"))
-    initial = _write_json(tmp_path / "initial.json", [
-        {"content": "", "tool_calls": [
-            # The host has no search provider, so the normal dispatch settles before any network access.
-            {"call_id": "search-first", "name": "web_search", "arguments": {"query": "synthetic initial search"}},
-            {"call_id": "approve-write", "name": "write", "arguments": {"path": "origin.txt", "content": "approved"}},
-        ]},
-    ])
+    initial = _write_json(
+        tmp_path / "initial.json",
+        [
+            {
+                "content": "",
+                "tool_calls": [
+                    # The host has no search provider, so the normal dispatch settles before any network access.
+                    {
+                        "type": "tool_call",
+                        "call_id": "search-first",
+                        "name": "web_search",
+                        "input": {"query": "synthetic initial search"},
+                    },
+                    {
+                        "type": "tool_call",
+                        "call_id": "approve-write",
+                        "name": "write",
+                        "input": {"path": "origin.txt", "content": "approved"},
+                    },
+                ],
+            },
+        ],
+    )
     _run(cli, "run", "Use the original permissions.", "--tool-mode", "full", "--thread", _THREAD,
          "--scripted", str(initial), code=2)
     controls = open_session_controls(cli.workspace, thread_id=_THREAD, read_only=True)
@@ -136,7 +152,7 @@ def test_public_resume_reuses_original_web_budget_and_workspace_policy(tmp_path:
         assert approval.call_id == "approve-write"
         assert turn.binding["budget"] == {"web_requests": 1, "browser_requests": 64}
         first, = [item for item in controls.items() if item.kind == ItemKind.TOOL_RESULT]
-        assert (first.payload["call_id"], first.payload["error_code"]) == ("search-first", "web_search_unconfigured")
+        assert (first.payload["call_id"], first.payload["error"]["code"]) == ("search-first", "web_search_unconfigured")
 
         caller_root = tmp_path / "caller"
         caller_root.mkdir()
@@ -144,13 +160,29 @@ def test_public_resume_reuses_original_web_budget_and_workspace_policy(tmp_path:
         caller.env.update(cli.env)
         # The caller's declaration would ask rather than deny this fixture URL. Both paths avoid egress.
         _write_json(caller.db.parent / "permissions.json", PermissionPolicy().model_dump(mode="json"))
-        resumed = _write_json(tmp_path / "resumed.json", [
-            {"content": "", "tool_calls": [
-                {"call_id": "blocked-url", "name": "web_fetch", "arguments": {"url": f"https://{_BLOCKED}/"}},
-                {"call_id": "search-later", "name": "web_search", "arguments": {"query": "synthetic followup"}},
-            ]},
-            {"content": "resumed the original turn"},
-        ])
+        resumed = _write_json(
+            tmp_path / "resumed.json",
+            [
+                {
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "type": "tool_call",
+                            "call_id": "blocked-url",
+                            "name": "web_fetch",
+                            "input": {"url": f"https://{_BLOCKED}/"},
+                        },
+                        {
+                            "type": "tool_call",
+                            "call_id": "search-later",
+                            "name": "web_search",
+                            "input": {"query": "synthetic followup"},
+                        },
+                    ],
+                },
+                {"content": "resumed the original turn"},
+            ],
+        )
         args = (
             "resume", turn.turn_id, "--thread", _THREAD, "--db-path", str(cli.db),
             "--allow", approval.call_id, "--scripted", str(resumed),
@@ -174,10 +206,11 @@ def test_public_resume_reuses_original_web_budget_and_workspace_policy(tmp_path:
         items = controls.items()
         results = {item.payload["call_id"]: item.payload for item in items if item.kind == ItemKind.TOOL_RESULT}
         assert results["blocked-url"]["status"] == "denied"
-        assert "network denied" in results["blocked-url"]["error_message"]
-        assert results["search-later"]["error_code"] == "web_request_budget_exceeded"
-        assert [item.payload["call_id"] for item in items if item.kind == ItemKind.TOOL_CALL] == [
-            "search-first", "approve-write",
+        assert "network denied" in results["blocked-url"]["error"]["message"]
+        assert results["search-later"]["error"]["code"] == "web_request_budget_exceeded"
+        assert [item.payload["call_id"] for item in items if item.kind == ItemKind.TOOL_DISPATCH] == [
+            "search-first",
+            "approve-write",
         ]
     finally:
         controls.close()

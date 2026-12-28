@@ -39,8 +39,9 @@ from praxis.adapters.web.tools import (
     create_web_fetch_tools,
 )
 from praxis.core.events import EventBus
-from praxis.core.pipeline import ExecCtx, execute
+from praxis.core.pipeline import ExecCtx
 from praxis.protocol.items import ItemKind
+from praxis.protocol.messages import ToolCall
 from praxis.protocol.permission import PermissionContext
 from praxis.protocol.policy import NetworkPolicy, PermissionPolicy, ToolRule
 from praxis.protocol.sandbox import ToolExecContext
@@ -49,7 +50,6 @@ from praxis.protocol.tools import (
     InterruptBehavior,
     ResultStatus,
     Tool,
-    ToolCall,
     ToolEffect,
     ToolSource,
     ToolValidationError,
@@ -65,6 +65,7 @@ from tests.praxis.test_web_urls_dns import (
     make_client,
     response_chunks,
 )
+from tests.praxis.tool_facts import dispatch
 
 URL = "https://example.com/page"
 _ABSENT_KEYS = {
@@ -237,10 +238,10 @@ def test_integral_float_integer_arguments_are_coerced() -> None:
         content_type="text/plain; charset=utf-8",
         arguments={"start_line": 2.0, "max_lines": 100.0, "max_bytes": 4_096.0},
     )
-    assert float_result.is_error is False
-    assert float_result.text == int_result.text
-    assert float_result.metadata == int_result.metadata
-    assert int_result.text.splitlines()[0] == "2: line 2"
+    assert float_result.error is None
+    assert float_result.output["text"] == int_result.output["text"]
+    assert float_result.evidence == int_result.evidence
+    assert int_result.output["text"].splitlines()[0] == "2: line 2"
 
 
 def test_invalid_url_precheck_is_legacy_shaped_invalid_input() -> None:
@@ -267,20 +268,20 @@ def test_html_extraction_strips_noise_and_keeps_block_breaks() -> None:
         b"</body></html>"
     )
     result, _ = fetch(body)
-    assert result.is_error is False
-    assert result.text.splitlines() == ["1: Hello world.", "2: ", "3: 第二段"]
+    assert (result.error is not None) is False
+    assert result.output["text"].splitlines() == ["1: Hello world.", "2: ", "3: 第二段"]
     for noise in ("TITLENOISE", "NAVNOISE", "ASIDENOISE", "SCRIPTNOISE"):
-        assert noise not in result.text
-    assert result.metadata["line_count"] == 3
-    assert result.metadata["start_line"] == 1
-    assert result.metadata["end_line"] == 3
-    assert result.metadata["truncated"] is False
-    assert result.metadata["source_truncated"] is False
+        assert noise not in result.output["text"]
+    assert result.evidence["line_count"] == 3
+    assert result.evidence["start_line"] == 1
+    assert result.evidence["end_line"] == 3
+    assert result.evidence["truncated"] is False
+    assert result.evidence["source_truncated"] is False
 
 
 def test_metadata_keys_are_exactly_the_brief_set() -> None:
     result, _ = fetch(b"<p>hello</p>")
-    assert set(result.metadata) == {
+    assert set(result.evidence) == {
         "content_type",
         "final_url",
         "total_bytes",
@@ -290,25 +291,25 @@ def test_metadata_keys_are_exactly_the_brief_set() -> None:
         "start_line",
         "end_line",
     }
-    assert result.metadata["content_type"] == "text/html; charset=utf-8"
-    assert result.metadata["final_url"] == URL
-    assert result.metadata["total_bytes"] == len(b"<p>hello</p>")
+    assert result.evidence["content_type"] == "text/html; charset=utf-8"
+    assert result.evidence["final_url"] == URL
+    assert result.evidence["total_bytes"] == len(b"<p>hello</p>")
 
 
 def test_non_html_text_passthrough() -> None:
     body = "第一行\n第二行 日本語\n".encode()
     result, _ = fetch(body, content_type="text/plain; charset=utf-8")
-    assert result.is_error is False
-    assert result.text.splitlines() == ["1: 第一行", "2: 第二行 日本語"]
-    assert result.metadata["total_bytes"] == len(body)
+    assert (result.error is not None) is False
+    assert result.output["text"].splitlines() == ["1: 第一行", "2: 第二行 日本語"]
+    assert result.evidence["total_bytes"] == len(body)
 
 
 def test_json_passthrough() -> None:
     body = b'{"k": "v"}'
     result, _ = fetch(body, content_type="application/json")
-    assert result.is_error is False
-    assert "1: " in result.text
-    assert '{"k": "v"}' in result.text
+    assert (result.error is not None) is False
+    assert "1: " in result.output["text"]
+    assert '{"k": "v"}' in result.output["text"]
 
 
 @pytest.mark.parametrize(
@@ -321,14 +322,14 @@ def test_json_passthrough() -> None:
 )
 def test_unsupported_or_binary_content_rejected(body: bytes, content_type: str) -> None:
     result, _ = fetch(body, content_type=content_type)
-    assert result.is_error is True
+    assert (result.error is not None) is True
     assert result.status is ResultStatus.ERROR
-    assert result.error_code == "web_fetch_failed:web_content_unsupported"
+    assert result.error.code == "web_fetch_failed:web_content_unsupported"
 
 
 def test_empty_html_maps_web_content_empty() -> None:
     result, _ = fetch(b"<html><script>only noise</script></html>")
-    assert result.error_code == "web_fetch_failed:web_content_empty"
+    assert result.error.code == "web_fetch_failed:web_content_empty"
 
 
 def test_gzip_page_decodes_and_reports_decoded_bytes() -> None:
@@ -348,19 +349,19 @@ def test_gzip_page_decodes_and_reports_decoded_bytes() -> None:
         ]
     )
     result = run_tool(tool, {})
-    assert result.is_error is False
-    assert "1: gzip page" in result.text
-    assert result.metadata["total_bytes"] == len(html)
+    assert (result.error is not None) is False
+    assert "1: gzip page" in result.output["text"]
+    assert result.evidence["total_bytes"] == len(html)
 
 
 def test_source_extraction_cap_200_000_characters() -> None:
     body = ("x" * 99 + "\n").encode() * 3_000
     assert len(body) > MAX_SOURCE_CHARACTERS
     result, _ = fetch(body, content_type="text/plain; charset=utf-8")
-    assert result.is_error is False
-    assert result.metadata["source_truncated"] is True
-    assert result.metadata["line_count"] <= MAX_SOURCE_CHARACTERS // 99 + 2
-    assert result.metadata["total_bytes"] == len(body)
+    assert (result.error is not None) is False
+    assert result.evidence["source_truncated"] is True
+    assert result.evidence["line_count"] <= MAX_SOURCE_CHARACTERS // 99 + 2
+    assert result.evidence["total_bytes"] == len(body)
 
 
 # ---------------------------------------------------------------------------
@@ -376,14 +377,12 @@ def test_line_window_across_multibyte_text() -> None:
         content_type="text/plain; charset=utf-8",
         arguments={"start_line": 3, "max_lines": 5},
     )
-    assert result.is_error is False
-    assert result.text.splitlines() == [
-        f"{number}: {lines[number - 1]}" for number in range(3, 8)
-    ]
-    assert result.metadata["line_count"] == 30
-    assert result.metadata["start_line"] == 3
-    assert result.metadata["end_line"] == 7
-    assert result.metadata["truncated"] is True
+    assert (result.error is not None) is False
+    assert result.output["text"].splitlines() == [f"{number}: {lines[number - 1]}" for number in range(3, 8)]
+    assert result.evidence["line_count"] == 30
+    assert result.evidence["start_line"] == 3
+    assert result.evidence["end_line"] == 7
+    assert result.evidence["truncated"] is True
 
 
 def test_max_bytes_is_utf8_byte_budget_and_cursor_continues() -> None:
@@ -394,35 +393,35 @@ def test_max_bytes_is_utf8_byte_budget_and_cursor_continues() -> None:
         content_type="text/plain; charset=utf-8",
         arguments={"max_bytes": 4_096, "max_lines": 500},
     )
-    assert result.is_error is False
-    assert len(result.text.encode("utf-8")) <= 4_096
-    assert result.metadata["end_line"] < result.metadata["line_count"]
-    assert result.metadata["truncated"] is True
-    next_start = result.metadata["end_line"] + 1
+    assert (result.error is not None) is False
+    assert len(result.output["text"].encode("utf-8")) <= 4_096
+    assert result.evidence["end_line"] < result.evidence["line_count"]
+    assert result.evidence["truncated"] is True
+    next_start = result.evidence["end_line"] + 1
     continued, _ = fetch(
         body,
         content_type="text/plain; charset=utf-8",
         arguments={"start_line": next_start, "max_lines": 1},
     )
-    assert continued.text == f"{next_start}: {lines[next_start - 1]}"
+    assert continued.output["text"] == f"{next_start}: {lines[next_start - 1]}"
 
 
 def test_default_max_bytes_and_max_lines() -> None:
     # 默认 12000 字节:200 字节 × 100 行 ⇒ 约 60 行。
     body = ("x" * 199 + "\n").encode() * 100
     default_result, _ = fetch(body, content_type="text/plain; charset=utf-8")
-    assert len(default_result.text.encode("utf-8")) <= DEFAULT_MAX_BYTES
+    assert len(default_result.output["text"].encode("utf-8")) <= DEFAULT_MAX_BYTES
     assert DEFAULT_MAX_BYTES == 12_000
-    assert default_result.metadata["truncated"] is True
+    assert default_result.evidence["truncated"] is True
     wide_result, _ = fetch(
         body, content_type="text/plain; charset=utf-8", arguments={"max_bytes": 16_000}
     )
-    assert wide_result.metadata["end_line"] > default_result.metadata["end_line"]
+    assert wide_result.evidence["end_line"] > default_result.evidence["end_line"]
     # 默认 100 行:300 条短行 ⇒ 恰 100 行。
     short_body = "\n".join(f"line {index}" for index in range(300)).encode()
     lines_result, _ = fetch(short_body, content_type="text/plain; charset=utf-8")
-    assert lines_result.metadata["end_line"] == DEFAULT_MAX_LINES == 100
-    assert lines_result.metadata["truncated"] is True
+    assert lines_result.evidence["end_line"] == DEFAULT_MAX_LINES == 100
+    assert lines_result.evidence["truncated"] is True
 
 
 def test_long_physical_line_wraps_at_512_characters() -> None:
@@ -432,19 +431,19 @@ def test_long_physical_line_wraps_at_512_characters() -> None:
         content_type="text/plain; charset=utf-8",
         arguments={"start_line": 2, "max_lines": 1},
     )
-    assert result.metadata["line_count"] == 3
-    rendered = result.text.splitlines()[0]
+    assert result.evidence["line_count"] == 3
+    rendered = result.output["text"].splitlines()[0]
     assert rendered.startswith("2: ")
     assert len(rendered) == len("2: ") + MAX_VIRTUAL_LINE_CHARACTERS
-    assert result.metadata["end_line"] == 2
+    assert result.evidence["end_line"] == 2
 
 
 def test_start_line_past_end_is_bounded_error() -> None:
     result, _ = fetch(
         b"a\nb\nc", content_type="text/plain; charset=utf-8", arguments={"start_line": 10}
     )
-    assert result.error_code == "web_fetch_failed:web_line_out_of_range"
-    assert result.is_error is True
+    assert result.error.code == "web_fetch_failed:web_line_out_of_range"
+    assert (result.error is not None) is True
 
 
 # ---------------------------------------------------------------------------
@@ -458,8 +457,8 @@ def test_authorize_denied_maps_denied_without_connecting() -> None:
 
     result, backend = fetch(b"<p>never</p>", authorize=deny)
     assert result.status is ResultStatus.ERROR
-    assert result.error_code == "denied"
-    assert "approval required" in result.error_message
+    assert result.error.code == "denied"
+    assert "approval required" in result.error.message
     assert backend.connects == []
 
 
@@ -474,8 +473,8 @@ def test_ask_authorizer_from_t11_denies_fetch_without_connecting() -> None:
         authorize=make_web_authorizer(lambda: ctx),
     )
     result = run_tool(tool, {})
-    assert result.error_code == "denied"
-    assert "approval required for example.com" in result.error_message
+    assert result.error.code == "denied"
+    assert "approval required for example.com" in result.error.message
     assert backend.connects == []
 
 
@@ -487,7 +486,7 @@ def test_malformed_redirect_location_maps_invalid_redirect() -> None:
         ]
     )
     result = run_tool(tool, {})
-    assert result.error_code == "web_fetch_failed:invalid_redirect"
+    assert result.error.code == "web_fetch_failed:invalid_redirect"
     assert len(backend.connects) == 1
 
 
@@ -498,7 +497,7 @@ def test_too_many_redirects_maps() -> None:
     ]
     tool, _ = make_tool(streams)
     result = run_tool(tool, {})
-    assert result.error_code == "web_fetch_failed:too_many_redirects"
+    assert result.error.code == "web_fetch_failed:too_many_redirects"
 
 
 def test_redirect_to_private_url_maps_invalid_url() -> None:
@@ -509,7 +508,7 @@ def test_redirect_to_private_url_maps_invalid_url() -> None:
         ]
     )
     result = run_tool(tool, {})
-    assert result.error_code == "web_fetch_failed:invalid_url"
+    assert result.error.code == "web_fetch_failed:invalid_url"
     assert len(backend.connects) == 1
 
 
@@ -525,15 +524,15 @@ def test_timeout_maps_web_fetch_failed_timeout() -> None:
     )
     (tool,) = create_web_fetch_tools(client, limits=WebLimits())
     result = run_tool(tool, {})
-    assert result.error_code == "web_fetch_failed:timeout"
+    assert result.error.code == "web_fetch_failed:timeout"
 
 
 def test_non_2xx_maps_legacy_http_error() -> None:
     tool, _ = make_tool([page(b"missing", status="404 Not Found")])
     result = run_tool(tool, {})
-    assert result.error_code == "web_fetch_failed:http_error"
-    assert "404" in result.error_message
-    assert "missing" not in result.text
+    assert result.error.code == "web_fetch_failed:http_error"
+    assert "404" in result.error.message
+    assert "missing" not in result.error.message
 
 
 # ---------------------------------------------------------------------------
@@ -565,9 +564,9 @@ def test_timeout_arg_forwarded_and_clamped_by_limits_and_tool_budget() -> None:
     # 宿主上限高于工具级 75s:120s 请求必须夹到 75s(不是 120,也不是宿主上限)。
     client = RecordingClient()
     (tool,) = create_web_fetch_tools(client, limits=WebLimits(timeout_seconds=120))  # type: ignore[arg-type]
-    assert run_tool(tool, {}).is_error is False
-    assert run_tool(tool, {"timeout_seconds": 120}).is_error is False
-    assert run_tool(tool, {"timeout_seconds": 5}).is_error is False
+    assert run_tool(tool, {}).error is None
+    assert run_tool(tool, {"timeout_seconds": 120}).error is None
+    assert run_tool(tool, {"timeout_seconds": 5}).error is None
     assert client.timeouts == [45.0, 75.0, 5.0]
 
     # 宿主上限低于 75s:宿主硬上限胜出(模型参数不能抬高 limits)。
@@ -585,8 +584,8 @@ def test_excerpt_budget_clamped_by_host_limits() -> None:
         arguments={"max_bytes": 16_000},
         tool_limits=WebLimits(max_bytes=4_096),
     )
-    assert len(result.text.encode("utf-8")) <= 4_096
-    assert result.metadata["truncated"] is True
+    assert len(result.output["text"].encode("utf-8")) <= 4_096
+    assert result.evidence["truncated"] is True
 
 
 # ---------------------------------------------------------------------------
@@ -624,13 +623,13 @@ def make_exec_ctx(
 def test_pipeline_happy_path_executes_tool(store: Store, workspace: Path) -> None:
     tool, _ = make_tool([page(b"<p>pipeline hello</p>")])
     ctx = make_exec_ctx(store, workspace, tool)
-    result = asyncio.run(execute(ToolCall("c1", WEB_FETCH_TOOL_NAME, {"url": URL}), ctx))
+    result = asyncio.run(dispatch(ToolCall("c1", WEB_FETCH_TOOL_NAME, {"url": URL}), ctx))
     assert result.status is ResultStatus.OK
-    assert result.is_error is False
-    assert "pipeline hello" in result.text
-    assert result.metadata["final_url"] == URL
+    assert (result.error is not None) is False
+    assert "pipeline hello" in result.output["text"]
+    assert result.evidence["final_url"] == URL
     kinds = [item.kind for item in store.read_turn_items(ctx.turn_id)]
-    assert kinds == [ItemKind.TOOL_CALL, ItemKind.TOOL_RESULT]
+    assert kinds == [ItemKind.OPERATOR_REQUEST, ItemKind.TOOL_DISPATCH, ItemKind.TOOL_RESULT]
 
 
 def test_pipeline_denied_path_executes_authorizer_denial(store: Store, workspace: Path) -> None:
@@ -641,30 +640,28 @@ def test_pipeline_denied_path_executes_authorizer_denial(store: Store, workspace
         [FakeStream(response_chunks(body=b"never"))], authorize=deny
     )
     ctx = make_exec_ctx(store, workspace, tool)
-    result = asyncio.run(execute(ToolCall("c1", WEB_FETCH_TOOL_NAME, {"url": URL}), ctx))
+    result = asyncio.run(dispatch(ToolCall("c1", WEB_FETCH_TOOL_NAME, {"url": URL}), ctx))
     assert result.status is ResultStatus.ERROR
-    assert result.error_code == "denied"
+    assert result.error.code == "denied"
     assert backend.connects == []
     kinds = [item.kind for item in store.read_turn_items(ctx.turn_id)]
-    assert kinds == [ItemKind.TOOL_CALL, ItemKind.TOOL_RESULT]
+    assert kinds == [ItemKind.OPERATOR_REQUEST, ItemKind.TOOL_DISPATCH, ItemKind.TOOL_RESULT]
 
 
 def test_pipeline_invalid_url_is_invalid_input_before_decide(store: Store, workspace: Path) -> None:
     tool, backend = make_tool([FakeStream(response_chunks(body=b"never"))])
     ctx = make_exec_ctx(store, workspace, tool)
-    result = asyncio.run(
-        execute(ToolCall("c1", WEB_FETCH_TOOL_NAME, {"url": "https://127.0.0.1/"}), ctx)
-    )
-    assert result.is_error is True
+    result = asyncio.run(dispatch(ToolCall("c1", WEB_FETCH_TOOL_NAME, {"url": "https://127.0.0.1/"}), ctx))
+    assert (result.error is not None) is True
     assert result.status is ResultStatus.ERROR
-    assert result.error_code == "invalid_input"
-    assert (
-        "a public HTTP(S) URL without credentials on port 80 or 443 is required"
-        in result.text
-    )
+    assert result.error.code == "invalid_input"
+    assert "a public HTTP(S) URL without credentials on port 80 or 443 is required" in result.error.message
     assert backend.connects == []
     # 校验失败不形成 tool_call item(未 dispatch)。
-    assert [item.kind for item in store.read_turn_items(ctx.turn_id)] == [ItemKind.TOOL_RESULT]
+    assert [item.kind for item in store.read_turn_items(ctx.turn_id)] == [
+        ItemKind.OPERATOR_REQUEST,
+        ItemKind.TOOL_RESULT,
+    ]
 
 
 def test_pipeline_externalizes_oversized_output_to_artifact(
@@ -677,13 +674,15 @@ def test_pipeline_externalizes_oversized_output_to_artifact(
     small = replace(tool, max_model_output_bytes=1_024)
     artifacts = ArtifactStore(tmp_path / "artifacts")
     ctx = make_exec_ctx(store, workspace, small, artifacts=artifacts)
-    result = asyncio.run(execute(ToolCall("c1", WEB_FETCH_TOOL_NAME, {"url": URL}), ctx))
+    result = asyncio.run(dispatch(ToolCall("c1", WEB_FETCH_TOOL_NAME, {"url": URL}), ctx))
     assert result.status is ResultStatus.OK
-    assert result.truncated is True
-    assert "artifact://" in result.text
-    digest = result.metadata["artifact_digest"]
+    assert result.evidence["output_truncated"] is True
+    assert "artifact://" in result.output
+    digest = result.evidence["artifact_digest"]
     assert isinstance(digest, str)
     full = artifacts.get(digest)
     assert full is not None
-    assert full.decode("utf-8").startswith("1: line line")
-    assert result.metadata["artifact_bytes"] == len(full)
+    import json
+
+    assert json.loads(full)["text"].startswith("1: line line")
+    assert result.evidence["artifact_bytes"] == len(full)

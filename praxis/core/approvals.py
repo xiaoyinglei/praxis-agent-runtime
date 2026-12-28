@@ -16,24 +16,20 @@ from praxis.store.turns import Turn
 
 
 def current_pause(items: Sequence[Item]) -> tuple[int, tuple[Item, ...]] | None:
-    """Return the approval pause and the request it references (with legacy fallback)."""
-    statuses = [item for item in items if item.kind == ItemKind.TURN_STATUS]
-    if not statuses:
+    """Only the request explicitly bound to this pause may be decided."""
+    pause = next((item for item in reversed(items) if item.kind == ItemKind.TURN_STATUS), None)
+    if pause is None:
         return None
-    pause = statuses[-1]
     if pause.payload.get("to") != "paused" or pause.payload.get("reason") != "approval_required":
         return None
     linked = pause.payload.get("approval_request_seq")
-    if type(linked) is int:
-        return pause.seq, tuple(
-            item for item in items if item.kind == ItemKind.APPROVAL_REQUEST and item.seq == linked
-        )
-    previous_seq = statuses[-2].seq if len(statuses) > 1 else 0
+    if type(linked) is not int or not 0 < linked < pause.seq:
+        return None
     requests = tuple(
         item for item in items
-        if item.kind == ItemKind.APPROVAL_REQUEST and previous_seq < item.seq < pause.seq
+        if item.kind == ItemKind.APPROVAL_REQUEST and item.seq == linked and item.turn_id == pause.turn_id
     )
-    return pause.seq, requests
+    return (pause.seq, requests) if len(requests) == 1 else None
 
 
 def decision_for_request(items: Sequence[Item], request_seq: int) -> Item | None:
@@ -71,18 +67,18 @@ def ready_approvals(turn: Turn, items: Sequence[Item]) -> tuple[ReadyApproval, .
 
 def validate_request_tx(conn: Connection, request: Item) -> None:
     call_id = request.payload.get("call_id")
-    window_seq = request.payload.get("window_seq")
-    args = request.payload.get("arguments")
+    window_seq = request.payload.get("declaration_seq")
+    args = request.payload.get("input")
     declaration = (
         read_declared_call_tx(conn, request.turn_id, call_id, window_seq, open_only=True)
         if request.turn_id is not None and isinstance(call_id, str) and type(window_seq) is int else None
     )
     if (
         declaration is None
-        or declaration.tool_name != request.payload.get("tool_name")
+        or declaration.tool_name != request.payload.get("name")
         or declaration.dispatch_item_id is not None
         or not isinstance(args, Mapping)
-        or args_digest(args) != request.payload.get("args_digest")
+        or args_digest(args) != request.payload.get("input_hash")
     ):
         raise ValueError(f"invalid approval request {request.seq}: declaration window or argument digest mismatch")
 
@@ -96,7 +92,7 @@ def record_decision(
     revision: str,
     existing: Item | None,
     *,
-    source: Literal["human", "model"] = "human",
+    source: Literal["user", "model"] = "user",
     review_seq: int | None = None,
     authorization_seq: int | None = None,
 ) -> int:
@@ -104,19 +100,19 @@ def record_decision(
     if verdict not in ("allow", "deny"):
         raise ValueError(f"approval verdict must be allow/deny, got {verdict!r}")
     if existing is not None:
-        if existing.payload.get("verdict") != verdict:
+        if existing.payload.get("decision") != verdict:
             raise ValueError(f"approval conflict: request {request.seq} already has a different verdict")
         return existing.seq
     payload: dict[str, JsonValue] = {
         "request_seq": request.seq,
         "pause_seq": pause_seq,
         "call_id": request.payload["call_id"],
-        "verdict": verdict,
-        "args_digest": request.payload["args_digest"],
+        "decision": verdict,
+        "input_hash": request.payload["input_hash"],
         "destination": "once",
         "source": source,
         "policy_revision": revision,
-        "window_seq": request.payload["window_seq"],
+        "declaration_seq": request.payload["declaration_seq"],
     }
     if review_seq is not None:
         payload["review_seq"] = review_seq
@@ -138,24 +134,31 @@ def consume_decision(
     *,
     outcome: Literal["accepted", "stale_revision", "mode_recheck"],
 ) -> None:
-    append_items_tx(conn, turn.thread_id, turn.turn_id, [ItemEntry(
-        kind=ItemKind.APPROVAL_CONSUMED,
-        payload={
-            "request_seq": request.seq,
-            "pause_seq": pause_seq,
-            "decision_seq": decision_seq,
-            "call_id": request.payload["call_id"],
-            "window_seq": request.payload["window_seq"],
-            "outcome": outcome,
-        },
-    )])
+    append_items_tx(
+        conn,
+        turn.thread_id,
+        turn.turn_id,
+        [
+            ItemEntry(
+                kind=ItemKind.APPROVAL_CONSUMED,
+                payload={
+                    "request_seq": request.seq,
+                    "pause_seq": pause_seq,
+                    "decision_seq": decision_seq,
+                    "call_id": request.payload["call_id"],
+                    "declaration_seq": request.payload["declaration_seq"],
+                    "outcome": outcome,
+                },
+            )
+        ],
+    )
 
 
 def matches_window(item: Item, call_id: str, window_seq: int | None) -> bool:
     return (
         item.payload.get("call_id") == call_id
-        and "window_seq" in item.payload
-        and item.payload["window_seq"] == window_seq
+        and "declaration_seq" in item.payload
+        and item.payload["declaration_seq"] == window_seq
     )
 
 
@@ -183,14 +186,14 @@ def pending_approval_summaries(
         if item.kind != ItemKind.APPROVAL_DECISION:
             continue
         call_id = item.payload.get("call_id")
-        digest = item.payload.get("args_digest")
+        digest = item.payload.get("input_hash")
         revision = item.payload.get("policy_revision")
-        window = item.payload.get("window_seq")
+        window = item.payload.get("declaration_seq")
         if (
             isinstance(call_id, str)
             and isinstance(digest, str)
             and revision == policy_revision
-            and "window_seq" in item.payload
+            and "declaration_seq" in item.payload
             and (window is None or type(window) is int)
         ):
             request_seq = item.payload.get("request_seq")
@@ -208,11 +211,11 @@ def pending_approval_summaries(
     pending: dict[str, ApprovalSummary] = {}
     for call_id, item in latest_requests.items():
         payload = item.payload
-        tool_name = payload.get("tool_name")
-        digest = payload.get("args_digest")
+        tool_name = payload.get("name")
+        digest = payload.get("input_hash")
         if not isinstance(tool_name, str) or not isinstance(digest, str):
             continue
-        if item.seq in decided_requests or (payload.get("window_seq"), call_id, digest) in decided:
+        if item.seq in decided_requests or (payload.get("declaration_seq"), call_id, digest) in decided:
             continue
         effects: tuple[str, ...] = ()
         raw_effects = payload.get("effects")

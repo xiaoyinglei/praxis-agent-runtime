@@ -34,18 +34,19 @@ from praxis.protocol.delivery import (
     DeliveryPreview,
 )
 from praxis.protocol.json import JsonValue
+from praxis.protocol.messages import Missing
 from praxis.protocol.permission import Decision, PermissionContext
 from praxis.protocol.sandbox import ToolExecContext
 from praxis.protocol.tools import (
     CancellationMode,
+    ExecutionError,
     InterruptBehavior,
     ResolvedUse,
     ResultStatus,
     Tool,
-    ToolContentBlock,
     ToolDefinition,
     ToolEffect,
-    ToolResult,
+    ToolReturn,
     ToolTarget,
     json_schema_input,
 )
@@ -60,7 +61,6 @@ from praxis.protocol.workspaces import (
     WorkspaceCheckpoints,
 )
 from praxis.tools.builtins.read_access import require_snapshot_access
-from praxis.tools.builtins.results import PENDING_TOOL_CALL_ID
 
 _REWIND_EFFECTS = frozenset({ToolEffect.DESTRUCTIVE, ToolEffect.WRITE_WORKSPACE})
 _REWIND_SCHEMA: dict[str, JsonValue] = {
@@ -89,16 +89,15 @@ def _rewind_tool_result(
     intent: RewindIntent | None = None,
     paths: tuple[RewindPathResult, ...] = (),
     error_code: str | None = None,
-) -> ToolResult:
+) -> ToolReturn:
     metadata: dict[str, JsonValue] = {"paths": tuple(cast("JsonValue", asdict(path)) for path in paths)}
     if intent is not None:
         metadata["anchor_checkpoint_id"] = intent.anchor_checkpoint_id
         metadata["preview_id"] = intent.preview.preview_id
-    return ToolResult(
-        tool_call_id=PENDING_TOOL_CALL_ID, tool_name=REWIND_TOOL, status=status,
-        content=(ToolContentBlock(type="text", data={"text": text}),),
-        is_error=status == ResultStatus.ERROR, error_code=error_code,
-        error_message=text if error_code is not None else None, metadata=metadata,
+    return ToolReturn(
+        output=text if status == ResultStatus.OK else Missing.OUTPUT,
+        error=ExecutionError(error_code or status.value, text, status) if status != ResultStatus.OK else None,
+        evidence=metadata,
     )
 
 
@@ -118,8 +117,8 @@ def create_rewind_tool(
             raise ValueError(str(exc)) from exc
         return ResolvedUse(_REWIND_EFFECTS, tuple(ToolTarget(kind="path", value=str(path)) for path in targets))
 
-    def run(arguments: Mapping[str, JsonValue], context: ToolExecContext) -> ToolResult:
-        turn_id, dispatch_id = context.turn_id, context.dispatch_item_id
+    def run(arguments: Mapping[str, JsonValue], context: ToolExecContext) -> ToolReturn:
+        turn_id, dispatch_id = context.turn_id, context.dispatch_id
         descriptor, use = context.workspace_write_fd, context.resolved_use
         if turn_id is None or dispatch_id is None or descriptor is None or use is None:
             raise ValueError("rewind requires an authorized workspace write dispatch")
@@ -154,7 +153,7 @@ def create_rewind_tool(
             ResultStatus.OK, f"Rewound {len(result.paths)} path(s).", intent=result.intent, paths=result.paths,
         )
 
-    def recover(dispatch_item_id: str) -> ToolResult | None:
+    def recover(dispatch_item_id: str) -> ToolReturn | None:
         intent = find_intent(dispatch_item_id)
         if intent is None:
             return None
@@ -181,14 +180,17 @@ def create_rewind_tool(
 
 
 def _delivery_result(
-    tool_name: str, status: ResultStatus, text: str, *, metadata: Mapping[str, JsonValue],
+    tool_name: str,
+    status: ResultStatus,
+    text: str,
+    *,
+    metadata: Mapping[str, JsonValue],
     code: str | None = None,
-) -> ToolResult:
-    return ToolResult(
-        tool_call_id=PENDING_TOOL_CALL_ID, tool_name=tool_name, status=status,
-        content=(ToolContentBlock(type="text", data={"text": text}),),
-        is_error=status == ResultStatus.ERROR, error_code=code,
-        error_message=text if code is not None else None, metadata=metadata,
+) -> ToolReturn:
+    return ToolReturn(
+        output=text if status == ResultStatus.OK else Missing.OUTPUT,
+        error=ExecutionError(code or status.value, text, status) if status != ResultStatus.OK else None,
+        evidence=metadata,
     )
 
 
@@ -215,7 +217,7 @@ def create_publication_tools(
     read_effects = frozenset({ToolEffect.READ_WORKSPACE})
     publish_effects = _REWIND_EFFECTS | {ToolEffect.NETWORK}
 
-    async def run_preview(values: Mapping[str, JsonValue], context: ToolExecContext) -> ToolResult:
+    async def run_preview(values: Mapping[str, JsonValue], context: ToolExecContext) -> ToolReturn:
         try:
             request = PublicationRequest.model_validate(values["request"])
             report = prepare(request, cast(str, values["branch"]), cast(str, values["commit_sha"]), context)
@@ -245,7 +247,7 @@ def create_publication_tools(
                 ToolTarget("publication_preview", operation_id),
             ))
 
-        async def run(values: Mapping[str, JsonValue], context: ToolExecContext) -> ToolResult:
+        async def run(values: Mapping[str, JsonValue], context: ToolExecContext) -> ToolReturn:
             try:
                 report = enqueue(cast(str, values["preview_id"]), kind, context)
             except (DeliveryError, OSError, ValueError) as exc:
@@ -256,7 +258,7 @@ def create_publication_tools(
                 name, ResultStatus.OK, f"Publication {report['operation_id']} is {report['state']}.", metadata=report,
             )
 
-        def recover_result(dispatch_id: str) -> ToolResult | None:
+        def recover_result(dispatch_id: str) -> ToolReturn | None:
             report = recover(dispatch_id, kind)
             if report is None:
                 return None
@@ -332,7 +334,7 @@ def create_bundle_tools(
             *(ToolTarget("path", str(path)) for path in paths),
         ))
 
-    async def run_inspect(values: Mapping[str, JsonValue], context: ToolExecContext) -> ToolResult:
+    async def run_inspect(values: Mapping[str, JsonValue], context: ToolExecContext) -> ToolReturn:
         try:
             paths = cast("tuple[str, ...] | None", values.get("paths"))
             report = inspect(cast(str, values["bundle_id"]), paths, context)
@@ -347,7 +349,7 @@ def create_bundle_tools(
         ))
         return _delivery_result(INSPECT_BUNDLE_TOOL, ResultStatus.OK, summary, metadata=report)
 
-    async def run_apply(values: Mapping[str, JsonValue], context: ToolExecContext) -> ToolResult:
+    async def run_apply(values: Mapping[str, JsonValue], context: ToolExecContext) -> ToolReturn:
         try:
             report = apply(cast(str, values["bundle_id"]), context)
         except (CheckpointError, DeliveryError, OSError, ValueError) as exc:
@@ -387,7 +389,7 @@ def create_bundle_tools(
     )
 
 
-def _commit_result(result: DeliveryCommitResult) -> ToolResult:
+def _commit_result(result: DeliveryCommitResult) -> ToolReturn:
     preview = result.intent.preview
     metadata: dict[str, JsonValue] = {
         "workspace": preview.workspace, "target_ref": preview.target_ref, "commit_sha": result.intent.commit_sha,
@@ -445,7 +447,7 @@ def create_commit_tools(
     def resolve_preview(values: Mapping[str, JsonValue]) -> ResolvedUse:
         return ResolvedUse(read_effects, paths_for(source_targets, values, "source_turn_id"))
 
-    def run_preview(values: Mapping[str, JsonValue], context: ToolExecContext) -> ToolResult:
+    def run_preview(values: Mapping[str, JsonValue], context: ToolExecContext) -> ToolReturn:
         try:
             view = preview(*arguments(values, "source_turn_id"))
         except DeliveryError as exc:
@@ -460,8 +462,8 @@ def create_commit_tools(
         paths = paths_for(commit_targets, values, "preview_id")
         return ResolvedUse(_REWIND_EFFECTS, (*paths, ToolTarget("git_ref", f"refs/heads/{values['branch_name']}")))
 
-    def run_commit(values: Mapping[str, JsonValue], context: ToolExecContext) -> ToolResult:
-        turn, dispatch, descriptor = context.turn_id, context.dispatch_item_id, context.workspace_write_fd
+    def run_commit(values: Mapping[str, JsonValue], context: ToolExecContext) -> ToolReturn:
+        turn, dispatch, descriptor = context.turn_id, context.dispatch_id, context.workspace_write_fd
         if turn is None or dispatch is None or descriptor is None:
             raise ValueError("commit requires an authorized workspace write dispatch")
         try:
@@ -475,7 +477,7 @@ def create_commit_tools(
                 COMMIT_CHANGES_TOOL, ResultStatus.ERROR, str(exc), metadata={}, code="delivery_unavailable",
             )
 
-    def recover_commit(dispatch_id: str) -> ToolResult | None:
+    def recover_commit(dispatch_id: str) -> ToolReturn | None:
         try:
             result = recover(dispatch_id)
         except DeliveryError:
@@ -518,7 +520,7 @@ def create_verify_tool(
     snapshot_current: Callable[[ToolExecContext, str | None], tuple[str, str]],
     open_candidate: Callable[[str, str, str | None, Path], AbstractContextManager[tuple[Path, str, str | None]]],
     current_version: Callable[[str, str, str | None], str | None],
-    run_candidate: Callable[[Path, str, int, ToolExecContext], Awaitable[ToolResult]],
+    run_candidate: Callable[[Path, str, int, ToolExecContext], Awaitable[ToolReturn]],
     save_log: Callable[[bytes], str],
 ) -> Tool:
     schema: dict[str, JsonValue] = {
@@ -561,7 +563,7 @@ def create_verify_tool(
             raise ValueError(str(exc)) from exc
         return ResolvedUse(effects, (ToolTarget("path", str(workspace)), check, candidate), process_isolated=True)
 
-    async def run(values: Mapping[str, JsonValue], context: ToolExecContext) -> ToolResult:
+    async def run(values: Mapping[str, JsonValue], context: ToolExecContext) -> ToolReturn:
         spec, permissions, use = context.sandbox, context.permissions, context.resolved_use
         if spec is None or permissions is None or use is None:
             raise ValueError("verification requires an authorized isolated process dispatch")
@@ -587,10 +589,14 @@ def create_verify_tool(
         except DeliveryError:
             observed_check = None
         metadata: dict[str, JsonValue] = {
-            "check": values["check"], "check_revision": check.value,
+            "check": values["check"],
+            "check_revision": check.value,
             "observed_check_revision": observed_check.value if observed_check is not None else None,
-            "version": version, "tree": tree, "observed_version": observed, "selector": selector,
-            "exit_code": command_result.metadata.get("exit_code"),
+            "version": version,
+            "tree": tree,
+            "observed_version": observed,
+            "selector": selector,
+            "exit_code": command_result.evidence.get("exit_code"),
         }
         if selector == "bundle_id":
             identity = hashlib.sha256(f"{baseline}:{version}".encode()).hexdigest()
@@ -600,8 +606,10 @@ def create_verify_tool(
             )
         elif source_turn_id is not None:
             metadata.update(source_turn_id=source_turn_id, baseline_checkpoint_id=baseline)
+        log = command_result.output.get("text") if isinstance(command_result.output, Mapping) else None
+        message = log if isinstance(log, str) else command_result.error.message if command_result.error else ""
         try:
-            metadata["log_digest"] = save_log(command_result.text.encode("utf-8"))
+            metadata["log_digest"] = save_log(message.encode("utf-8"))
         except OSError:
             metadata["log_unavailable"] = True
         succeeded = command_result.status == ResultStatus.OK and metadata["exit_code"] == 0
@@ -612,9 +620,11 @@ def create_verify_tool(
                 metadata=metadata, code="verification_stale",
             )
         return _delivery_result(
-            VERIFY_CHANGES_TOOL, ResultStatus.OK if succeeded else ResultStatus.ERROR,
-            command_result.text or ("Verification passed." if succeeded else "Verification failed."),
-            metadata=metadata, code=None if succeeded else "verification_failed",
+            VERIFY_CHANGES_TOOL,
+            ResultStatus.OK if succeeded else ResultStatus.ERROR,
+            message or ("Verification passed." if succeeded else "Verification failed."),
+            metadata=metadata,
+            code=None if succeeded else "verification_failed",
         )
 
     return Tool(

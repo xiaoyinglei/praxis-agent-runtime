@@ -15,6 +15,7 @@ import pytest
 from praxis.adapters.models import tokenization
 from praxis.adapters.models.openai_compat import OpenAICompatAdapter
 from praxis.adapters.models.tokenization import count_text_tokens, measure_request
+from praxis.protocol.messages import ToolCall
 from praxis.protocol.models import (
     CostMicros,
     ModelMessage,
@@ -23,7 +24,6 @@ from praxis.protocol.models import (
     ModelSpec,
     ModelStreamFinished,
     ModelTextDelta,
-    ModelToolCall,
     ModelToolCallDelta,
     Usage,
     assemble_model_events,
@@ -41,9 +41,7 @@ def test_assemble_accumulates_tool_name_fragments() -> None:
         ModelStreamFinished(Usage(3, 4), "tool_calls"),
     ]
     resp = assemble_model_events(events)
-    assert [(c.call_id, c.name, dict(c.arguments)) for c in resp.tool_calls] == [
-        ("c0", "read_file", {"path": "a"})
-    ]
+    assert [(c.call_id, c.name, dict(c.input)) for c in resp.tool_calls] == [("c0", "read_file", {"path": "a"})]
     assert (resp.usage.input_tokens, resp.usage.output_tokens, resp.usage.source) == (
         3,
         4,
@@ -163,7 +161,7 @@ def test_usage_total_tokens_and_cost_micros_validation() -> None:
 
 def test_measure_request_uses_serialized_json() -> None:
     adapter = OpenAICompatAdapter(ModelSpec(model_id="m"), api_key="k")
-    call = ModelToolCall(call_id="c1", name="read_file", arguments={"path": "a.txt"})
+    call = ToolCall(call_id="c1", name="read_file", input={"path": "a.txt"})
     tool = ToolDefinition(name="read_file", description="read", input_schema={"type": "object"})
     req = adapter.build_request(
         [ModelMessage(role="assistant", content="", tool_calls=(call,))],

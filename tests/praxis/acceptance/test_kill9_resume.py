@@ -16,10 +16,8 @@ B model_response 已落、dispatch 之前:故障注入缝 = patch 执行循环�
   ``praxis.core.turn.execute`` 模块属性,patch 必须打在查找处;brief 所称
   "patch pipeline.execute" 即此落点)。kill 后 resume(confirm=True) 为 c1
   写 not_executed 结果、直接续跑剧本收尾;断言 read 从未执行(零 tool_call item)。
-C mid-幂等读:故障注入缝 = dataclasses.replace 把 read.run 换成
-  "睡 45s 再真实读"的协程。tool_call 已写、执行中途被 kill;
-  resume(confirm=True) 走 started+幂等 → 自动重放(重分发再写一条 tool_call,
-  共 2 条,是幂等工具的预期行为),真实读结果正确、一次 outcome_unknown 都没有。
+C 幂等读已分派、尚无结果时被杀。先暂停对账，然后用新声明重新读取。
+  原分派与新读取分开配对，即使用了同一个 call_id。
 
 每变体另断言:interrupted turn_status item 携带真实 last_seq(续跑锚点,
 Task 8 的 write_status 语义在 SDK 路径上端到端成立),且 interrupted 是父进程
@@ -47,8 +45,8 @@ from praxis.interfaces.sdk import (
     Item,
     ItemKind,
     ModelResponse,
-    ModelToolCall,
     ScriptedAdapter,
+    ToolCall,
     Usage,
     open_session,
 )
@@ -71,7 +69,7 @@ RESP_DONE: dict[str, Any] = {
 def _tool_resp(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
     return {
         "content": f"call {name}",
-        "tool_calls": [{"call_id": "c1", "name": name, "arguments": arguments}],
+        "tool_calls": [{"type": "tool_call", "call_id": "c1", "name": name, "input": arguments}],
         "usage": {"input_tokens": 2, "output_tokens": 2},
         "finish_reason": "tool_calls",
     }
@@ -111,8 +109,7 @@ def _open_store(workspace: Path) -> Store:
 
 def _response(spec: Mapping[str, Any]) -> ModelResponse:
     calls = tuple(
-        ModelToolCall(call_id=c["call_id"], name=c["name"], arguments=dict(c["arguments"]))
-        for c in spec.get("tool_calls", ())
+        ToolCall(call_id=c["call_id"], name=c["name"], input=dict(c["input"])) for c in spec.get("tool_calls", ())
     )
     usage = spec.get("usage", {"input_tokens": 1, "output_tokens": 1})
     return ModelResponse(
@@ -209,7 +206,7 @@ def _resume(
 
 
 def _calls(items: Sequence[Item], call_id: str) -> list[Item]:
-    return [i for i in items if i.kind == ItemKind.TOOL_CALL and i.payload.get("call_id") == call_id]
+    return [i for i in items if i.kind == ItemKind.TOOL_DISPATCH and i.payload.get("call_id") == call_id]
 
 
 def _results(items: Sequence[Item], call_id: str) -> list[Item]:
@@ -226,18 +223,6 @@ def _model_response_with_call(items: Sequence[Item], call_id: str) -> bool:
         ):
             return True
     return False
-
-
-def _result_text(item: Item) -> str:
-    content = item.payload["content"]
-    assert isinstance(content, Sequence) and len(content) == 1
-    block = content[0]
-    assert isinstance(block, Mapping)
-    data = block["data"]
-    assert isinstance(data, Mapping)
-    text = data["text"]
-    assert isinstance(text, str)
-    return text
 
 
 def _assert_interrupted_anchor(items: Sequence[Item]) -> None:
@@ -284,7 +269,7 @@ def test_kill9_mid_bash_resume_no_double_side_effect(tmp_path: Path) -> None:
         )
         turn_id = _sole_running_turn(store)
         call_item = _calls(items, "c1")[0]
-        assert call_item.payload.get("tool_name") == "bash"
+        assert call_item.payload.get("name") == "bash"
         assert call_item.payload.get("idempotent") is False  # 决策矩阵输入:非幂等
         assert _results(items, "c1") == []
         _kill9(proc)
@@ -318,7 +303,10 @@ def test_kill9_mid_bash_resume_no_double_side_effect(tmp_path: Path) -> None:
         items = store2.read_items(thread_id)
         assert len(_calls(items, "c1")) == 1
         assert [r.payload.get("status") for r in _results(items, "c1")] == ["outcome_unknown", "ok"]
-        assert _results(items, "c1")[-1].payload.get("is_error") is False
+        unknown, resolved = _results(items, "c1")
+        assert resolved.payload["resolves_seq"] == unknown.seq
+        assert resolved.payload["dispatch_id"] == unknown.payload["dispatch_id"]
+        assert "error" not in resolved.payload and "output" in resolved.payload
         _assert_interrupted_anchor(items)
         turn = get_turn(store2, turn_id)
         assert turn is not None and turn.status == "completed"
@@ -356,7 +344,7 @@ def test_kill9_after_model_before_dispatch_resume_continues(tmp_path: Path) -> N
 
     assert _status_after_open(workspace, thread_id, turn_id) == "interrupted"
 
-    # The committed declaration is dispatched under current policy after restart.
+    # An interrupted declaration alone is not proof the read ran.
     r = _resume(workspace, thread_id, turn_id, [RESP_DONE], confirm=True)
     assert r.status is TurnStatus.COMPLETED
     assert r.output == "done"
@@ -366,10 +354,10 @@ def test_kill9_after_model_before_dispatch_resume_continues(tmp_path: Path) -> N
     store2 = _open_store(workspace)
     try:
         items = store2.read_items(thread_id)
-        assert len(_calls(items, "c1")) == 1
-        results = _results(items, "c1")
-        assert len(results) == 1 and results[0].payload.get("status") == "ok"
-        assert "before-dispatch" in _result_text(results[0])
+        assert _calls(items, "c1") == []
+        (receipt,) = _results(items, "c1")
+        assert receipt.payload["status"] == "not_executed"
+        assert "dispatch_id" not in receipt.payload and "output" not in receipt.payload
         _assert_interrupted_anchor(items)  # last_seq 恰指向 model_response
         turn = get_turn(store2, turn_id)
         assert turn is not None and turn.status == "completed"
@@ -379,13 +367,13 @@ def test_kill9_after_model_before_dispatch_resume_continues(tmp_path: Path) -> N
 
 
 # ---------------------------------------------------------------------------
-# 变体 C:kill 在幂等 read 执行中 → resume 自动重跑
+# 变体 C:kill 在幂等 read 执行中 → 暂停对账，再接受一次新请求
 # ---------------------------------------------------------------------------
 
 FILE_DATA = "praxis kill-9 idempotent replay\n" * 100  # 3.5KB < read 默认页 16KB
 
 
-def test_kill9_mid_idempotent_read_resume_auto_retries(tmp_path: Path) -> None:
+def test_kill9_mid_read_requires_reconciliation_before_a_fresh_read(tmp_path: Path) -> None:
     thread_id = "accept-kill9-c"
     workspace = _prepare(tmp_path, thread_id)
     (workspace / "target.txt").write_text(FILE_DATA, encoding="utf-8")
@@ -403,7 +391,7 @@ def test_kill9_mid_idempotent_read_resume_auto_retries(tmp_path: Path) -> None:
         )
         turn_id = _sole_running_turn(store)
         call_item = _calls(items, "c1")[0]
-        assert call_item.payload.get("idempotent") is True  # 决策矩阵输入:可重放
+        assert call_item.payload.get("idempotent") is True
         assert _results(items, "c1") == []
         _kill9(proc)
     finally:
@@ -411,23 +399,26 @@ def test_kill9_mid_idempotent_read_resume_auto_retries(tmp_path: Path) -> None:
 
     assert _status_after_open(workspace, thread_id, turn_id) == "interrupted"
 
-    # resume(confirm=True):started+幂等 → 自动重跑(无需人工对账),一气呵成。
-    r = _resume(workspace, thread_id, turn_id, [RESP_DONE], confirm=True)
-    assert r.status is TurnStatus.COMPLETED
-    assert r.output == "done"
+    interrupted = _resume(workspace, thread_id, turn_id, [], confirm=True)
+    assert interrupted.status is TurnStatus.PAUSED and interrupted.unknown_calls == ("c1",)
+    updated = "after restart\n"
+    (workspace / "target.txt").write_text(updated, encoding="utf-8")
+    r = _resume(workspace, thread_id, turn_id, [RESP_READ_TARGET, RESP_DONE], reconcile={"c1": "failed"})
+    assert r.status is TurnStatus.COMPLETED and r.output == "done"
     assert r.reason == "model_finished"
     assert r.unknown_calls == () and r.pending_approvals == ()
 
     store2 = _open_store(workspace)
     try:
         items = store2.read_items(thread_id)
-        # 自动重放 = 重分发:再写一条 tool_call 是幂等工具的预期行为(共 2 条)。
-        assert len(_calls(items, "c1")) == 2
-        results = _results(items, "c1")
-        assert len(results) == 1  # 只有一份结局,无 outcome_unknown
-        assert results[0].payload.get("status") == "ok"
-        assert results[0].payload.get("is_error") is False
-        assert _result_text(results[0]) == FILE_DATA  # 真实文件系统读回的内容
+        first, second = _calls(items, "c1")
+        unknown, resolved, current = _results(items, "c1")
+        assert unknown.payload["status"] == "outcome_unknown"
+        assert resolved.payload["status"] == "error" and resolved.payload["resolves_seq"] == unknown.seq
+        assert resolved.payload["dispatch_id"] == unknown.payload["dispatch_id"] == first.item_id
+        assert resolved.seq < second.payload["declaration_seq"] < second.seq
+        assert current.payload["dispatch_id"] == second.item_id and "retry_of" not in second.payload
+        assert current.payload["status"] == "ok" and current.payload["output"]["text"] == updated
         _assert_interrupted_anchor(items)
         turn = get_turn(store2, turn_id)
         assert turn is not None and turn.status == "completed"

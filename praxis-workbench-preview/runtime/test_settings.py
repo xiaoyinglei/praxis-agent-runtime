@@ -26,17 +26,17 @@ def test_workspace_usage_counts_recent_model_receipts_without_creating_a_databas
                 create_turn(store, turn_id=turn, thread_id="usage", binding={"model": model})
             provider = {"input_tokens": 120, "output_tokens": 18, "source": "provider"}
             estimate = {"input_tokens": 40, "output_tokens": 9, "source": "estimated"}
-            store.append_items("usage", "normal", [
+            receipts = store.append_items("usage", "normal", [
                 ItemEntry(ItemKind.MODEL_RESPONSE, {"content": "fixture private content", "usage": provider}),
                 ItemEntry(ItemKind.SUMMARY, {"usage": estimate}),
                 ItemEntry(ItemKind.APPROVAL_REVIEW, {"phase": "started", "usage": provider}),
                 ItemEntry(ItemKind.APPROVAL_REVIEW, {"phase": "finished", "model": "review"}),
                 ItemEntry(ItemKind.MODEL_RESPONSE, {"usage": "unknown"}),
-                ItemEntry(ItemKind.MODEL_RESPONSE, {"usage": provider, "old": True}),
+                ItemEntry(ItemKind.MODEL_RESPONSE, {"usage": provider}),
             ])
             store.append_items("usage", "fixture", [ItemEntry(ItemKind.MODEL_RESPONSE, {"usage": provider})])
             store.transact(lambda conn: conn.execute(
-                "UPDATE items SET created_at = 1 WHERE json_extract(payload, '$.old') = 1"
+                "UPDATE items SET created_at = 1 WHERE item_id = ?", (receipts[-1].item_id,)
             ))
         assert asyncio.run(bridge.handle(request)) == {
             "days": 30, "input_tokens": 160, "output_tokens": 27,
@@ -339,7 +339,7 @@ def test_selected_skill_and_attachment_are_durable_before_submit(monkeypatch, tm
         assert message["selected_skill"] == "fixture"
         assert message["attachments"][0]["name"] == "proof.txt"
         assert any(
-            record["payload"].get("tool_name") == "invoke_skill" and record["payload"].get("status") == "ok"
+            record["payload"].get("name") == "invoke_skill" and record["payload"].get("status") == "ok"
             for record in view["review"]
         )
 

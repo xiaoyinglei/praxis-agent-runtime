@@ -43,6 +43,7 @@ from typing import Any, cast
 import yaml
 
 from praxis.protocol.json import JsonValue
+from praxis.protocol.messages import ToolError
 from praxis.protocol.sandbox import ToolExecContext
 from praxis.protocol.skill_sources import skill_sources
 from praxis.protocol.skills import (
@@ -59,12 +60,10 @@ from praxis.protocol.tools import (
     CancellationMode,
     InterruptBehavior,
     ResolvedUse,
-    ResultStatus,
     Tool,
-    ToolContentBlock,
     ToolDefinition,
     ToolEffect,
-    ToolResult,
+    ToolReturn,
     ToolTarget,
     ToolValidationError,
     json_schema_input,
@@ -75,7 +74,6 @@ from praxis.tools.builtins.paths import (
     workspace_parent_descriptor,
     workspace_target,
 )
-from praxis.tools.builtins.results import PENDING_TOOL_CALL_ID
 
 logger = logging.getLogger(__name__)
 
@@ -397,17 +395,9 @@ _SKILL_DIR_RE = re.compile(r"\$SKILL_DIR\b")
 _ARGUMENTS_RE = re.compile(r"\$ARGUMENTS\b")
 
 
-def _activation_error(code: SkillErrorCode, message: str) -> ToolResult:
+def _activation_error(code: SkillErrorCode, message: str) -> ToolReturn:
     """激活失败的固定有界消息;错误结果不带 ``metadata``(T9 只投影成功项)。"""
-    return ToolResult(
-        tool_call_id=PENDING_TOOL_CALL_ID,
-        tool_name=_INVOKE_SKILL_NAME,
-        content=(ToolContentBlock(type="text", data={"text": f"{code}: {message}"}),),
-        status=ResultStatus.ERROR,
-        is_error=True,
-        error_code=code,
-        error_message=message,
-    )
+    return ToolReturn(error=ToolError(code, message))
 
 
 def _substitute_skill_instructions(instructions: str, root_dir: str, args: str | None) -> str:
@@ -457,7 +447,7 @@ def create_invoke_skill_tool(catalog: SkillCatalog) -> Tool:
     async def run(
         arguments: Mapping[str, JsonValue],
         exec_ctx: ToolExecContext,  # noqa: ARG001 — pure in-process read, no sandbox
-    ) -> ToolResult:
+    ) -> ToolReturn:
         raw_name = arguments.get("name")
         name = raw_name if isinstance(raw_name, str) else ""
         manifest = catalog.get(name)
@@ -505,18 +495,9 @@ def create_invoke_skill_tool(catalog: SkillCatalog) -> Tool:
         if truncated:
             instructions = instructions[:MAX_SKILL_INSTRUCTIONS_CHARS]
 
-        return ToolResult(
-            tool_call_id=PENDING_TOOL_CALL_ID,
-            tool_name=_INVOKE_SKILL_NAME,
-            content=(
-                ToolContentBlock(
-                    type="text",
-                    data={"text": f"skill activated: {manifest.name}\n{instructions}"},
-                ),
-            ),
-            status=ResultStatus.OK,
-            truncated=truncated,
-            metadata={
+        return ToolReturn(
+            output=f"skill activated: {manifest.name}\n{instructions}",
+            evidence={
                 "skill_id": manifest.name,
                 "source": manifest.source.value,
                 "fingerprint": manifest.fingerprint,
@@ -647,18 +628,10 @@ def _checked_destination(workspace: Path, skill_id: str, relative: Path) -> Tool
     return destination
 
 
-def _materialize_error(code: str, message: str) -> ToolResult:
+def _materialize_error(code: str, message: str) -> ToolReturn:
     """materialize 的固定有界错误结果(同 :func:`_activation_error` 形状)。"""
     bounded = message[:512]
-    return ToolResult(
-        tool_call_id=PENDING_TOOL_CALL_ID,
-        tool_name=_MATERIALIZE_SKILL_NAME,
-        content=(ToolContentBlock(type="text", data={"text": f"{code}: {bounded}"}),),
-        status=ResultStatus.ERROR,
-        is_error=True,
-        error_code=code,
-        error_message=bounded,
-    )
+    return ToolReturn(error=ToolError(code, bounded))
 
 
 def create_materialize_skill_asset_tool(workspace: Path) -> Tool:
@@ -689,7 +662,7 @@ def create_materialize_skill_asset_tool(workspace: Path) -> Tool:
     def run(
         arguments: Mapping[str, JsonValue],
         exec_ctx: ToolExecContext,
-    ) -> ToolResult:
+    ) -> ToolReturn:
         args = _validate_materialize_input(arguments)
         skill_id = cast("str", args["skill_id"])
         relative = _validate_asset_relative_path(cast("str", args["relative_path"]))
@@ -772,16 +745,9 @@ def create_materialize_skill_asset_tool(workspace: Path) -> Tool:
             atomic_write_bytes(destination, data, mode=stat.S_IMODE(file_stat.st_mode) & 0o777, dir_fd=parent)
 
         workspace_path = _scratch_relative_destination(skill_id, relative).as_posix()
-        return ToolResult(
-            tool_call_id=PENDING_TOOL_CALL_ID,
-            tool_name=_MATERIALIZE_SKILL_NAME,
-            content=(
-                ToolContentBlock(
-                    type="text", data={"text": f"materialized skill asset: {workspace_path}"}
-                ),
-            ),
-            status=ResultStatus.OK,
-            metadata={
+        return ToolReturn(
+            output=f"materialized skill asset: {workspace_path}",
+            evidence={
                 "workspace_path": workspace_path,
                 "source_fingerprint": hashlib.sha256(data).hexdigest(),
                 "size_bytes": len(data),
@@ -801,6 +767,7 @@ def create_materialize_skill_asset_tool(workspace: Path) -> Tool:
         )
 
     return Tool(
+        overflow_group="skills", search_hint="copy skill assets 技能资源",
         definition=ToolDefinition(
             name=_MATERIALIZE_SKILL_NAME,
             description=(

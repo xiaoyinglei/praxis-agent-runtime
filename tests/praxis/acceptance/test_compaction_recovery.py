@@ -21,22 +21,38 @@ from praxis.protocol.items import ItemKind
 from praxis.protocol.models import ModelResponse, ModelSettings, Usage
 from praxis.store.artifacts import ArtifactStore
 from praxis.store.log import ItemEntry, Store
+from tests.praxis.tool_facts import append_history
 
 
 def _crash(path: Path, point: str) -> None:
     store = Store(path)
     store.ensure_thread("thread")
-    store.append_items("thread", "turn", [
-        ItemEntry(ItemKind.USER_MESSAGE, {"text": "keep this requirement"}),
-        ItemEntry(ItemKind.MODEL_RESPONSE, {"tool_calls": [
-            {"call_id": "c", "name": "read", "arguments": {"path": "input.txt"}},
-        ]}),
-        ItemEntry(ItemKind.TOOL_RESULT, {
-            "call_id": "c", "tool_name": "read", "status": "ok",
-            "content": [{"type": "text", "data": {"text": "original evidence " * 100}}],
-        }),
-        ItemEntry(ItemKind.STEERING, {"text": "keep this correction"}),
-    ])
+    append_history(
+        store,
+        "thread",
+        "turn",
+        [
+            ItemEntry(ItemKind.USER_MESSAGE, {"text": "keep this requirement"}),
+            ItemEntry(
+                ItemKind.MODEL_RESPONSE,
+                {
+                    "tool_calls": [
+                        {"type": "tool_call", "call_id": "c", "name": "read", "input": {"path": "input.txt"}},
+                    ]
+                },
+            ),
+            ItemEntry(
+                ItemKind.TOOL_RESULT,
+                {
+                    "call_id": "c",
+                    "name": "read",
+                    "status": "ok",
+                    "output": "original evidence " * 100,
+                },
+            ),
+            ItemEntry(ItemKind.STEERING, {"text": "keep this correction"}),
+        ],
+    )
     original = store.read_items("thread")
     adapter = ScriptedAdapter([ModelResponse("replaced", (), Usage(1, 1), "stop")])
 
@@ -87,7 +103,7 @@ def test_kill_at_compaction_commit_keeps_history_and_receipt_index_atomic(tmp_pa
         assert sum(i.kind == ItemKind.COMPACTION_BOUNDARY for i in items) == int(point == "after")
         count = store.snapshot(lambda c: c.execute("SELECT count(*) FROM compacted_receipts").fetchone()[0])
         assert count == int(point == "after")
-        evidence = find_compacted_evidence(store, ArtifactStore(path.parent / "artifacts"), "thread", "turn", "seq:3")
+        evidence = find_compacted_evidence(store, ArtifactStore(path.parent / "artifacts"), "thread", "turn", "seq:4")
         if point == "before":
             assert evidence is None and "original evidence" in projected[2]
         else:

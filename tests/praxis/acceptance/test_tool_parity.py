@@ -116,7 +116,7 @@ def test_search_text_six_limits_match_old_worker(tmp_path: Path) -> None:
     (tmp_path / "one.txt").write_text("needle\n", encoding="utf-8")
     result = _run(create_search_text_tool(tmp_path), {"pattern": "needle"})
     # mappingproxy 与 dict 等价比较;这是工具对外的公开 limits 契约。
-    assert dict(result.metadata["limits"]) == dict(LIMITS)
+    assert dict(result.evidence["limits"]) == dict(LIMITS)
 
 
 def test_search_text_input_bounds_reject_at_limit_plus_one(tmp_path: Path) -> None:
@@ -142,9 +142,9 @@ def test_search_text_truncated_when_results_exceed_cap(tmp_path: Path) -> None:
     )
     tool = create_search_text_tool(tmp_path)
     result = _run(tool, {"pattern": "needle", "max_results": 2})
-    assert result.truncated is True
-    assert result.metadata["total_matches"] == 2
-    assert result.metadata["truncated"] is True
+    assert result.output["truncated"] is True
+    assert result.evidence["total_matches"] == 2
+    assert result.evidence["truncated"] is True
 
 
 def test_search_text_output_is_model_readable_text_with_metadata(tmp_path: Path) -> None:
@@ -152,10 +152,10 @@ def test_search_text_output_is_model_readable_text_with_metadata(tmp_path: Path)
     # praxis 输出 "<path>:<line>: <text>" 文本行,诊断信息进 metadata。
     (tmp_path / "a.txt").write_text("alpha needle\nbeta\n", encoding="utf-8")
     result = _run(create_search_text_tool(tmp_path), {"pattern": "needle"})
-    text = result.content[0].data["text"]
+    text = result.output["text"]
     assert re.search(r"^a\.txt:1: alpha needle$", text, re.MULTILINE)
-    assert result.metadata["backend"] == "ripgrep-bin"
-    assert "total_matches" in result.metadata and "limits" in result.metadata
+    assert result.evidence["backend"] == "ripgrep-bin"
+    assert "total_matches" in result.evidence and "limits" in result.evidence
     assert not hasattr(result, "structured_content")
 
 
@@ -176,8 +176,8 @@ def test_inspect_data_file_limits_declared_and_200mib_rejected(tmp_path: Path) -
         stream.truncate(200 * 1024 * 1024 + 1)
     result = _run(tool, {"path": "huge.csv"})
     assert result.status.value == "error"
-    assert result.error_code == "data_inspection_failed"
-    assert "exceeds the 200 MiB inspection limit" in result.content[0].data["text"]
+    assert result.error.code == "data_inspection_failed"
+    assert "exceeds the 200 MiB inspection limit" in result.error.message
 
 
 def test_inspect_data_file_grid_budget_is_exactly_2000_cells(tmp_path: Path) -> None:
@@ -191,14 +191,14 @@ def test_inspect_data_file_grid_budget_is_exactly_2000_cells(tmp_path: Path) -> 
     tool = create_inspect_data_file_tool(tmp_path)
     write("cells2000.csv", [["x"] * 100 for _ in range(20)])
     result = _run(tool, {"path": "cells2000.csv", "max_rows": 100, "max_columns": 100})
-    assert result.truncated is False
-    assert result.metadata["next_row"] is None
+    assert result.output["truncated"] is False
+    assert len(result.output["tables"][0]["rows"]) == 20
 
     write("cells2001.csv", [["x"] * 100 for _ in range(21)])
     result = _run(tool, {"path": "cells2001.csv", "max_rows": 100, "max_columns": 100})
-    assert result.truncated is True
-    assert result.metadata["next_row"] == 21
-    assert list(result.metadata["truncated_cells"]) == [(21, 1)]
+    assert result.output["truncated"] is True
+    assert len(result.output["tables"][0]["rows"]) == 20
+    assert list(result.output["tables"][0]["truncated_cells"]) == [(21, 1)]
 
 
 def test_inspect_data_file_character_budget_is_exactly_32000(tmp_path: Path) -> None:
@@ -215,16 +215,16 @@ def test_inspect_data_file_character_budget_is_exactly_32000(tmp_path: Path) -> 
         tool,
         {"path": "chars32000.csv", "max_rows": 1, "max_columns": 100, "max_characters": 100_000},
     )
-    assert result.truncated is False
-    assert list(result.metadata["truncated_cells"]) == []
+    assert result.output["truncated"] is False
+    assert list(result.output["tables"][0]["truncated_cells"]) == []
 
     write("chars32001.csv", ["a" * 1_000] * 32 + ["b"])
     result = _run(
         tool,
         {"path": "chars32001.csv", "max_rows": 1, "max_columns": 100, "max_characters": 100_000},
     )
-    assert result.truncated is True
-    assert list(result.metadata["truncated_cells"]) == [(1, 33)]
+    assert result.output["truncated"] is True
+    assert list(result.output["tables"][0]["truncated_cells"]) == [(1, 33)]
 
 
 # ---------------------------------------------------------------------------
@@ -253,12 +253,13 @@ def test_apply_patch_is_not_transactional_and_uses_patch_failed_message(tmp_path
     )
     result = _run(create_apply_patch_tool(tmp_path), {"patch": patch})
     assert result.status.value == "error"
-    assert result.error_code == "patch_failed"
-    assert result.error_message == _PATCH_FAILURE_MESSAGE
+    assert result.error.code == "patch_failed"
+    assert result.error.message.startswith(_PATCH_FAILURE_MESSAGE)
+    assert result.output["failed_file"].endswith("b.py")
     # 非事务:前一个文件的 hunk 已真实落盘,后一个未动。
     assert (tmp_path / "a.py").read_text(encoding="utf-8") == "new-a\n"
     assert (tmp_path / "b.py").read_text(encoding="utf-8") == "actual\n"
-    assert [Path(p).name for p in result.metadata["applied_files"]] == ["a.py"]
+    assert [Path(p).name for p in result.evidence["applied_files"]] == ["a.py"]
 
 
 def test_apply_patch_does_not_accept_policy_flags(tmp_path: Path) -> None:
@@ -308,8 +309,8 @@ def test_update_plan_allows_at_most_one_in_progress(tmp_path: Path) -> None:
         {"plan": [{"step": "a", "status": "in_progress"}, {"step": "b", "status": "pending"}]},
     )
     assert result.status.value == "ok"
-    assert result.metadata["accepted"] is True
-    assert result.metadata["authority"] == "advisory"
+    assert result.evidence["accepted"] is True
+    assert result.evidence["authority"] == "advisory"
 
 
 # ---------------------------------------------------------------------------
@@ -337,9 +338,9 @@ def test_bash_timeout_and_yield_bounds_match_old_shell(tmp_path: Path) -> None:
 def test_bash_without_yield_has_no_session_fields(tmp_path: Path) -> None:
     # yield_time_seconds 缺省 = 旧前台行为:结果没有 session_id,进程组已收尾。
     result = _run(create_bash_tool(tmp_path), {"command": "echo parity"})
-    assert result.content[0].data["text"] == "parity\n"
-    assert "session_id" not in result.metadata
-    assert result.metadata["state"] == "completed"
+    assert result.output["text"] == "parity\n"
+    assert "session_id" not in result.evidence
+    assert result.evidence["state"] == "completed"
 
 
 # ---------------------------------------------------------------------------
@@ -415,10 +416,10 @@ def test_shell_script_preserves_head_tail_and_exit_code(tmp_path: Path) -> None:
         'import sys\nsys.stdout.write("A" * 20000 + "B" * 10000)\nsys.exit(13)\n'
     )
     result = _run(create_bash_tool(tmp_path), {"command": "python3 example.py"})
-    assert result.metadata["exit_code"] == 13
-    assert result.truncated and _TRUNCATION_MARKER in result.text
-    assert result.text.startswith("A") and result.text.endswith("B")
-    assert len(result.text.encode()) == 16_000
+    assert result.evidence["exit_code"] == 13
+    assert result.output["truncated"] and _TRUNCATION_MARKER in result.output["text"]
+    assert result.output["text"].startswith("A") and result.output["text"].endswith("B")
+    assert len(result.output["text"].encode()) == 16_000
 
 
 # ---------------------------------------------------------------------------
@@ -469,7 +470,7 @@ def test_bash_child_cannot_see_host_environment(tmp_path: Path, monkeypatch: pyt
         create_bash_tool(tmp_path),
         {"command": 'printf "%s|%s|%s" "$PRAXIS_CANARY" "$HOME" "$TMPDIR"'},
     )
-    canary, home, tmpdir = result.content[0].data["text"].split("|")
+    canary, home, tmpdir = result.output["text"].split("|")
     assert canary == ""
     assert home == tmpdir
     assert home != os.path.expanduser("~")
@@ -503,11 +504,11 @@ def test_bash_returns_on_main_exit_despite_background_pipe_holder(tmp_path: Path
     started = time.monotonic()
     result = _run(tool, {"command": "sleep 30 & echo main-done"})
     elapsed = time.monotonic() - started
-    assert result.content[0].data["text"] == "main-done\n"
-    assert result.metadata["exit_code"] == 0
+    assert result.output["text"] == "main-done\n"
+    assert result.evidence["exit_code"] == 0
     assert elapsed < 10.0, f"main exit was held hostage by grandchild pipe: {elapsed:.1f}s"
     # 收尾必须真的把同组后台进程杀掉(不是逃逸成孤儿)。
-    pgid = int(result.metadata["pgid"])
+    pgid = int(result.evidence["pgid"])
     deadline = time.monotonic() + 10.0
     while _pgid_members(pgid) and time.monotonic() < deadline:
         time.sleep(0.05)

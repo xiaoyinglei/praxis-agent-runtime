@@ -3,9 +3,7 @@
 from collections.abc import Mapping
 from typing import Any
 
-from praxis.protocol.tools import ResultStatus, ToolContentBlock, ToolResult
-
-PENDING_TOOL_CALL_ID = "pending"
+from praxis.protocol.tools import ExecutionError, ResultStatus, ToolReturn
 
 
 def text_result(
@@ -16,15 +14,23 @@ def text_result(
     metadata: Mapping[str, Any],
     truncated: bool = False,
     error_code: str | None = None,
-) -> ToolResult:
-    is_error = status in {ResultStatus.ERROR, ResultStatus.TIMEOUT}
-    return ToolResult(
-        tool_call_id=PENDING_TOOL_CALL_ID,
-        tool_name=tool_name,
-        content=(ToolContentBlock(type="text", data={"text": content}),),
-        status=status,
-        is_error=is_error,
-        error_code=error_code if is_error else None,
-        truncated=truncated,
-        metadata=metadata,
-    )
+) -> ToolReturn:
+    if status != ResultStatus.OK:
+        return ToolReturn(error=ExecutionError(error_code or status.value, content, status), evidence=metadata)
+    output: dict[str, Any] = {"text": content}
+    for key in (
+        "size_bytes",
+        "start_line",
+        "end_line",
+        "next_start_line",
+        "line_exceeds_budget",
+        "next_offset",
+        "entry_count",
+        "next_cursor",
+        "bytes_written",
+    ):
+        if key in metadata and metadata[key] is not None:
+            output[key] = metadata[key]
+    if tool_name != "write":
+        output["truncated"] = truncated
+    return ToolReturn(output=output, evidence=metadata)

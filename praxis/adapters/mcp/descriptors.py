@@ -65,17 +65,16 @@ from praxis.adapters.mcp.lifecycle import McpConnection
 from praxis.adapters.mcp.names import canonical_tool_name
 from praxis.adapters.mcp.output import normalize_mcp_output
 from praxis.protocol.json import JsonValue, canonical_json, freeze_json, thaw_json
+from praxis.protocol.messages import ToolError
 from praxis.protocol.sandbox import ToolExecContext
 from praxis.protocol.tools import (
     CancellationMode,
     InterruptBehavior,
     ResolvedUse,
-    ResultStatus,
     Tool,
-    ToolContentBlock,
     ToolDefinition,
     ToolEffect,
-    ToolResult,
+    ToolReturn,
     ToolSource,
     ToolTarget,
     json_schema_input,
@@ -86,8 +85,7 @@ _HTTP_CALL_TIMEOUT_SECONDS = 25.0
 _MAX_MODEL_OUTPUT_BYTES = 1_000_000
 _CONFIG_CHANGED_MESSAGE = "config changed; reconnect"
 _DEFAULT_DESCRIPTION = "Configured MCP tool."
-_PENDING_TOOL_CALL_ID = "pending"
-type McpRunner = Callable[[Mapping[str, JsonValue], ToolExecContext], Awaitable[ToolResult]]
+type McpRunner = Callable[[Mapping[str, JsonValue], ToolExecContext], Awaitable[ToolReturn]]
 
 
 @dataclass(frozen=True, slots=True)
@@ -155,13 +153,13 @@ def mcp_tools_for_snapshot(
     config: HttpServerConfig,
     *,
     config_sha_provider: Callable[[], str],
-    run_cached: Callable[[str, str, Mapping[str, JsonValue], ToolExecContext], Awaitable[ToolResult]],
+    run_cached: Callable[[str, str, Mapping[str, JsonValue], ToolExecContext], Awaitable[ToolReturn]],
     catalog_identity: str,
 ) -> tuple[Tool, ...]:
     def runner(descriptor: McpToolDescriptor) -> McpRunner:
         binding = _descriptor_binding(descriptor, catalog_identity)
 
-        async def run(args: Mapping[str, JsonValue], ctx: ToolExecContext) -> ToolResult:
+        async def run(args: Mapping[str, JsonValue], ctx: ToolExecContext) -> ToolReturn:
             return await run_cached(descriptor.canonical_name, binding, args, ctx)
 
         return run
@@ -275,7 +273,7 @@ def _build_tool(
     async def run(
         arguments: Mapping[str, JsonValue],
         _exec_ctx: ToolExecContext,
-    ) -> ToolResult:
+    ) -> ToolReturn:
         # Q3 唯一调用期守卫:配置字节漂移(目录新鲜度由构造即快照 + 重连承担)。
         drift = _config_drift_result(
             descriptor,
@@ -292,7 +290,7 @@ def _build_tool(
             description=descriptor.description,
             input_schema=descriptor.input_schema,
         ),
-        validate_input=json_schema_input(descriptor.input_schema),
+        validate_input=json_schema_input(descriptor.input_schema, normalize_integers=False),
         run=run,
         static_effects=static_effects,
         resolve_use=resolve_use,
@@ -311,8 +309,10 @@ def _build_tool(
 
 
 async def _call_connection(
-    connection: McpConnection, descriptor: McpToolDescriptor, arguments: Mapping[str, JsonValue],
-) -> ToolResult:
+    connection: McpConnection,
+    descriptor: McpToolDescriptor,
+    arguments: Mapping[str, JsonValue],
+) -> ToolReturn:
     try:
         deadline = _HTTP_CALL_TIMEOUT_SECONDS if descriptor.endpoint_url else None
         async with asyncio.timeout(deadline):
@@ -340,7 +340,7 @@ def _config_drift_result(
     *,
     config_sha_provider: Callable[[], str],
     config_sha_at_connect: str,
-) -> ToolResult | None:
+) -> ToolReturn | None:
     try:
         current = config_sha_provider()
     except Exception:  # noqa: BLE001 — 读失败同样 fail-closed 到重连
@@ -350,7 +350,7 @@ def _config_drift_result(
     return None
 
 
-def _guard_result(descriptor: McpToolDescriptor, code: str, message: str) -> ToolResult:
+def _guard_result(descriptor: McpToolDescriptor, code: str, message: str) -> ToolReturn:
     return mcp_failure_result(
         descriptor.canonical_name, code, message,
         metadata={"mcp_server": descriptor.server_name, "mcp_tool": descriptor.tool_name},
@@ -358,21 +358,14 @@ def _guard_result(descriptor: McpToolDescriptor, code: str, message: str) -> Too
 
 
 def mcp_failure_result(
-    tool_name: str, error_code: str, message: str, *, metadata: Mapping[str, JsonValue] | None = None,
-) -> ToolResult:
+    tool_name: str,
+    error_code: str,
+    message: str,
+    *,
+    metadata: Mapping[str, JsonValue] | None = None,
+) -> ToolReturn:
     bounded = bounded_message(message, fallback="MCP tool call failed")
-    return ToolResult(
-        tool_call_id=_PENDING_TOOL_CALL_ID,
-        tool_name=tool_name,
-        content=(
-            ToolContentBlock(type="text", data={"text": f"{error_code}: {bounded}"}),
-        ),
-        status=ResultStatus.ERROR,
-        is_error=True,
-        error_code=error_code,
-        error_message=bounded,
-        metadata=metadata or {},
-    )
+    return ToolReturn(error=ToolError(error_code, bounded), evidence=metadata or {})
 
 
 def _schema_fingerprint(schema: Mapping[str, JsonValue]) -> str:

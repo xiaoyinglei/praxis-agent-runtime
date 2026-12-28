@@ -584,8 +584,8 @@ def test_config_drift_guard_reads_live_bytes(workspace: Path) -> None:
             tool = next(item for item in bundle.tools if item.definition.name == "mcp__probe__echo")
             path.write_text(path.read_text(encoding="utf-8") + "\n# drift\n", encoding="utf-8")
             result = await tool.run({"message": "hi"}, _exec_ctx())
-            assert result.is_error is True
-            assert result.error_code == "mcp_config_changed"
+            assert (result.error is not None) is True
+            assert result.error.code == "mcp_config_changed"
         finally:
             await bundle.aclose()
         await _wait_process_gone(token)
@@ -977,15 +977,20 @@ def test_single_loop_run_pauses_on_mcp_tool_ask(workspace: Path, tmp_path: Path)
                 {
                     "content": "",
                     "tool_calls": [
-                        {"call_id": "lookup", "name": "discover_tools", "arguments": {"query": "mcp.probe"}}
+                        {
+                            "type": "tool_call",
+                            "call_id": "lookup",
+                            "name": "discover_tools",
+                            "input": {"query": "mcp.probe"},
+                        }
                     ],
                 },
                 {
                     "content": "",
                     "tool_calls": [
-                        {"call_id": "c1", "name": "mcp__probe__echo", "arguments": {"message": "hi"}}
+                        {"type": "tool_call", "call_id": "c1", "name": "mcp__probe__echo", "input": {"message": "hi"}}
                     ],
-                }
+                },
             ]
         ),
         encoding="utf-8",
@@ -1064,15 +1069,33 @@ def test_chat_adds_and_disables_a_real_server_without_restarting(workspace: Path
     token = _token()
     script = tmp_path / "hot-tools.json"
     call = {
-        "call_id": "stdio-echo", "name": "mcp__probe__echo", "arguments": {"message": "hot-reload-marker"},
+        "type": "tool_call",
+        "call_id": "stdio-echo",
+        "name": "mcp__probe__echo",
+        "input": {"message": "hot-reload-marker"},
     }
-    script.write_text(json.dumps([
-        {"content": "", "tool_calls": [
-            {"call_id": "lookup", "name": "discover_tools", "arguments": {"query": "mcp.probe"}},
-        ]},
-        {"content": "", "tool_calls": [call]}, {"content": "first turn finished"},
-        {"content": "", "tool_calls": [call]}, {"content": "second turn finished"},
-    ]), encoding="utf-8")
+    script.write_text(
+        json.dumps(
+            [
+                {
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "type": "tool_call",
+                            "call_id": "lookup",
+                            "name": "discover_tools",
+                            "input": {"query": "mcp.probe"},
+                        },
+                    ],
+                },
+                {"content": "", "tool_calls": [call]},
+                {"content": "first turn finished"},
+                {"content": "", "tool_calls": [call]},
+                {"content": "second turn finished"},
+            ]
+        ),
+        encoding="utf-8",
+    )
     policy = tmp_path / "policy.json"
     policy.write_text(json.dumps({"tools": [{"pattern": "mcp__probe__echo", "decision": "allow"}]}))
     add = shlex.join([
@@ -1091,12 +1114,13 @@ def test_chat_adds_and_disables_a_real_server_without_restarting(workspace: Path
     controls = sdk_pkg.open_session_controls(workspace, thread_id="hot-tools")
     try:
         receipts = [
-            item for item in controls.items() if item.kind == sdk_pkg.ItemKind.TOOL_RESULT
-            and item.payload.get("tool_name") == "mcp__probe__echo"
+            item
+            for item in controls.items()
+            if item.kind == sdk_pkg.ItemKind.TOOL_RESULT and item.payload.get("name") == "mcp__probe__echo"
         ]
         assert [receipt.payload["status"] for receipt in receipts] == ["ok", "error"]
         assert "echo: hot-reload-marker" in str(receipts[0].payload)
-        assert "unknown_tool" == receipts[1].payload["error_code"]
+        assert "unknown_tool" == receipts[1].payload["error"]["code"]
         assert receipts[0].turn_id != receipts[1].turn_id
     finally:
         controls.close()

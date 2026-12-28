@@ -9,11 +9,7 @@ list_files 输出确定序的 ``<kind>\\t<bytes>\\t<相对路径>`` 清单:目�
 符号链接 ``l`` 且一律不跟随;地板目录子树从 ``FLOOR_ENTRIES`` 派生后跳过。
 write 在同一目录内暂存，核对原文件版本后安装。
 
-ToolResult 占位符约定(供 Task 12 管道):run() 返回的 ``tool_call_id`` 固定为
-"pending"(protocol 要求非空),``tool_name`` 为真实工具名;管道在持久化 item 时
-替换为真实 call id。
-
-Controller ruling R1:三个工具的 run 均为 async(旧注释"read/write 同步"作废)。
+三个工具异步返回 ToolReturn。执行管道负责绑定调用身份，文件版本等执行证据留在宿主。
 
 R-T11-2:list_files 在输出每个具体条目前用 ``read_access`` 做执行侧 deny 过滤
 (deny 子树整棵不进结果);read 的 target 就是该文件,``decide`` 已拦,行为不变。
@@ -43,7 +39,7 @@ from praxis.protocol.tools import (
     Tool,
     ToolDefinition,
     ToolEffect,
-    ToolResult,
+    ToolReturn,
     ToolValidationError,
     json_schema_input,
 )
@@ -154,7 +150,7 @@ _READ_SCHEMA: dict[str, JsonValue] = {
     "required": ("path",),
     "additionalProperties": False,
 }
-_read_schema_validator = json_schema_input(_READ_SCHEMA, normalize_integers=True)
+_read_schema_validator = json_schema_input(_READ_SCHEMA)
 
 
 def _validate_read_input(arguments: Mapping[str, JsonValue]) -> Mapping[str, JsonValue]:
@@ -207,7 +203,7 @@ def _line_metadata(
     }
 
 
-def _binary_result(path_value: str, size: int) -> ToolResult:
+def _binary_result(path_value: str, size: int) -> ToolReturn:
     return _result(
         "read",
         content=f"binary file, not returned as text: {path_value}",
@@ -222,7 +218,7 @@ def _binary_result(path_value: str, size: int) -> ToolResult:
     )
 
 
-def _read_missing(path_value: str) -> ToolResult:
+def _read_missing(path_value: str) -> ToolReturn:
     return _result(
         "read",
         content=f"workspace file not found: {path_value}",
@@ -264,7 +260,7 @@ async def _read_line_page(
     start_line: int,
     max_lines: int,
     capture_preimage: bool,
-) -> ToolResult:
+) -> ToolReturn:
     with open_regular_file(target) as stream:
         info = os.fstat(stream.fileno())
         size = info.st_size
@@ -344,8 +340,9 @@ def create_read_tool(workspace: Path, *, external_read_dirs: tuple[str, ...] = (
     validate_input = _validate_read_input
 
     async def run(
-        arguments: Mapping[str, JsonValue], exec_ctx: ToolExecContext  # 进程内工具:不消费沙箱(R9)
-    ) -> ToolResult:
+        arguments: Mapping[str, JsonValue],
+        exec_ctx: ToolExecContext,  # 进程内工具:不消费沙箱(R9)
+    ) -> ToolReturn:
         args = validate_input(arguments)
         path_value = cast("str", args["path"])
         target = bound_workspace_path(workspace, path_value, exec_ctx.resolved_use)
@@ -399,18 +396,17 @@ def create_read_tool(workspace: Path, *, external_read_dirs: tuple[str, ...] = (
         definition=ToolDefinition(
             name="read",
             description=(
-                "Read a text file in the workspace or an authorized external directory "
-                "in byte pages (offset/max_bytes, returns "
-                "next_offset when truncated) or line pages (start_line/max_lines, returns "
-                "next_start_line when truncated). The two modes are mutually exclusive; "
-                "line pages are also bounded by an internal byte budget, and a line "
-                "larger than that budget is returned as a bounded preview with the "
-                "cursor advanced past it (use byte pages for the remainder). Binary "
-                "files are reported without their bytes. Repeated reads still inspect the file. "
-                "An unchanged result identifies the matching earlier receipt. Use the latest "
-                "body or narrow the requested range if more information is needed."
+                "Read workspace or authorized external text. Choose lines (one-based start_line, max_lines) "
+                "or bytes (zero-based offset, max_bytes). Never mix modes. Continue with next_start_line or "
+                "next_offset. An oversized line is previewed then skipped, so switch to bytes to read it fully. "
+                "Binary files return no content. Repeated reads check the live file. An unchanged result links "
+                "to the matching receipt."
             ),
             input_schema=_READ_SCHEMA,
+            input_examples=(
+                {"path": "notes.txt", "start_line": 1, "max_lines": 20},
+                {"path": "notes.txt", "offset": 0, "max_bytes": 1024},
+            ),
         ),
         validate_input=validate_input,
         run=run,
@@ -457,8 +453,9 @@ def create_write_tool(workspace: Path, *, allow_external: bool = False) -> Tool:
     validate_input = json_schema_input(schema)
 
     async def run(
-        arguments: Mapping[str, JsonValue], exec_ctx: ToolExecContext  # 进程内工具:不消费沙箱(R9)
-    ) -> ToolResult:
+        arguments: Mapping[str, JsonValue],
+        exec_ctx: ToolExecContext,  # 进程内工具:不消费沙箱(R9)
+    ) -> ToolReturn:
         args = validate_input(arguments)
         content = cast("str", args["content"])
         target = bound_workspace_path(workspace, cast("str", args["path"]), exec_ctx.resolved_use)
@@ -486,8 +483,11 @@ def create_write_tool(workspace: Path, *, allow_external: bool = False) -> Tool:
                         raise FileMutationConflictError("write target changed after dispatch; read it again")
                     exec_ctx.begin_write()
                 after = atomic_write_text(
-                    target, content, dir_fd=parent, before=before,
-                    operation=exec_ctx.dispatch_item_id if intent is not None else None,
+                    target,
+                    content,
+                    dir_fd=parent,
+                    before=before,
+                    operation=exec_ctx.dispatch_id if intent is not None else None,
                     record_staged=exec_ctx.record_staged,
                 )
         except (FileMutationConflictError, FileExistsError) as exc:
@@ -528,7 +528,7 @@ def create_write_tool(workspace: Path, *, allow_external: bool = False) -> Tool:
 
     def restore_write(intent: Mapping[str, JsonValue], staged: Mapping[str, JsonValue], fd: int) -> None:
         target = Path(str(intent["path"]))
-        temp, backup = write_names(str(staged["dispatch_item_id"]))
+        temp, backup = write_names(str(staged["dispatch_id"]))
         before, after = intent["before"], intent["after"]
         if not isinstance(before, Mapping) or not isinstance(after, Mapping):
             raise ValueError("cannot verify displaced file")
@@ -668,11 +668,12 @@ def create_list_files_tool(workspace: Path, *, external_read_dirs: tuple[str, ..
         },
         "additionalProperties": False,
     }
-    validate_input = json_schema_input(schema, normalize_integers=True)
+    validate_input = json_schema_input(schema)
 
     async def run(
-        arguments: Mapping[str, JsonValue], exec_ctx: ToolExecContext  # 进程内工具:不消费沙箱
-    ) -> ToolResult:
+        arguments: Mapping[str, JsonValue],
+        exec_ctx: ToolExecContext,  # 进程内工具:不消费沙箱
+    ) -> ToolReturn:
         args = validate_input(arguments)
         path_value = cast("str", args.get("path", "."))
         max_entries = cast("int", args.get("max_entries", _LIST_DEFAULT_MAX_ENTRIES))
@@ -746,6 +747,7 @@ def create_list_files_tool(workspace: Path, *, external_read_dirs: tuple[str, ..
         )
 
     return Tool(
+        overflow_group="files", search_hint="list directories 列出目录",
         definition=ToolDefinition(
             name="list_files",
             description=(

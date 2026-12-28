@@ -13,8 +13,9 @@ from hypothesis import strategies as st
 
 from praxis.core.context import build_context, to_messages
 from praxis.protocol.items import Item
-from praxis.protocol.models import ModelMessage, ModelToolCall
-from praxis.protocol.tools import ToolContentBlock, ToolResult
+from praxis.protocol.messages import ToolCall
+from praxis.protocol.models import ModelMessage
+from tests.praxis.tool_facts import allow_permission
 
 _UNPAIRED_NOTE = "[tool result unavailable: turn ended before execution]"
 
@@ -71,7 +72,7 @@ def item_lists(draw: st.SearchStrategy) -> list[Item]:  # type: ignore[misc]
             "user_message",
             "steering",
             "model_response",
-            "tool_call",
+            "tool_dispatch",
             "tool_result",
             "approval_request",
             "approval_decision",
@@ -126,37 +127,41 @@ def test_to_messages_roles() -> None:
         mk(
             3,
             "model_response",
-            {"content": "thinking", "tool_calls": [{"call_id": "c1", "name": "search", "arguments": {"q": "x"}}]},
+            {
+                "content": "thinking",
+                "tool_calls": [{"type": "tool_call", "call_id": "c1", "name": "search", "input": {"q": "x"}}],
+            },
         ),
+        mk(4, "tool_dispatch", {"permission": allow_permission(), "declaration_seq": 3, "name": "search", "call_id": "c1", "input": {"q": "x"}}),
         mk(
-            4,
+            5,
             "tool_result",
             {
                 "call_id": "c1",
-                "content": [
-                    {"type": "text", "data": {"text": "result-A"}},
-                    {"type": "text", "data": {"text": "result-B"}},
-                ],
+                "declaration_seq": 3,
+                "dispatch_id": "i4",
+                "status": "ok",
+                "output": "result-A\nresult-B",
             },
         ),
-        mk(5, "turn_status", {"status": "running"}),
-        mk(6, "approval_request", {"tool_call_id": "c2"}),
-        mk(7, "approval_decision", {"decision": "deny"}),
-        mk(8, "tool_call", {"call_id": "c2", "tool_name": "x", "arguments": {}}),
-        mk(9, "mystery-kind", {"whatever": True}),
+        mk(6, "turn_status", {"status": "running"}),
+        mk(7, "approval_request", {"call_id": "c2"}),
+        mk(8, "approval_decision", {"decision": "deny"}),
+        mk(9, "tool_dispatch", {"call_id": "c2", "name": "x", "input": {}}),
+        mk(10, "mystery-kind", {"whatever": True}),
     ]
     msgs = to_messages(items)
     assert [m.role for m in msgs] == ["user", "user", "assistant", "tool"]
     assert msgs[0].content == "hi"
     assert msgs[1].content == "wait"
     assert msgs[2].content == "thinking"
-    assert msgs[2].tool_calls == (ModelToolCall(call_id="c1", name="search", arguments={"q": "x"}),)
+    assert msgs[2].tool_calls == (ToolCall(call_id="c1", name="search", input={"q": "x"}),)
     assert msgs[3].content == "result-A\nresult-B"
-    assert msgs[3].tool_call_id == "c1"
+    assert msgs[3].result.call_id == "c1"
 
 
 # ---------------------------------------------------------------------------
-# 补充:多 boundary 并集 / 畸形 payload fail-open / summary 前缀 / ToolResult.text 对齐
+# 补充:多 boundary 并集 / 畸形 payload fail-open / summary 前缀 / ToolReturn.text 对齐
 # ---------------------------------------------------------------------------
 
 
@@ -203,34 +208,35 @@ def test_summary_message_has_fixed_prefix() -> None:
     assert msg == ModelMessage(role="user", content="[conversation summary]\n短摘要")
 
 
-def test_tool_result_text_matches_toolresult_convention() -> None:
-    # 镜像 protocol.tools.ToolResult.text:仅 type=="text" 块、data["text"] 为 str 才计入,"\n".join
-    blocks = (
-        ToolContentBlock(type="text", data={"text": "a"}),
-        ToolContentBlock(type="image", data={"url": "u"}),
-        ToolContentBlock(type="text", data={"text": 3}),  # 非字符串跳过
-        ToolContentBlock(type="text", data={"nope": 1}),  # 无 text 键跳过
-        ToolContentBlock(type="text", data={"text": "b"}),
+def test_structured_public_result_retains_types() -> None:
+    calls = [{"type": "tool_call", "call_id": "c", "name": "inspect", "input": {}}]
+    value = {"text": "hello", "images": [{"url": "u"}], "cells": [3, None, False]}
+    messages = to_messages(
+        [
+            mk(1, "model_response", {"tool_calls": calls}),
+            mk(2, "tool_dispatch", {"permission": allow_permission(), "declaration_seq": 1, "call_id": "c", "name": "inspect"}),
+            mk(
+                3,
+                "tool_result",
+                {
+                    "call_id": "c",
+                    "declaration_seq": 1,
+                    "dispatch_id": mk(2, "tool_dispatch", {}).item_id,
+                    "status": "ok",
+                    "output": value,
+                    "evidence": {"private": True},
+                },
+            ),
+        ]
     )
-    expected = ToolResult(tool_call_id="c1", tool_name="t", content=blocks).text
-    payload = {
-        "call_id": "c1",
-        "content": [
-            {"type": "text", "data": {"text": "a"}},
-            {"type": "image", "data": {"url": "u"}},
-            {"type": "text", "data": {"text": 3}},
-            {"type": "text", "data": {"nope": 1}},
-            {"type": "text", "data": {"text": "b"}},
-        ],
+    assert messages[-1].to_dict() == {
+        "role": "tool",
+        "content": [{"type": "tool_result", "call_id": "c", "output": value}],
     }
-    msg = to_messages([mk(2, "tool_result", payload)])[0]
-    assert msg.content == expected == "a\nb"
-    assert msg.tool_call_id == "c1"
 
 
-def test_tool_result_without_content_blocks_yields_empty_text() -> None:
-    msgs = to_messages([mk(1, "tool_result", {"call_id": "c1"})])
-    assert msgs == [ModelMessage(role="tool", content="", tool_call_id="c1")]
+def test_orphan_result_cannot_enter_history() -> None:
+    assert to_messages([mk(1, "tool_result", {"call_id": "c1", "output": "unbound"})]) == []
 
 
 def test_to_messages_skips_malformed_items_never_raises() -> None:
@@ -241,7 +247,11 @@ def test_to_messages_skips_malformed_items_never_raises() -> None:
         mk(4, "model_response", {"content": None}),  # content 非 str
         mk(5, "model_response", {"content": "x", "tool_calls": "nope"}),  # tool_calls 非 list
         mk(6, "model_response", {"content": "x", "tool_calls": [{"call_id": 1, "name": "n"}]}),  # call_id 非 str
-        mk(7, "model_response", {"content": "x", "tool_calls": [{"call_id": "c", "name": "n", "arguments": []}]}),
+        mk(
+            7,
+            "model_response",
+            {"content": "x", "tool_calls": [{"type": "tool_call", "call_id": "c", "name": "n", "input": []}]},
+        ),
         mk(8, "tool_result", {"content": []}),  # 缺 call_id
         mk(9, "tool_result", {"call_id": "c", "content": "nope"}),  # content 非 list
         mk(10, "tool_result", {"call_id": "c", "content": ["not-a-block-mapping"]}),
@@ -258,35 +268,40 @@ def test_model_response_tool_calls_defaults() -> None:
         ]
     )
     assert msgs[0] == ModelMessage(role="assistant", content="plain")
-    assert msgs[1].tool_calls == (ModelToolCall(call_id="c1", name="n", arguments={}),)
+    assert len(msgs) == 1  # A declaration requires both type and input.
 
 
 def test_model_response_without_content_salvages_tool_calls() -> None:
     # R7 读端 fail-open:tool-call-only 轮次(content 缺失/非 str)不丢 tool_calls
-    call = {"call_id": "c1", "name": "search", "arguments": {"q": "x"}}
+    call = {"type": "tool_call", "call_id": "c1", "name": "search", "input": {"q": "x"}}
     expected = ModelMessage(
         role="assistant",
         content="",
-        tool_calls=(ModelToolCall(call_id="c1", name="search", arguments={"q": "x"}),),
+        tool_calls=(ToolCall(call_id="c1", name="search", input={"q": "x"}),),
     )
     for payload in ({"content": None, "tool_calls": [call]}, {"tool_calls": [call]}):
-        # R9:救回的 assistant 同样享受配对修复——缺结果的 c1 补合成 tool 消息
-        assert to_messages([mk(1, "model_response", payload)]) == [
-            expected,
-            ModelMessage(role="tool", content=_UNPAIRED_NOTE, tool_call_id="c1"),
-        ]
+        assert to_messages([mk(1, "model_response", payload)]) == [expected]
 
 
 def test_tool_call_only_turn_keeps_paired_tool_result() -> None:
     # 回归钉死:assistant 消息不再消失,配对的 tool_result 不会在投影里成为孤儿
     msgs = to_messages(
         [
-            mk(1, "model_response", {"content": None, "tool_calls": [{"call_id": "c1", "name": "t", "arguments": {}}]}),
-            mk(2, "tool_result", {"call_id": "c1", "content": [{"type": "text", "data": {"text": "ok"}}]}),
+            mk(
+                1,
+                "model_response",
+                {"content": None, "tool_calls": [{"type": "tool_call", "call_id": "c1", "name": "t", "input": {}}]},
+            ),
+            mk(2, "tool_dispatch", {"permission": allow_permission(), "call_id": "c1", "declaration_seq": 1, "name": "t", "input": {}}),
+            mk(
+                3,
+                "tool_result",
+                {"call_id": "c1", "declaration_seq": 1, "status": "ok", "dispatch_id": "i2", "output": "ok"},
+            ),
         ]
     )
     assert [m.role for m in msgs] == ["assistant", "tool"]
-    assert msgs[1].tool_call_id == msgs[0].tool_calls[0].call_id
+    assert msgs[1].result.call_id == msgs[0].tool_calls[0].call_id
 
 
 def test_model_response_no_content_and_no_valid_calls_skipped() -> None:

@@ -28,10 +28,10 @@ from praxis.interfaces.sdk import (
     ChannelForbiddenError,
     ChannelRegistration,
     ModelResponse,
-    ModelToolCall,
     PermissionPolicy,
     PermissionUpdate,
     ScriptedAdapter,
+    ToolCall,
     ToolRule,
     Usage,
     open_channels,
@@ -68,7 +68,7 @@ def _setup(workspace: Path, *, source: str = "github", notify: bool = True, outb
         channels.close()
 
 
-def _frame(content: str, *calls: ModelToolCall) -> ModelResponse:
+def _frame(content: str, *calls: ToolCall) -> ModelResponse:
     return ModelResponse(content=content, tool_calls=calls, usage=Usage(0, 0),
                          finish_reason="tool_calls" if calls else "stop")
 
@@ -78,7 +78,7 @@ def _commit_turn(workspace: Path, *, notice: bool = False) -> list[Any]:
     policy = PermissionPolicy()
     if notice:
         policy = PermissionPolicy(tools=(ToolRule(pattern="write", decision="ask"),))
-        frames.insert(0, _frame("", ModelToolCall("send-nothing", "write", {"path": "x.txt", "content": "ignored"})))
+        frames.insert(0, _frame("", ToolCall("send-nothing", "write", {"path": "x.txt", "content": "ignored"})))
 
     async def run() -> list[Any]:
         session = open_session(

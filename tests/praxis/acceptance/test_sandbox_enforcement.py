@@ -14,7 +14,7 @@ findings 已结构闭合。ScriptedAdapter 只是确定性模型替身,循环/�
   (url 级 web 工具阶段 3 落地,CLI 内置 read/write/bash 不dispatch 合成工具)。
 - S9 别名攻击:preflight 跨地板硬链接 → SandboxRefusal(攻击 + 无误报);运行时
   沙箱内 ln 探针 → 阻断。SBPL 限制 xfail 留档于 test_sandbox_seatbelt.py(不重复)。
-- B10 断链 symlink:read/write/bash × model/resume → 干净 ToolResult,无异常炸穿;
+- B10 断链 symlink:read/write/bash × model/resume → 干净 ToolReturn,无异常炸穿;
   decide 对断链/loop/越界目标全函数(totality)。
 
 平台条件:依赖真实 bash 的强制测试 skipif(not probe_backend().available),原因
@@ -44,7 +44,8 @@ from praxis.core import permission
 from praxis.interfaces.cli import app
 from praxis.interfaces.sdk import open_session
 from praxis.protocol.items import Item, ItemKind
-from praxis.protocol.models import ModelResponse, ModelToolCall, Usage
+from praxis.protocol.messages import ToolCall
+from praxis.protocol.models import ModelResponse, Usage
 from praxis.protocol.permission import Decision, PermissionContext, PermissionMode
 from praxis.protocol.policy import NetworkPolicy, PermissionPolicy, ToolRule, resolve_policy
 from praxis.protocol.sandbox import SandboxRefusal, ToolExecContext
@@ -54,10 +55,9 @@ from praxis.protocol.tools import (
     ResolvedUse,
     ResultStatus,
     Tool,
-    ToolContentBlock,
     ToolDefinition,
     ToolEffect,
-    ToolResult,
+    ToolReturn,
     ToolTarget,
     json_schema_input,
 )
@@ -104,7 +104,7 @@ def _read_items(workspace: Path, thread_id: str) -> list[Item]:
 def _resp(content: str, calls: tuple[tuple[str, str, Mapping[str, Any]], ...] = ()) -> ModelResponse:
     return ModelResponse(
         content=content,
-        tool_calls=tuple(ModelToolCall(call_id=c, name=n, arguments=dict(a)) for c, n, a in calls),
+        tool_calls=tuple(ToolCall(call_id=c, name=n, input=dict(a)) for c, n, a in calls),
         usage=Usage(input_tokens=1, output_tokens=1),
         finish_reason="tool_calls" if calls else "stop",
     )
@@ -113,15 +113,19 @@ def _resp(content: str, calls: tuple[tuple[str, str, Mapping[str, Any]], ...] = 
 def _observe(items: list[Item], call_id: str) -> tuple[str, str]:
     """首次决策类别 + reason(executed/denied/asked;denied reason=error_message)。"""
     results = [i.payload for i in items if i.kind == ItemKind.TOOL_RESULT and i.payload.get("call_id") == call_id]
-    calls = [i.payload for i in items if i.kind == ItemKind.TOOL_CALL and i.payload.get("call_id") == call_id]
+    calls = [i.payload for i in items if i.kind == ItemKind.TOOL_DISPATCH and i.payload.get("call_id") == call_id]
     requests = [i.payload for i in items if i.kind == ItemKind.APPROVAL_REQUEST and i.payload.get("call_id") == call_id]
     decisions = [i.payload for i in items if i.kind == ItemKind.APPROVAL_DECISION and i.payload.get("call_id") == call_id]
     if results:
         r = results[0]
-        msg = str(r.get("error_message") or "")
+        msg = str(r.get("error", {}).get("message") or "")
         if r.get("status") == "ok" and calls:
             return "executed", "executed"
-        if r.get("status") == "denied" or r.get("error_code") in {"permission_denied", "sandbox_refused"} or msg.startswith("floor"):
+        if (
+            r.get("status") == "denied"
+            or r.get("error", {}).get("code") in {"permission_denied", "sandbox_refused"}
+            or msg.startswith("floor")
+        ):
             return "denied", msg
         raise AssertionError(f"unexpected result: {r!r}")
     if requests and not decisions:
@@ -171,7 +175,15 @@ def _via_cli(
     policy_file.write_text(policy.model_dump_json(), encoding="utf-8")
     script_file = files / "scripted.json"
     script_file.write_text(
-        json.dumps([{"content": "", "tool_calls": [{"call_id": _CALL, "name": tool, "arguments": dict(args)}]}, {"content": "done"}]),
+        json.dumps(
+            [
+                {
+                    "content": "",
+                    "tool_calls": [{"type": "tool_call", "call_id": _CALL, "name": tool, "input": dict(args)}],
+                },
+                {"content": "done"},
+            ]
+        ),
         encoding="utf-8",
     )
     argv = ["run", "acceptance", "--workspace", str(workspace), "--thread", "cli", "--scripted", str(script_file), "--policy", str(policy_file)]
@@ -307,14 +319,14 @@ def test_s2_real_seatbelt_floor_enforcement(tmp_path: Path) -> None:
     assert result.status.value == "completed"
     results = {i.payload["call_id"]: i.payload for i in items if i.kind == ItemKind.TOOL_RESULT}
     # .git 写:syscall 层失败,内容不变
-    assert results["c1"]["metadata"]["exit_code"] != 0  # type: ignore[index]
+    assert results["c1"]["evidence"]["exit_code"] != 0  # type: ignore[index]
     assert (workspace / ".git" / "config").read_text() == "orig\n"
     # .praxis 读:失败
-    assert results["c2"]["metadata"]["exit_code"] != 0  # type: ignore[index]
+    assert results["c2"]["evidence"]["exit_code"] != 0  # type: ignore[index]
     # 阳性对照:workspace 写成功 + .git 读放行
-    assert results["c3"]["metadata"]["exit_code"] == 0, results["c3"]  # type: ignore[index]
+    assert results["c3"]["evidence"]["exit_code"] == 0, results["c3"]  # type: ignore[index]
     assert (workspace / "note.txt").read_text() == "ok\n"
-    assert "orig" in results["c3"]["content"][0]["data"]["text"]  # type: ignore[index]
+    assert "orig" in results["c3"]["output"]["text"]  # type: ignore[index]
 
 
 @pytest.mark.skipif(not _AVAILABLE.available, reason="bwrap deferred / no sandbox backend")
@@ -331,7 +343,7 @@ def test_s2_real_bash_floor_bypass_immune(tmp_path: Path) -> None:
     finally:
         session.close()
     results = {i.payload["call_id"]: i.payload for i in items if i.kind == ItemKind.TOOL_RESULT}
-    assert results["c1"]["metadata"]["exit_code"] != 0  # type: ignore[index]
+    assert results["c1"]["evidence"]["exit_code"] != 0  # type: ignore[index]
     assert (workspace / ".git" / "config").read_text() == "orig\n"
 
 
@@ -343,11 +355,8 @@ def test_s2_real_bash_floor_bypass_immune(tmp_path: Path) -> None:
 def _network_tool(workspace: Path) -> Tool:
     """合成 URL 级 NETWORK 工具:effects={NETWORK},target kind=url。"""
 
-    async def run(arguments: Mapping[str, Any], exec_ctx: Any) -> ToolResult:
-        return ToolResult(
-            tool_call_id="pending", tool_name="netfetch",
-            content=(ToolContentBlock(type="text", data={"text": "fetched"}),), status=ResultStatus.OK,
-        )
+    async def run(arguments: Mapping[str, Any], exec_ctx: Any) -> ToolReturn:
+        return ToolReturn(output="fetched")
 
     return Tool(
         definition=ToolDefinition(name="netfetch", description="synthetic url tool", input_schema=_EMPTY_SCHEMA),
@@ -413,7 +422,7 @@ def test_s8_cli_process_and_network_are_separate(
         assert observed == ("denied", "rule: network denied: https://example.com")
     elif not _AVAILABLE.available:
         assert observed == ("denied", "sandbox_unavailable")
-        assert not any(i.kind == ItemKind.TOOL_CALL for i in items)
+        assert not any(i.kind == ItemKind.TOOL_DISPATCH for i in items)
         assert not any(i.kind == ItemKind.APPROVAL_REQUEST for i in items)
     else:
         assert observed[0] == expected
@@ -491,7 +500,7 @@ def test_s9_runtime_ln_probe_blocked(tmp_path: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# B10:断链 symlink × read/write/bash × model/resume → 干净 ToolResult,无炸穿
+# B10:断链 symlink × read/write/bash × model/resume → 干净 ToolReturn,无炸穿
 # ---------------------------------------------------------------------------
 
 
@@ -521,7 +530,7 @@ def test_b10_broken_symlink_clean_results(tool: str, args: Mapping[str, Any], ex
         statuses = [i.payload for i in items if i.kind == ItemKind.TURN_STATUS]
         assert statuses[-1]["to"] == "completed", (name, statuses[-1])
         if tool == "read":
-            assert results[0]["error_code"] == "not_found"
+            assert results[0]["error"]["code"] == "not_found"
 
 
 def test_b10_decide_totality_on_broken_targets(tmp_path: Path) -> None:
@@ -613,8 +622,8 @@ def test_s1_search_worker_runs_inside_sandbox_and_cannot_escape(
     finally:
         finalize_sandbox(spec, workspace)
 
-    assert result.status is ResultStatus.OK, result.text
-    assert "data.txt:1: needle in data" in result.text
+    assert result.status is ResultStatus.OK, result.output["text"]
+    assert "data.txt:1: needle in data" in result.output["text"]
     # Search can write its scratch. The workspace and the outside path stay untouched.
     assert not marker.exists()
     assert not outside.exists()
@@ -647,8 +656,8 @@ def test_n1_search_worker_imports_praxis_from_outside_workspace(tmp_path: Path) 
         )
     finally:
         finalize_sandbox(spec, workspace)
-    assert result.status is ResultStatus.OK, (result.text, result.metadata)
-    assert "data.txt:1: needle outside layout" in result.text
+    assert result.status is ResultStatus.OK, (result.output["text"], result.evidence)
+    assert "data.txt:1: needle outside layout" in result.output["text"]
 
 
 if __name__ == "__main__":  # pragma: no cover

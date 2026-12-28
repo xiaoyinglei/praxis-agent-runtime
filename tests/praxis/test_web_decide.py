@@ -34,7 +34,8 @@ from praxis.core.turn import TurnResult
 from praxis.interfaces.cli.main import _report_turn
 from praxis.interfaces.sdk import ScriptedAdapter, open_session
 from praxis.protocol.items import ItemKind
-from praxis.protocol.models import ModelResponse, ModelToolCall, Usage
+from praxis.protocol.messages import ToolCall
+from praxis.protocol.models import ModelResponse, Usage
 from praxis.protocol.permission import (
     HookDecision,
     PermissionContext,
@@ -153,7 +154,7 @@ def hybrid_use(url: str = URL) -> ResolvedUse:
 def resp(content: str, calls: tuple[tuple[str, str, dict[str, Any]], ...] = ()) -> ModelResponse:
     return ModelResponse(
         content=content,
-        tool_calls=tuple(ModelToolCall(call_id=c, name=n, arguments=a) for c, n, a in calls),
+        tool_calls=tuple(ToolCall(call_id=c, name=n, input=a) for c, n, a in calls),
         usage=Usage(0, 0),
         finish_reason="tool_calls" if calls else "stop",
     )
@@ -640,13 +641,13 @@ def test_approved_fetch_sends_only_to_the_bound_url(
             assert len(backend.connects) == 1
             (discovery, tool_result) = [item for item in session.items() if item.kind == ItemKind.TOOL_RESULT]
             assert discovery.payload["status"] == "ok"
-            assert "web_fetch" in discovery.payload["metadata"]["selected"]
+            assert "web_fetch" in discovery.payload["output"]
             if redirect:
-                assert tool_result.payload["error_code"] == "denied"
-                assert tool_result.payload["error_message"] == f"approval required for {redirect.split('/')[2]}"
+                assert tool_result.payload["error"]["code"] == "denied"
+                assert tool_result.payload["error"]["message"] == f"approval required for {redirect.split('/')[2]}"
             else:
                 assert tool_result.payload["status"] == "ok"
-                assert "approved proof" in str(tool_result.payload["content"])
+                assert "approved proof" in str(tool_result.payload["output"])
             assert network_verdict(session.permissions, initial) == "ask"
         finally:
             await session.aclose()
@@ -698,9 +699,9 @@ def test_approved_web_search_sends_the_provider_request(
             assert len(backend.connects) == 1
             (discovery, search_result) = [item for item in session.items() if item.kind == ItemKind.TOOL_RESULT]
             assert discovery.payload["status"] == "ok"
-            assert "web_search" in discovery.payload["metadata"]["selected"]
+            assert "web_search" in discovery.payload["output"]
             assert search_result.payload["status"] == "ok"
-            assert "Provider proof" in str(search_result.payload["content"])
+            assert "Provider proof" in str(search_result.payload["output"])
             request = [item for item in session.items() if item.kind == ItemKind.APPROVAL_REQUEST][-1]
             request_line = b"".join(stream.writes).split(b"\r\n", 1)[0]
             expected = request.payload["targets"][0]["value"].split("/", 3)[-1]

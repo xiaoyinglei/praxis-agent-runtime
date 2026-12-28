@@ -37,7 +37,8 @@ from praxis.interfaces.sdk import (
 )
 from praxis.protocol.items import Item, ItemKind
 from praxis.protocol.json import JsonValue
-from praxis.protocol.models import ModelResponse, ModelToolCall, Usage
+from praxis.protocol.messages import ToolCall
+from praxis.protocol.models import ModelResponse, Usage
 from praxis.protocol.permission import Decision, PermissionContext
 from praxis.protocol.policy import PermissionPolicy
 from praxis.protocol.sandbox import ToolExecContext
@@ -45,14 +46,13 @@ from praxis.protocol.tools import (
     CancellationMode,
     InterruptBehavior,
     ResolvedUse,
-    ResultStatus,
     Tool,
-    ToolContentBlock,
     ToolDefinition,
-    ToolResult,
+    ToolReturn,
 )
 from praxis.store.log import ItemEntry, Store
 from praxis.store.turns import create_turn
+from tests.praxis.tool_facts import append_history
 
 runner = CliRunner()
 
@@ -73,7 +73,7 @@ _CLI_ENV = {
 def _resp(content: str, calls: tuple[tuple[str, str, dict[str, Any]], ...] = ()) -> ModelResponse:
     return ModelResponse(
         content=content,
-        tool_calls=tuple(ModelToolCall(call_id=c, name=n, arguments=a) for c, n, a in calls),
+        tool_calls=tuple(ToolCall(call_id=c, name=n, input=a) for c, n, a in calls),
         usage=Usage(input_tokens=3, output_tokens=5),
         finish_reason="tool_calls" if calls else "stop",
     )
@@ -87,7 +87,7 @@ def _toy(
     hang: asyncio.Event | None = None,
     wait: asyncio.Event | None = None,
 ) -> Tool:
-    async def run(arguments: Mapping[str, JsonValue], exec_ctx: ToolExecContext) -> ToolResult:
+    async def run(arguments: Mapping[str, JsonValue], exec_ctx: ToolExecContext) -> ToolReturn:
         if on_run is not None:
             on_run()
         if hang is not None:
@@ -95,12 +95,7 @@ def _toy(
             await asyncio.sleep(30)
         if wait is not None:
             await wait.wait()
-        return ToolResult(
-            tool_call_id="pending",
-            tool_name=name,
-            content=(ToolContentBlock(type="text", data={"text": f"{name}:ok"}),),
-            status=ResultStatus.OK,
-        )
+        return ToolReturn(output=f"{name}:ok")
 
     return Tool(
         definition=ToolDefinition(name=name, description=f"{name} toy", input_schema={"type": "object"}),
@@ -144,7 +139,7 @@ def _dead_turn(workspace: Path, thread_id: str, entries: Sequence[ItemEntry]) ->
         turn_id = f"dead-{uuid4().hex}"
         create_turn(other, turn_id=turn_id, thread_id=thread_id, binding={})
         if entries:
-            other.append_items(thread_id, turn_id, list(entries))
+            append_history(other, thread_id, turn_id, entries)
         assert turn_id in sweep(other, EventBus(), workspace)
         return turn_id
 
@@ -156,7 +151,7 @@ def _response_entry(content: str, calls: tuple[tuple[str, str, dict[str, Any]], 
         kind=ItemKind.MODEL_RESPONSE,
         payload={
             "content": content,
-            "tool_calls": tuple({"call_id": c, "name": n, "arguments": a} for c, n, a in calls),
+            "tool_calls": tuple({"type": "tool_call", "call_id": c, "name": n, "input": a} for c, n, a in calls),
             "usage": {"input_tokens": 1, "output_tokens": 1},
             "finish_reason": "tool_calls" if calls else "stop",
         },
@@ -165,8 +160,8 @@ def _response_entry(content: str, calls: tuple[tuple[str, str, dict[str, Any]], 
 
 def _tool_call_entry(call_id: str, name: str, args: dict[str, Any]) -> ItemEntry:
     return ItemEntry(
-        kind=ItemKind.TOOL_CALL,
-        payload={"call_id": call_id, "tool_name": name, "arguments": args, "idempotent": False},
+        kind=ItemKind.TOOL_DISPATCH,
+        payload={"call_id": call_id, "name": name, "input": args, "idempotent": False},
     )
 
 
@@ -211,9 +206,9 @@ def test_request_cancel_signalled_settles_started_call(workspace: Path, open_ws:
     results = _results(workspace, result.turn_id)
     assert len(results) == 1
     assert results[0]["call_id"] == "c1" and results[0]["status"] == "outcome_unknown"
-    assert results[0]["content"][0]["data"]["text"] == OUTCOME_UNKNOWN_TEXTS["cancelled"]
+    assert results[0]["error"]["message"] == OUTCOME_UNKNOWN_TEXTS["cancelled"]
     kinds = _kinds(workspace, result.turn_id)
-    assert kinds.count(ItemKind.TOOL_CALL) == 1
+    assert kinds.count(ItemKind.TOOL_DISPATCH) == 1
     assert kinds.count(ItemKind.MODEL_RESPONSE) == 1  # 剧本第二条从未消费
 
 
@@ -256,7 +251,7 @@ def test_b29_cancel_settles_whole_group(workspace: Path, open_ws: Callable[..., 
     assert by_id["c1"]["status"] == "ok"  # 已有真实结果,不覆盖
     assert by_id["c2"]["status"] == "outcome_unknown"  # started → 未知副作用
     assert by_id["c3"]["status"] == "not_executed"  # 从未 dispatch
-    assert by_id["c3"]["content"][0]["data"]["text"] == NOT_EXECUTED_TEXTS["cancelled"]
+    assert by_id["c3"]["error"]["message"] == NOT_EXECUTED_TEXTS["cancelled"]
     assert noop_runs == []  # c3 绝不因清算而执行
     assert set(result.unknown_calls) >= {"c2"}
 
@@ -302,7 +297,7 @@ def test_cross_process_cancel_converges_at_step_boundary(workspace: Path, open_w
     assert by_id["c2"]["status"] == "not_executed"
     assert noop_runs == []  # 检查点拒在 dispatch 之前:noop 从未执行
     kinds = _kinds(workspace, result.turn_id)
-    assert kinds.count(ItemKind.TOOL_CALL) == 1  # c2 没有 tool_call(未 dispatch)
+    assert kinds.count(ItemKind.TOOL_DISPATCH) == 1  # c2 没有 tool_call(未 dispatch)
 
     def _cancel_items(other: Store) -> list[Item]:
         return [i for i in other.read_turn_items(result.turn_id) if i.kind == ItemKind.CANCEL_REQUEST]
@@ -374,14 +369,14 @@ def test_resume_settlement_is_idempotent_across_resumes(workspace: Path, open_ws
     assert paused.status is TurnStatus.PAUSED and paused.unknown_calls == ("c2",)
     results = _results(workspace, turn_id)
     by_id = {r["call_id"]: r for r in results}
-    assert by_id["c1"]["status"] == "ok"
+    assert by_id["c1"]["status"] == "not_executed"
     assert by_id["c2"]["status"] == "outcome_unknown"
 
     done = asyncio.run(session.resume(turn_id, reconcile={"c2": "ok"}))
     assert done.status is TurnStatus.COMPLETED and done.output == "done after reconcile"
     results = _results(workspace, turn_id)
     statuses = [(r["call_id"], r["status"]) for r in results]
-    assert statuses.count(("c1", "ok")) == 1
+    assert statuses.count(("c1", "not_executed")) == 1
     assert statuses.count(("c2", "outcome_unknown")) == 1
     assert statuses.count(("c2", "ok")) == 1  # reconcile 是追加,不是覆盖
 
@@ -410,7 +405,7 @@ def test_queued_cancel_on_paused_turn_blocks_replay(
     assert len(results) == 1
     assert results[0]["call_id"] == "c1" and results[0]["status"] == "not_executed"
     kinds = _kinds(workspace, paused.turn_id)
-    assert kinds.count(ItemKind.TOOL_CALL) == 0
+    assert kinds.count(ItemKind.TOOL_DISPATCH) == 0
 
 
 # ---------------------------------------------------------------------------

@@ -63,13 +63,56 @@ async def repair(workspace: Path) -> None:
 
 标准 `praxis.open_session` 主会话默认支持[多代理协作与独立交付](guide.md#多代理协作与独立交付)。模型按需分工。用 `result.children_summary` 查看各子线程的 ID、根 Turn、运行状态和写工作树的 `integration`。子任务完成、父仓已应用、父仓已验证是三个独立事实。子任务需要审批或恢复时，用它自己的根 Turn ID 另开恢复会话。
 
-诊断模型有没有收到分工指引时，可在 `session.items()` 中读取 `model_response` 的 `payload["request_basis"].get("collaboration")`。标准主会话的 `role` 区分主动协作 `proactive`、只建议审查 `review_only` 和没有空位 `full`。子会话显示 `read_only` 或 `write`。`slots` 是当时可用的名额上限，`assigned` 是本轮已分配的模型子任务数，`planning` 表示本次发送了分工提示。历史事件可能没有这些字段。实际授权、预算和工作区可用性在执行时检查。
+诊断模型有没有收到分工指引时，可在 `session.items()` 中读取 `model_response` 的 `payload.get("context", {}).get("collaboration")`。标准主会话的 `role` 区分主动协作 `proactive`、只建议审查 `review_only` 和没有空位 `full`。子会话显示 `read_only` 或 `write`。`slots` 是当时可用的名额上限，`assigned` 是本轮已分配的模型子任务数，`planning` 表示本次发送了分工提示。历史事件可能没有这些字段。实际授权、预算和工作区可用性在执行时检查。
 
 要强制处理全部写子任务并验证最终版本，把上例的策略换成 `CompletionPolicy(integrate_write_children=True, local_checks=("test",))`。普通协作模式也可记录主动执行的当前版本检查。用父 Turn 的 `result.verification` 和 `result.verification_proof_ids` 查看回执，调用 `session.result(result.turn_id, compare_workspace=True)` 查看 `workspace_matches_verification`。只有明确为 `True` 时才确认工作区仍匹配。
 
 `SessionOptions(tool_mode="auto")` 是默认值，对应 CLI 的 `--tool-mode auto`。模型直接使用核心工具，按需发现网页、浏览器、数据检查和 MCP 工具。若可延迟目录比发现入口还小，或策略禁用了发现入口，直接展示获准的工具。`tool_mode="full"` 直接发布所有获准的定义，不注册发现入口。
 
 发现本身占用工具步骤。只有后续请求收到完整定义后才能调用。恢复同一 Turn 时使用原模式并重新校验工具版本和权限。新 Turn 不沿用上一个 Turn 的发现记录。详见[工具按需发现](guide.md#工具按需发现)。
+
+用 [`await praxis.preview_tools(workspace, query="查询CSV文件", limit=1)`](tool-use.md) 离线检查本地工具。它返回 `ToolPreview`，不打开会话数据库或连接模型。预览发生在模型容量计算和 MCP 发现之前。审计实际请求时，读取 `model_response.payload["request"]["tool_versions"]` 中的名称和版本。
+
+## 工具消息
+
+`ToolDefinition` 描述名称、用途、输入 Schema 和可选示例。`ToolCall` 用 `call_id`、`name`、`input` 声明一次调用。`ToolResult` 用同一声明内的 `call_id` 配对，可能包含 `output`、`ToolError(code, message)` 或两者。`.to_dict()` 产生可直接编码的 JSON 对象。用 `result.has_output` 或 `"output" in block` 判断有无输出，保留 `null`、`false`、`0` 和空字符串等合法值。
+
+`session.messages()` 返回按声明顺序配对的公共消息。纯文本的 `content` 是字符串，混合消息和工具结果使用块数组。`session.items()` 供本机排障，含审批、分派和内部证据。程序内部的文件调用只出现在执行记录里。
+
+以下示例使用本地脚本驱动真实工具。运行时无需模型密钥。
+
+```python
+import asyncio
+import json
+import tempfile
+from pathlib import Path
+
+from praxis import ToolCall, open_session
+
+
+async def main():
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        (root / "sales.csv").write_text("name,count\npear,3\n", encoding="utf-8")
+        calls = [
+            ToolCall("c1", "discover_tools", {"query": "inspect_data_file"}),
+            ToolCall("c2", "inspect_data_file", {"path": "sales.csv"}),
+        ]
+        responses = [{"content": "", "tool_calls": [call.to_dict()]} for call in calls]
+        script = root / "responses.json"
+        script.write_text(json.dumps([*responses, {"content": "done"}]), encoding="utf-8")
+        async with open_session(root, scripted=script) as session:
+            await session.submit("预览销售记录")
+            results = [m["content"][0] for m in session.messages() if m["role"] == "tool"]
+            assert results[0]["output"] == ["inspect_data_file"]
+            assert results[1]["output"]["tables"][0]["rows"][1] == ["pear", "3"]
+            print(results)
+
+
+asyncio.run(main())
+```
+
+要让模型在隔离进程里处理文件，给 `open_session` 传入 `options=SessionOptions(enable_program=True)`。程序中调用 `await inspect_data_file(...)` 可直接取得 JSON 值。捕获 `ToolFailure` 后，`exc.result` 保留完整错误和已取得的部分输出。示例和系统要求见[隔离运行 Python](guide.md#隔离运行-python)。
 
 ## 恢复与异常
 

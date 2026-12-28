@@ -127,14 +127,11 @@ def _web_result(
 ) -> Item:
     payload: dict[str, JsonValue] = {
         "call_id": call_id,
-        "tool_name": tool_name,
+        "name": tool_name,
         "status": status,
-        "content": (),
-        "is_error": status != "ok",
-        "error_code": None,
-        "error_message": None,
-        "truncated": False,
-        "metadata": dict(metadata or {}),
+        **({"output": "done"} if status == "ok" else {"error": {"code": status, "message": status}}),
+        **({"dispatch_id": f"{thread_id}:{seq - 1}"} if status not in ("not_executed", "denied") else {}),
+        "evidence": dict(metadata or {}),
     }
     return _item(seq, ItemKind.TOOL_RESULT, payload, thread_id=thread_id, turn_id=turn_id)
 
@@ -149,14 +146,14 @@ def _tool_call(
 ) -> Item:
     return _item(
         seq,
-        ItemKind.TOOL_CALL,
+        ItemKind.TOOL_DISPATCH,
         {
             "call_id": call_id,
-            "tool_name": tool_name,
-            "arguments": {},
+            "name": tool_name,
+            "input": {},
             "effects": (),
             "targets": (),
-            "args_digest": "digest",
+            "input_hash": "digest",
             "idempotent": True,
             "source": "builtin",
         },
@@ -365,7 +362,7 @@ def test_fold_steps_is_declaration_rounds_not_completed_tool_batches() -> None:
     # R-PF-4:steps = tool_calls 非空的 model_response 条数(声明轮口径)。
     # 与旧 turn.py 每完成一轮“请求+全部工具”自增的关系:resume 重放轮的声明事实
     # 不新增,由 run_turn 进程内 +1 补计;二者相加逐值一致(T3 消费面)。
-    calls = ({"call_id": "c1", "name": "read", "arguments": {}},)
+    calls = ({"type": "tool_call", "call_id": "c1", "name": "read", "input": {}},)
     items = [
         _model_response(1, tool_calls=calls),
         _model_response(2, tool_calls=()),
@@ -389,14 +386,19 @@ def test_fold_steps_ignores_malformed_tool_calls() -> None:
 
 def test_fold_web_counts_only_completed_web_tool_dispatches() -> None:
     items = [
-        _web_result(1, tool_name="web_fetch", status="ok", call_id="a"),
-        _web_result(2, tool_name="web_search", status="error", call_id="b"),
-        _web_result(3, tool_name="web_fetch", status="timeout", call_id="c"),
-        _web_result(4, tool_name="web_search", status="cancelled", call_id="d"),
+        _tool_call(1, call_id="a", tool_name="web_fetch"),
+        _web_result(2, tool_name="web_fetch", status="ok", call_id="a"),
+        _tool_call(3, call_id="b", tool_name="web_search"),
+        _web_result(4, tool_name="web_search", status="error", call_id="b"),
+        _tool_call(5, call_id="c", tool_name="web_fetch"),
+        _web_result(6, tool_name="web_fetch", status="timeout", call_id="c"),
+        _tool_call(7, call_id="d", tool_name="web_search"),
+        _web_result(8, tool_name="web_search", status="cancelled", call_id="d"),
         # 非计费状态:denied 从未 dispatch(管道在 tool_call 之前就落结果)。
         _web_result(5, tool_name="web_fetch", status="denied", call_id="e"),
         # 非 web 工具不计。
-        _web_result(6, tool_name="read", status="ok", call_id="f"),
+        _tool_call(11, call_id="f", tool_name="read"),
+        _web_result(12, tool_name="read", status="ok", call_id="f"),
     ]
     facts = fold_turn_facts(items, unit_costs=None)
     assert facts.web_requests == 4
@@ -405,7 +407,7 @@ def test_fold_web_counts_only_completed_web_tool_dispatches() -> None:
 
 def test_fold_outcome_unknown_web_result_counts_conservatively() -> None:
     # R-T2-1:dispatch 后失联(outcome_unknown)按旧 reserve-before-IO 语义计 1。
-    items = [_web_result(1, status="outcome_unknown", call_id="lost")]
+    items = [_tool_call(1, call_id="lost"), _web_result(2, status="outcome_unknown", call_id="lost")]
     assert fold_turn_facts(items, unit_costs=None).web_requests == 1
 
 
@@ -424,20 +426,25 @@ def test_fold_not_executed_web_result_not_billed() -> None:
     assert fold_turn_facts(items, unit_costs=None).web_requests == 0
 
 
-def test_fold_web_result_without_tool_call_still_counts() -> None:
+def test_fold_web_result_without_dispatch_cannot_create_a_charge() -> None:
     # 防御面:旧日志/外部写入可能只有结果事实;结果本身即证明请求发生。
     items = [_web_result(1, status="ok", call_id="solo", metadata={"browser_render": True})]
     facts = fold_turn_facts(items, unit_costs=None)
-    assert (facts.web_requests, facts.browser_requests) == (1, 1)
+    assert (facts.web_requests, facts.browser_requests) == (0, 0)
 
 
 def test_fold_browser_flag_requires_exact_true_and_web_tool() -> None:
     items = [
-        _web_result(1, call_id="a", metadata={"browser_render": True}),
-        _web_result(2, call_id="b", metadata={"browser_render": 1}),
-        _web_result(3, call_id="c", metadata={"browser_render": "yes"}),
-        _web_result(4, tool_name="read", call_id="d", metadata={"browser_render": True}),
-        _web_result(5, call_id="e", metadata={}),
+        _tool_call(1, call_id="a", tool_name="web_fetch"),
+        _web_result(2, call_id="a", metadata={"browser_render": True}),
+        _tool_call(3, call_id="b", tool_name="web_fetch"),
+        _web_result(4, call_id="b", metadata={"browser_render": 1}),
+        _tool_call(5, call_id="c", tool_name="web_fetch"),
+        _web_result(6, call_id="c", metadata={"browser_render": "yes"}),
+        _tool_call(7, call_id="d", tool_name="read"),
+        _web_result(8, tool_name="read", call_id="d", metadata={"browser_render": True}),
+        _tool_call(9, call_id="e", tool_name="web_fetch"),
+        _web_result(10, call_id="e", metadata={}),
     ]
     facts = fold_turn_facts(items, unit_costs=None)
     assert facts.web_requests == 4  # 4 条 web 工具结果;read 不计
@@ -470,9 +477,9 @@ def test_fold_web_tool_call_without_call_id_counted_conservatively() -> None:
     assert fold_turn_facts(items, unit_costs=None).web_requests == 1
 
 
-def test_fold_duplicate_unpaired_call_id_counted_once() -> None:
+def test_fold_separate_attempt_ids_count_independently() -> None:
     items = [_tool_call(1, call_id="dup"), _tool_call(2, call_id="dup")]
-    assert fold_turn_facts(items, unit_costs=None).web_requests == 1
+    assert fold_turn_facts(items, unit_costs=None).web_requests == 2
 
 
 # ---------------------------------------------------------------------------
@@ -482,9 +489,7 @@ def test_fold_duplicate_unpaired_call_id_counted_once() -> None:
 
 
 def _declares(seq: int, call_id: str, tool_name: str = "web_fetch") -> Item:
-    return _model_response(
-        seq, tool_calls=({"call_id": call_id, "name": tool_name, "arguments": {}},)
-    )
+    return _model_response(seq, tool_calls=({"type": "tool_call", "call_id": call_id, "name": tool_name, "input": {}},))
 
 
 def test_fold_b31_cross_window_reused_call_id_counts_each_window() -> None:
@@ -515,9 +520,11 @@ def test_fold_b31_cross_window_crash_conservative_per_window() -> None:
 def test_fold_b31_cross_window_browser_reused_call_id_counts_each_window() -> None:
     items = [
         _declares(1, "call_0"),
-        _web_result(2, call_id="call_0", status="ok", metadata={"browser_render": True}),
-        _declares(3, "call_0"),
-        _web_result(4, call_id="call_0", status="ok", metadata={"browser_render": True}),
+        _tool_call(2, call_id="call_0"),
+        _web_result(3, call_id="call_0", status="ok", metadata={"browser_render": True}),
+        _declares(4, "call_0"),
+        _tool_call(5, call_id="call_0"),
+        _web_result(6, call_id="call_0", status="ok", metadata={"browser_render": True}),
     ]
     facts = fold_turn_facts(items, unit_costs=None)
     assert (facts.web_requests, facts.browser_requests) == (2, 2)
@@ -527,9 +534,10 @@ def test_fold_b31_cross_window_non_billable_latest_not_double_counted() -> None:
     # 窗口 1 ok(计费)+ 窗口 2 denied(未 dispatch 不计)→ 恰 1,不因复用 id 漏计窗口 1。
     items = [
         _declares(1, "call_0"),
-        _web_result(2, call_id="call_0", status="ok"),
-        _declares(3, "call_0"),
-        _web_result(4, call_id="call_0", status="denied"),
+        _tool_call(2, call_id="call_0"),
+        _web_result(3, call_id="call_0", status="ok"),
+        _declares(4, "call_0"),
+        _web_result(5, call_id="call_0", status="denied"),
     ]
     assert fold_turn_facts(items, unit_costs=None).web_requests == 1
 
@@ -1081,7 +1089,7 @@ def test_tracker_admit_dispatch_uses_latest_fold(store: Store) -> None:
 def _web_dispatch(
     tracker: BudgetTracker, call_id: str, *, browser: bool = False, name: str = "web_fetch",
 ) -> Admission:
-    entry = ItemEntry(ItemKind.TOOL_CALL, {"call_id": call_id, "tool_name": name})
+    entry = ItemEntry(ItemKind.TOOL_DISPATCH, {"call_id": call_id, "name": name})
     return tracker.commit_web_dispatch(entry, browser=browser, permitted=lambda _items: True)
 
 
@@ -1313,7 +1321,9 @@ def test_conservation_every_prefix_truncation_rebuilds(
         _model_response(
             1,
             usage=_usage_payload(input_tokens=parent_tokens),
-            tool_calls=({"call_id": "p1", "name": "read", "arguments": {}},) if parent_declares_calls else (),
+            tool_calls=({"type": "tool_call", "call_id": "p1", "name": "read", "input": {}},)
+            if parent_declares_calls
+            else (),
         )
     ]
     child_threads: dict[str, list[Item]] = {}
@@ -1335,7 +1345,9 @@ def test_conservation_every_prefix_truncation_rebuilds(
             _model_response(
                 1,
                 usage=_usage_payload(input_tokens=used),
-                tool_calls=({"call_id": "w1", "name": "web_fetch", "arguments": {}},) if has_web else (),
+                tool_calls=({"type": "tool_call", "call_id": "w1", "name": "web_fetch", "input": {}},)
+                if has_web
+                else (),
                 thread_id=child_thread,
                 turn_id=child_turn,
             )

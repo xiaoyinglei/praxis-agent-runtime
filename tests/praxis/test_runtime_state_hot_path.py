@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import re
 import sqlite3
 import subprocess
@@ -26,13 +25,15 @@ from praxis.core.events import EventBus
 from praxis.core.pipeline import ExecCtx, execute, execute_batch
 from praxis.protocol.budget import Limits, allocation_payload, cancel_request_payload
 from praxis.protocol.items import Item, ItemKind
-from praxis.protocol.json import JsonValue, thaw_json
+from praxis.protocol.json import JsonValue
+from praxis.protocol.messages import ToolCall
 from praxis.protocol.permission import PermissionContext
 from praxis.protocol.policy import NetworkPolicy, PermissionPolicy, ToolRule
-from praxis.protocol.tools import InterruptBehavior, ResultStatus, Tool, ToolCall, ToolResult
+from praxis.protocol.tools import BoundCall, InterruptBehavior, ResultStatus, Tool, ToolReturn
 from praxis.store.log import ItemEntry, Store
 from praxis.store.turns import create_turn
 from praxis.tools.builtins.filesystem import create_read_tool, create_write_tool
+from tests.praxis.tool_facts import allow_permission
 
 _HISTORY_SIZES = (200, 2_000, 20_000)
 _TURN = "turn"
@@ -129,7 +130,7 @@ def _response(calls: Sequence[ToolCall]) -> ItemEntry:
         {
             "content": "",
             "tool_calls": tuple(
-                {"call_id": call.tool_call_id, "name": call.tool_name, "arguments": call.arguments} for call in calls
+                {"type": "tool_call", "call_id": call.call_id, "name": call.name, "input": call.input} for call in calls
             ),
             "usage": {"input_tokens": 4, "output_tokens": 1, "source": "provider"},
             "finish_reason": "tool_calls",
@@ -137,56 +138,68 @@ def _response(calls: Sequence[ToolCall]) -> ItemEntry:
     )
 
 
-def _history_entries(rows: int) -> list[ItemEntry]:
-    history: list[ItemEntry] = []
-    for _ in range(rows // 4):
-        window_seq = len(history) + 1
-        # Providers may reuse the same call ID each round.
-        historical = ToolCall(tool_call_id="call-0", tool_name="read", arguments=_READ_ARGS)
-        history.extend(
-            (
-                _response((historical,)),
-                ItemEntry(
-                    ItemKind.TOOL_CALL,
-                    {
-                        "call_id": historical.tool_call_id,
-                        "tool_name": historical.tool_name,
-                        "arguments": _READ_ARGS,
-                        "window_seq": window_seq,
-                    },
-                ),
-                ItemEntry(
-                    ItemKind.TOOL_RESULT,
-                    {
-                        "call_id": historical.tool_call_id,
-                        "tool_name": historical.tool_name,
-                        "window_seq": window_seq,
-                        "status": "ok",
-                        "content": ({"type": "text", "data": {"text": "archived result " * 12}},),
-                    },
-                ),
-                ItemEntry(ItemKind.STEERING, {"content": "archived user instruction"}),
-            )
-        )
-    assert len(history) == rows
-    return history
-
-
 def _seed_history(store: Store, thread: str, turn: str, rows: int) -> None:
-    store.append_items(thread, turn, _history_entries(rows))
+    from praxis.store.log import append_items_tx
+
+    def append(conn):
+        through = conn.execute("SELECT COALESCE(MAX(seq),0) FROM items WHERE thread_id=?", (thread,)).fetchone()[0]
+        for _ in range(rows // 4):
+            historical = ToolCall("call-0", "read", _READ_ARGS)
+            _, sent = append_items_tx(
+                conn,
+                thread,
+                turn,
+                [
+                    _response((historical,)),
+                    ItemEntry(
+                        ItemKind.TOOL_DISPATCH,
+                        {
+                            "permission": allow_permission(),
+                            "call_id": historical.call_id,
+                            "name": "read",
+                            "input": _READ_ARGS,
+                            "declaration_seq": through + 1,
+                        },
+                    ),
+                ],
+            )
+            append_items_tx(
+                conn,
+                thread,
+                turn,
+                [
+                    ItemEntry(
+                        ItemKind.TOOL_RESULT,
+                        {
+                            "call_id": historical.call_id,
+                            "declaration_seq": through + 1,
+                            "dispatch_id": sent.item_id,
+                            "status": "ok",
+                            "output": "archived result " * 12,
+                        },
+                    ),
+                    ItemEntry(ItemKind.STEERING, {"text": "archived user instruction"}),
+                ],
+            )
+            through += 4
+
+    store.transact(append)
 
 
 def _declare(
-    store: Store, thread: str, turn: str, name: str, arguments: Mapping[str, JsonValue], count: int
-) -> tuple[ToolCall, ...]:
-    calls = tuple(ToolCall(tool_call_id=f"call-{index}", tool_name=name, arguments=arguments) for index in range(count))
-    (window,) = store.append_items(thread, turn, [_response(calls)])
-    return tuple(
-        ToolCall(
-            tool_call_id=call.tool_call_id, tool_name=call.tool_name, arguments=call.arguments, window_seq=window.seq
-        )
-        for call in calls
+    store: Store, thread: str, turn: str, tool: Tool, arguments: Mapping[str, JsonValue], count: int
+) -> tuple[BoundCall, ...]:
+    from praxis.core.tool_discovery import tool_revision
+
+    name = tool.definition.name
+    calls = tuple(ToolCall(f"call-{i}", name, arguments) for i in range(count))
+    through = store.snapshot(
+        lambda db: db.execute("SELECT coalesce(max(seq),0) FROM items WHERE thread_id=?", (thread,)).fetchone()[0]
     )
+    request = {"through_seq": through, "tool_versions": {name: tool_revision(tool)}, "instruction_versions": {}}
+    model = _response(calls)
+    (declaration,) = store.append_items(thread, turn, [ItemEntry(model.kind, {**model.payload, "request": request})])
+    return tuple(BoundCall(c.call_id, name, c.input, declaration.seq, request=request) for c in calls)
 
 
 def _ctx(
@@ -224,10 +237,10 @@ def test_tool_admission_materializes_only_current_facts(
     (workspace / "fixture.txt").write_text(_TEXT, encoding="utf-8")
     create_turn(store, turn_id=_TURN, thread_id=_THREAD, binding={})
     _seed_history(store, _THREAD, _TURN, history_rows)
-    calls = _declare(store, _THREAD, _TURN, "read", _READ_ARGS, call_count)
+    calls = _declare(store, _THREAD, _TURN, create_read_tool(workspace), _READ_ARGS, call_count)
     ctx = _ctx(store, workspace, create_read_tool(workspace))
 
-    async def run() -> list[ToolResult]:
+    async def run() -> list[ToolReturn]:
         if call_count == 1:
             return [await execute(calls[0], ctx)]
         return await execute_batch(calls, ctx, verify_authority=lambda: None)
@@ -235,16 +248,16 @@ def test_tool_admission_materializes_only_current_facts(
     with _measure(store, call_count, monkeypatch) as work:
         results = asyncio.run(run())
 
-    assert [(result.tool_call_id, result.status, result.text) for result in results] == [
-        (call.tool_call_id, ResultStatus.OK, _TEXT) for call in calls
+    assert [(result.call_id, result.status, result.output["text"]) for result in results] == [
+        (call.call_id, ResultStatus.OK, _TEXT) for call in calls
     ]
     work.assert_bounded("single" if call_count == 1 else "same-batch", history_rows)
     receipts = [
         item
         for item in store.read_turn_items(_TURN)
-        if item.kind == ItemKind.TOOL_RESULT and item.payload.get("window_seq") == calls[0].window_seq
+        if item.kind == ItemKind.TOOL_RESULT and item.payload.get("declaration_seq") == calls[0].declaration_seq
     ]
-    assert sorted(str(item.payload["call_id"]) for item in receipts) == [call.tool_call_id for call in calls]
+    assert sorted(str(item.payload["call_id"]) for item in receipts) == [call.call_id for call in calls]
 
 
 def _local_web_tool(workspace: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Tool, list[str]]:
@@ -317,15 +330,15 @@ def test_child_budget_admission_is_bounded_by_family_and_new_facts(
     parent, child = _family(store, workspace, history_rows)
     tool, fetched = _local_web_tool(workspace, monkeypatch)
     ctx = _ctx(store, workspace, tool, turn="child", thread="child-thread", tracker=child)
-    calls = _declare(store, "child-thread", "child", "web_fetch", _WEB_ARGS, 3)
+    calls = _declare(store, "child-thread", "child", tool, _WEB_ARGS, 3)
     with _measure(store, len(calls) + 1, monkeypatch) as work:
         grant, _ = parent.child_grant(Limits(web_requests=1), lambda _conn, _family: None)
         results = asyncio.run(execute_batch(calls, ctx, verify_authority=lambda: None))
 
     assert grant.web_requests == 0  # Both active children reserve the whole parent allowance.
     assert [result.status for result in results] == [ResultStatus.OK, ResultStatus.OK, ResultStatus.ERROR]
-    assert all(_TEXT in result.text for result in results[:2])
-    assert results[-1].error_code == WEB_REQUEST_BUDGET_EXCEEDED
+    assert all(_TEXT in result.output["text"] for result in results[:2])
+    assert results[-1].error.code == WEB_REQUEST_BUDGET_EXCEEDED
     assert fetched == [_WEB_ARGS["url"]] * 2
     work.assert_bounded("child-budget", history_rows)
     assert child.refresh().used.web_requests == 2
@@ -366,9 +379,9 @@ def test_successful_writes_update_the_current_file_preimage(store: Store, worksp
             ("write", {**_READ_ARGS, "content": "first version"}),
             ("write", {**_READ_ARGS, "content": "second version"}),
         ):
-            (call,) = _declare(store, _THREAD, _TURN, name, args, 1)
+            (call,) = _declare(store, _THREAD, _TURN, ctx.tools[name], args, 1)
             result = await execute(call, ctx)
-            assert result.status is ResultStatus.OK, result.text
+            assert result.status is ResultStatus.OK, result.error
 
     asyncio.run(run())
     assert path.read_text(encoding="utf-8") == "second version"
@@ -385,7 +398,7 @@ def test_cancel_from_another_writer_between_permission_and_dispatch(
 ) -> None:
     create_turn(store, turn_id=_TURN, thread_id=_THREAD, binding={})
     _seed_history(store, _THREAD, _TURN, 2_000)
-    (call,) = _declare(store, _THREAD, _TURN, "write", {**_READ_ARGS, "content": _TEXT}, 1)
+    (call,) = _declare(store, _THREAD, _TURN, create_write_tool(workspace), {**_READ_ARGS, "content": _TEXT}, 1)
     ctx = _ctx(store, workspace, create_write_tool(workspace))
     policy = PermissionPolicy(tools=(ToolRule(pattern="write", decision="allow"),))
     permissions = replace(ctx.permissions, policy=policy)
@@ -416,56 +429,28 @@ def test_cancel_from_another_writer_between_permission_and_dispatch(
     assert result.status is ResultStatus.NOT_EXECUTED
     assert not (workspace / "fixture.txt").exists()
     work.assert_bounded("cancel-race", 2_000)
-    assert not any(item.payload.get("window_seq") == call.window_seq for item in store.read_turn_items(_TURN))
+    assert not any(item.payload.get("declaration_seq") == call.declaration_seq for item in store.read_turn_items(_TURN))
 
 
-def test_legacy_database_projects_pending_windows_and_reopens_without_replay(
+def test_rebuild_projects_pending_windows_and_reopens_without_replay(
     workspace: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     (workspace / "fixture.txt").write_text(_TEXT, encoding="utf-8")
-    db_path = workspace / "legacy.sqlite"
-    history = _history_entries(2_000)
-    old_call = ToolCall(tool_call_id="call-0", tool_name="read", arguments=_READ_ARGS, window_seq=len(history) + 1)
-    old_items = [*history, _response((old_call,)), _cancel()]
-    # Build the original event store without any derived tables.
-    with closing(sqlite3.connect(db_path)) as conn:
-        conn.executescript("""
-            CREATE TABLE threads(thread_id TEXT PRIMARY KEY, created_at REAL NOT NULL);
-            CREATE TABLE turns(turn_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL,
-              status TEXT NOT NULL, created_at REAL NOT NULL, updated_at REAL NOT NULL, binding TEXT NOT NULL);
-            CREATE TABLE items(item_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL,
-              turn_id TEXT, seq INTEGER NOT NULL, kind TEXT NOT NULL, payload TEXT NOT NULL,
-              created_at REAL NOT NULL, UNIQUE(thread_id, seq));
-        """)
-        conn.execute("INSERT INTO threads VALUES (?, 0)", (_THREAD,))
-        conn.execute("INSERT INTO turns VALUES (?, ?, 'running', 0, 0, '{}')", (_TURN, _THREAD))
-        conn.executemany(
-            "INSERT INTO items VALUES (?, ?, ?, ?, ?, ?, 0)",
-            (
-                (
-                    f"original-{seq}", _THREAD, _TURN, seq, entry.kind,
-                    "null" if entry.kind == ItemKind.CANCEL_REQUEST else json.dumps(thaw_json(entry.payload)),
-                )
-                for seq, entry in enumerate(old_items, 1)
-            ),
-        )
-        # Preserve a malformed historical receipt for audit without losing cancellation.
-        conn.execute(
-            "INSERT INTO items VALUES ('malformed-receipt', ?, ?, ?, 'tool_result', '[]', 0)",
-            (_THREAD, _TURN, len(old_items) + 1),
-        )
-        conn.commit()
-
+    db_path = workspace / "projection.sqlite"
+    with closing(Store(db_path)) as original:
+        create_turn(original, turn_id=_TURN, thread_id=_THREAD, binding={})
+        _seed_history(original, _THREAD, _TURN, 2000)
+        (old_call,) = _declare(original, _THREAD, _TURN, create_read_tool(workspace), _READ_ARGS, 1)
+        original.append_items(_THREAD, _TURN, [_cancel()])
+        old_items = original.read_turn_items(_TURN)
+        original.transact(lambda c: c.execute("DELETE FROM store_metadata WHERE key='tool_state_projection'"))
     store, first_replays, _ = _open_with_replay_probe(db_path, monkeypatch)
     try:
         ctx = _ctx(store, workspace, create_read_tool(workspace))
         assert asyncio.run(execute(old_call, ctx)).status is ResultStatus.NOT_EXECUTED
-        assert [item.item_id for item in store.read_turn_items(_TURN)] == [
-            *(f"original-{seq}" for seq in range(1, len(old_items) + 1)),
-            "malformed-receipt",
-        ]
-        (new_call,) = _declare(store, _THREAD, _TURN, "read", _READ_ARGS, 1)
+        assert store.read_turn_items(_TURN) == old_items
+        (new_call,) = _declare(store, _THREAD, _TURN, create_read_tool(workspace), _READ_ARGS, 1)
     finally:
         store.close()
 
@@ -475,7 +460,7 @@ def test_legacy_database_projects_pending_windows_and_reopens_without_replay(
         ctx = _ctx(reopened, workspace, create_read_tool(workspace))
         with _measure(reopened, 1, monkeypatch) as work:
             result = asyncio.run(execute(new_call, ctx))
-        assert (result.status, result.text) == (ResultStatus.OK, _TEXT)
+        assert (result.status, result.output["text"]) == (ResultStatus.OK, _TEXT)
         work.assert_bounded("reopened", len(old_items))
     finally:
         reopened.close()
@@ -537,13 +522,11 @@ def test_other_process_cancel_stops_inflight_runner(
 ) -> None:
     create_turn(store, turn_id=_TURN, thread_id=_THREAD, binding={})
     _seed_history(store, _THREAD, _TURN, 2_000)
-    calls = _declare(store, _THREAD, _TURN, "read", _READ_ARGS, 1)
-
     async def run() -> None:
         started = asyncio.Event()
         stopped: list[int] = []
 
-        async def blocking_runner(_arguments: object, _context: object) -> ToolResult:
+        async def blocking_runner(_arguments: object, _context: object) -> ToolReturn:
             process = await asyncio.create_subprocess_exec(sys.executable, "-c", "import time; time.sleep(30)")
             started.set()
             try:
@@ -556,6 +539,7 @@ def test_other_process_cancel_stops_inflight_runner(
 
         tool = replace(create_read_tool(workspace), run=blocking_runner, interrupt_behavior=InterruptBehavior.CANCEL)
         ctx = _ctx(store, workspace, tool)
+        calls = _declare(store, _THREAD, _TURN, tool, _READ_ARGS, 1)
         batch = asyncio.create_task(execute_batch(calls, ctx, verify_authority=lambda: None))
         await asyncio.wait_for(started.wait(), 3)
         writer = await asyncio.create_subprocess_exec(
@@ -578,7 +562,7 @@ def test_cancel_state_recovers_with_its_event_after_writer_process_exits(
     (workspace / "fixture.txt").write_text(_TEXT, encoding="utf-8")
     create_turn(store, turn_id=_TURN, thread_id=_THREAD, binding={})
     _seed_history(store, _THREAD, _TURN, 200)
-    (call,) = _declare(store, _THREAD, _TURN, "read", _READ_ARGS, 1)
+    (call,) = _declare(store, _THREAD, _TURN, create_read_tool(workspace), _READ_ARGS, 1)
 
     crashed = subprocess.run(
         [sys.executable, "-c", _CRASH_WRITER, str(store.db_path), _THREAD, _TURN, "yes" if committed else "no"],
@@ -596,9 +580,9 @@ def test_cancel_state_recovers_with_its_event_after_writer_process_exits(
         assert asyncio.run(execute(call, ctx)).status is status
         items = reopened.read_turn_items(_TURN)
         assert sum(item.kind == ItemKind.CANCEL_REQUEST for item in items) == int(committed)
-        current_receipts = [item for item in items if item.payload.get("window_seq") == call.window_seq]
+        current_receipts = [item for item in items if item.payload.get("declaration_seq") == call.declaration_seq]
         assert [item.kind for item in current_receipts] == (
-            [] if committed else [ItemKind.TOOL_CALL, ItemKind.TOOL_RESULT]
+            [] if committed else [ItemKind.TOOL_DISPATCH, ItemKind.TOOL_RESULT]
         )
     finally:
         reopened.close()

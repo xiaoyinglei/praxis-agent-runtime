@@ -30,8 +30,8 @@ from praxis.interfaces.sdk import (
     ApprovalSummary,
     ConversationBusy,
     ModelResponse,
-    ModelToolCall,
     ScriptedAdapter,
+    ToolCall,
     TurnResult,
     TurnStatus,
     Usage,
@@ -81,14 +81,16 @@ def _write_call_entry(content: str) -> dict[str, Any]:
     """剧本条目:一个 c1/write 工具调用(审批暂停与 allow 路径夹具)。"""
     return {
         "content": "",
-        "tool_calls": [{"call_id": "c1", "name": "write", "arguments": {"path": "f.txt", "content": content}}],
+        "tool_calls": [
+            {"type": "tool_call", "call_id": "c1", "name": "write", "input": {"path": "f.txt", "content": content}}
+        ],
     }
 
 
 def _resp(content: str, calls: tuple[tuple[str, str, dict[str, Any]], ...] = ()) -> ModelResponse:
     return ModelResponse(
         content=content,
-        tool_calls=tuple(ModelToolCall(call_id=c, name=n, arguments=a) for c, n, a in calls),
+        tool_calls=tuple(ToolCall(call_id=c, name=n, input=a) for c, n, a in calls),
         usage=Usage(input_tokens=1, output_tokens=1),
         finish_reason="tool_calls" if calls else "stop",
     )
@@ -251,11 +253,23 @@ def test_log_distinguishes_child_completion_and_integration_preview() -> None:
     assert "subagent worker [allocated]" in render_item(_item(ItemKind.CHILD_ALLOCATION, child))
     done = render_item(_item(ItemKind.CHILD_RESULT, {**child, "status": "completed", "conclusion": "private"}))
     assert "subagent worker [completed] mode=write turn=child-turn" in done and "private" not in done
-    receipt = render_item(_item(ItemKind.TOOL_RESULT, {
-        "call_id": "inspect", "tool_name": "integrate_child_workspace", "status": "ok",
-        "metadata": {**child, "action": "inspect", "paths": ("a", "b"), "bundle_id": "a" * 64,
-                     "parent_conflicts": ("a",)},
-    }))
+    receipt = render_item(
+        _item(
+            ItemKind.TOOL_RESULT,
+            {
+                "call_id": "inspect",
+                "name": "integrate_child_workspace",
+                "status": "ok",
+                "evidence": {
+                    **child,
+                    "action": "inspect",
+                    "paths": ("a", "b"),
+                    "bundle_id": "a" * 64,
+                    "parent_conflicts": ("a",),
+                },
+            },
+        )
+    )
     assert f"bundle={'a' * 64} paths=2 parent_conflicts=1" in receipt
 
 
@@ -267,13 +281,13 @@ def test_render_known_kinds_friendly_shapes() -> None:
             ItemKind.MODEL_RESPONSE,
             {
                 "content": "thinking",
-                "tool_calls": ({"call_id": "c1", "name": "bash", "arguments": {"command": "ls"}},),
+                "tool_calls": ({"type": "tool_call", "call_id": "c1", "name": "bash", "input": {"command": "ls"}},),
             },
         )
     )
     assert "thinking" in model and "bash" in model and "c1" in model
     call = render_item(
-        _item(ItemKind.TOOL_CALL, {"call_id": "c1", "tool_name": "bash", "args_digest": "abc123def456789"})
+        _item(ItemKind.TOOL_DISPATCH, {"call_id": "c1", "name": "bash", "input_hash": "abc123def456789"})
     )
     assert "bash" in call and "abc123def456" in call
     result = render_item(
@@ -281,9 +295,9 @@ def test_render_known_kinds_friendly_shapes() -> None:
             ItemKind.TOOL_RESULT,
             {
                 "call_id": "c1",
-                "tool_name": "bash",
+                "name": "bash",
                 "status": "ok",
-                "content": ({"type": "text", "data": {"text": "hello result"}},),
+                "output": "hello result",
             },
         )
     )
@@ -292,11 +306,11 @@ def test_render_known_kinds_friendly_shapes() -> None:
         _item(ItemKind.TURN_STATUS, {"from": "running", "to": "completed", "reason": "model_finished"})
     )
     assert "running" in status and "completed" in status and "model_finished" in status
-    request = render_item(
-        _item(ItemKind.APPROVAL_REQUEST, {"call_id": "c1", "tool_name": "write", "args_digest": "d" * 64})
-    )
+    request = render_item(_item(ItemKind.APPROVAL_REQUEST, {"call_id": "c1", "name": "write", "input_hash": "d" * 64}))
     assert "approval" in request.lower() and "write" in request
-    decision = render_item(_item(ItemKind.APPROVAL_DECISION, {"call_id": "c1", "verdict": "allow"}))
+    decision = render_item(
+        _item(ItemKind.APPROVAL_DECISION, {"call_id": "c1", "request_seq": 5, "decision": "allow", "source": "user"})
+    )
     assert "allow" in decision
     assert "digest text" in render_item(_item(ItemKind.SUMMARY, {"text": "digest text"}))
 
@@ -981,7 +995,7 @@ def _write_policy(tmp_path: Path, name: str, text: str) -> Path:
 def _bash_call_entry() -> dict[str, Any]:
     return {
         "content": "",
-        "tool_calls": [{"call_id": "c1", "name": "bash", "arguments": {"command": "echo hi"}}],
+        "tool_calls": [{"type": "tool_call", "call_id": "c1", "name": "bash", "input": {"command": "echo hi"}}],
     }
 
 

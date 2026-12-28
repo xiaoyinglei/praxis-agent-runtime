@@ -146,25 +146,25 @@ def test_reopen_yielded_command(tmp_path: Path, action: str, shutdown: str) -> N
 
         first = _manage(tmp_path, workspace, session_id, "first-reader", action="read", max_bytes=3)
         assert first["status"] == "ok", first
-        assert first["content"][0]["data"]["text"] == "bef"
-        assert first["metadata"]["next_offset"] == 3
-        assert first["metadata"]["end_offset"] == 6
+        assert first["output"]["text"] == "bef"
+        assert first["evidence"]["next_offset"] == 3
+        assert first["evidence"]["end_offset"] == 6
         second = _manage(tmp_path, workspace, session_id, "second-reader", action="read", offset=3)
-        assert second["content"][0]["data"]["text"] == "ore"
-        assert second["metadata"]["next_offset"] == 6
+        assert second["output"]["text"] == "ore"
+        assert second["evidence"]["next_offset"] == 6
 
         if action == "wait":
             (workspace / "release").touch()
         result = _manage(tmp_path, workspace, session_id, "command-controller", action=action, wait_seconds=5)
         assert result["status"] == "ok", result
         if action == "wait":
-            assert result["metadata"]["status"] == "completed"
-            assert result["metadata"]["exit_code"] == 7
+            assert result["evidence"]["status"] == "completed"
+            assert result["evidence"]["exit_code"] == 7
             tail = _manage(tmp_path, workspace, session_id, "tail-reader", action="read", offset=6)
-            assert tail["content"][0]["data"]["text"] == "after"
-            assert tail["metadata"]["next_offset"] == 11
+            assert tail["output"]["text"] == "after"
+            assert tail["evidence"]["next_offset"] == 11
         else:
-            assert result["metadata"]["status"] == "cancelled"
+            assert result["evidence"]["status"] == "cancelled"
         _wait_for_group_exit(pgid)
         expected = "interrupted" if shutdown == "kill" else "completed"
         assert _status_after_open(workspace, thread, turn_id) == expected
@@ -223,7 +223,7 @@ def test_startup_sweeps_hook_group_after_its_leader_exits(
             assert time.monotonic() < deadline, "hook leader did not exit"
             time.sleep(0.02)
         assert child_pid in _group_members(pgid)
-        assert not any(item.kind == ItemKind.TOOL_CALL for item in items)
+        assert not any(item.kind == ItemKind.TOOL_DISPATCH for item in items)
         turn_id = _sole_running_turn(store)
 
         observer = open_session(workspace, ScriptedAdapter([]), thread_id="live-hook-observer")
@@ -350,10 +350,10 @@ def test_reopened_writer_waits_for_detached_workspace_command(tmp_path: Path) ->
             "the second thread declared its write",
         )
         read = _manage(tmp_path, workspace, session_id, "reader", action="read")
-        assert read["content"][0]["data"]["text"] == "live"
+        assert read["output"]["text"] == "live"
         assert not (workspace / "writer.txt").exists()
         cancelled = _manage(tmp_path, workspace, session_id, "controller", action="cancel")
-        assert cancelled["metadata"]["status"] == "cancelled"
+        assert cancelled["evidence"]["status"] == "cancelled"
         stdout, stderr = writer.communicate(timeout=20)
         assert writer.returncode == 1 and json.loads(stdout)["status"] == "completed", stderr
         assert (workspace / "writer.txt").read_text() == "second"
@@ -394,7 +394,7 @@ def test_dependency_directories_are_readable_and_executable_but_not_writable(tmp
         assert proc.returncode == 1 and json.loads(stdout)["status"] == "completed", stderr
         items = store.read_items("dependency-floor")
         shell = _tool_result(items, "deps")
-        assert shell["metadata"]["exit_code"] == 0, shell
+        assert shell["evidence"]["exit_code"] == 0, shell
         assert _tool_result(items, "read-dep")["status"] == "ok"
         assert _tool_result(items, "write-dep")["status"] == "denied"
         for name in (".venv", "node_modules"):
@@ -486,7 +486,7 @@ def test_foreground_completion_preserves_a_replacement_scratch_directory(tmp_pat
         (workspace / "release").touch()
         stdout, stderr = controller.communicate(timeout=20)
         assert controller.returncode == 1 and json.loads(stdout)["status"] == "completed", stderr
-        assert _tool_result(store.read_items("foreground"), "foreground")["metadata"]["exit_code"] == 0
+        assert _tool_result(store.read_items("foreground"), "foreground")["evidence"]["exit_code"] == 0
         assert sentinel.read_text() == "preserve"
         assert marker.is_file()
         assert not _group_members(record["pgid"])
@@ -555,7 +555,7 @@ def test_waiting_writer_reaps_group_after_detached_worker_exit(
         assert writer.returncode == 1 and json.loads(stdout)["status"] == "completed", stderr
         if failure == "worker_and_anchor":
             result = _tool_result(store.read_items("writer"), "write")
-            assert result["error_code"] == "workspace_write_unavailable"
+            assert result["error"]["code"] == "workspace_write_unavailable"
             assert not (workspace / "writer.txt").exists()
             assert _group_members(pgid) and marker.exists()
         else:

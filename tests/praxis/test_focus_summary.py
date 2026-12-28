@@ -9,24 +9,41 @@ from praxis.protocol.items import ItemKind
 from praxis.protocol.models import ModelResponse, Usage
 from praxis.store.artifacts import ArtifactStore
 from praxis.store.log import ItemEntry
+from tests.praxis.tool_facts import append_history
 
 
 def _round(name, key, body, *, arguments=None, **meta):
     return [
-        ItemEntry(ItemKind.MODEL_RESPONSE, {"tool_calls": [
-            {"name": name, "call_id": key, "arguments": arguments or {"path": key, "command": key}},
-        ]}),
-        ItemEntry(ItemKind.TOOL_CALL, {"tool_name": name, "call_id": key}),
-        ItemEntry(ItemKind.TOOL_RESULT, {
-            "tool_name": name, "call_id": key, "status": "ok", "metadata": meta,
-            "content": [{"type": "text", "data": {"text": body}}],
-        }),
+        ItemEntry(
+            ItemKind.MODEL_RESPONSE,
+            {
+                "tool_calls": [
+                    {
+                        "type": "tool_call",
+                        "name": name,
+                        "call_id": key,
+                        "input": arguments or {"path": key, "command": key},
+                    },
+                ]
+            },
+        ),
+        ItemEntry(ItemKind.TOOL_DISPATCH, {"name": name, "call_id": key}),
+        ItemEntry(
+            ItemKind.TOOL_RESULT,
+            {
+                "name": name,
+                "call_id": key,
+                "status": "ok",
+                "evidence": meta,
+                "output": ({"text": body, "exit_code": meta["exit_code"]} if "exit_code" in meta else body),
+            },
+        ),
     ]
 
 
 def _compact(store, tmp_path, rows, text="summary", *, cap=16000, overflow=False):
     store.ensure_thread("thread")
-    store.append_items("thread", "turn", rows)
+    append_history(store, "thread", "turn", rows)
     prompts = []
 
     class Adapter(ScriptedAdapter):
@@ -51,10 +68,19 @@ def _compact(store, tmp_path, rows, text="summary", *, cap=16000, overflow=False
 
 def test_short_receipts_get_real_ids_and_model_references_are_scoped(store, tmp_path):
     rows = _round("bash", "check", "passed", exit_code=0)
-    rows.append(ItemEntry(ItemKind.TOOL_RESULT, {
-        "tool_name": "bash", "call_id": "check", "status": "ok", "metadata": {"exit_code": 7},
-        "content": [{"type": "text", "data": {"text": "later"}}],
-    }))
+    rows[-1] = ItemEntry(ItemKind.TOOL_RESULT, {"name": "bash", "call_id": "check", "status": "outcome_unknown"})
+    rows.append(
+        ItemEntry(
+            ItemKind.TOOL_RESULT,
+            {
+                "name": "bash",
+                "call_id": "check",
+                "status": "ok",
+                "evidence": {"exit_code": 7},
+                "output": {"text": "later", "exit_code": 7},
+            },
+        )
+    )
     rows.extend(_round("read", "source", "x" * 5000))
     (prompt,), summary = _compact(store, tmp_path, rows, "结果 seq:4 和 seq 7，seq:3、SEQ：6、seq=999、seq 282")
     assert "seq:4" in prompt and "seq:7" in prompt and "later" in prompt and "passed" not in prompt

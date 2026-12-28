@@ -58,6 +58,7 @@ from praxis.protocol.agents import (
 from praxis.protocol.budget import UNLIMITED, Limits
 from praxis.protocol.items import ItemKind
 from praxis.protocol.json import JsonValue
+from praxis.protocol.messages import ToolCall
 from praxis.protocol.models import (
     CostMicros,
     ModelEvent,
@@ -65,7 +66,6 @@ from praxis.protocol.models import (
     ModelResponse,
     ModelSettings,
     ModelSpec,
-    ModelToolCall,
     ModelToolCallDelta,
     Usage,
     WireRequest,
@@ -89,10 +89,9 @@ from praxis.protocol.tools import (
     ResolvedUse,
     ResultStatus,
     Tool,
-    ToolContentBlock,
     ToolDefinition,
     ToolEffect,
-    ToolResult,
+    ToolReturn,
     ToolValidationError,
 )
 from praxis.protocol.workspaces import ApplyResult, WorkspaceInspection, WorkspaceMode
@@ -114,19 +113,14 @@ def _resp(
 ) -> ModelResponse:
     return ModelResponse(
         content=content,
-        tool_calls=tuple(ModelToolCall(call_id=c, name=n, arguments=a) for c, n, a in calls),
+        tool_calls=tuple(ToolCall(call_id=c, name=n, input=a) for c, n, a in calls),
         usage=_ZERO_USAGE,
         finish_reason="tool_calls" if calls else "stop",
     )
 
 
-def _ok(name: str, text: str) -> ToolResult:
-    return ToolResult(
-        tool_call_id="pending",
-        tool_name=name,
-        content=(ToolContentBlock(type="text", data={"text": text}),),
-        status=ResultStatus.OK,
-    )
+def _ok(name: str, text: str) -> ToolReturn:
+    return ToolReturn(output=text)
 
 
 def _toy_tool(name: str, run: Any) -> Tool:
@@ -146,7 +140,7 @@ def _toy_tool(name: str, run: Any) -> Tool:
 
 
 def _hang_tool(name: str, event: asyncio.Event) -> Tool:
-    async def run(arguments: Mapping[str, JsonValue], exec_ctx: ToolExecContext) -> ToolResult:
+    async def run(arguments: Mapping[str, JsonValue], exec_ctx: ToolExecContext) -> ToolReturn:
         await event.wait()
         return _ok(name, f"{name}:released")
 
@@ -291,7 +285,7 @@ def _result_items(store: Store, turn_id: str, tool_name: str) -> list[Mapping[st
     return [
         item.payload
         for item in store.read_turn_items(turn_id)
-        if item.kind == ItemKind.TOOL_RESULT and item.payload.get("tool_name") == tool_name
+        if item.kind == ItemKind.TOOL_RESULT and item.payload.get("name") == tool_name
     ]
 
 
@@ -501,16 +495,18 @@ def test_spawn_wait_end_to_end_via_pipeline(workspace: Path, monkeypatch: pytest
             spawn_results = _result_items(parent.store, result.turn_id, "spawn_subagent")
             assert len(spawn_results) == 1
             assert spawn_results[0]["status"] == "ok"
-            child_id = spawn_results[0]["metadata"]["child_thread_id"]
+            child_id = spawn_results[0]["evidence"]["child_thread_id"]
             # T15(Q8):默认表含 web 工具 → 父 web 32/browser 64 逐维切半(16/32)。
-            assert spawn_results[0]["metadata"]["grant"] == {
-                "tokens": 500, "web_requests": 16, "browser_requests": 32,
+            assert spawn_results[0]["evidence"]["grant"] == {
+                "tokens": 500,
+                "web_requests": 16,
+                "browser_requests": 32,
             }
             wait_results = _result_items(parent.store, result.turn_id, "wait_subagent")
             assert len(wait_results) == 1
             assert wait_results[0]["status"] == "ok"
-            assert wait_results[0]["metadata"]["state"] == "done"
-            assert wait_results[0]["metadata"]["conclusion"] == "child done"
+            assert wait_results[0]["evidence"]["state"] == "done"
+            assert wait_results[0]["evidence"]["conclusion"] == "child done"
             assert inner.last_request is not None
             assert sum("child done" in m.content for m in inner.last_request.messages) == 1
             assert len([i for i in parent.items() if i.kind == ItemKind.CHILD_RESULT]) == 1
@@ -554,7 +550,7 @@ def test_default_roster_wait_and_child_input_boundary(workspace: Path) -> None:
             async with asyncio.timeout(10), asyncio.TaskGroup() as group:
                 task = group.create_task(parent.submit("private parent text"))
                 while not task.done() and not any(
-                    i.kind in (ItemKind.TOOL_CALL, ItemKind.TOOL_RESULT) and i.payload["call_id"] == "wait"
+                    i.kind in (ItemKind.TOOL_DISPATCH, ItemKind.TOOL_RESULT) and i.payload["call_id"] == "wait"
                     for i in parent.items()
                 ):
                     await asyncio.sleep(0.01)
@@ -563,16 +559,17 @@ def test_default_roster_wait_and_child_input_boundary(workspace: Path) -> None:
             assert result.output == "parent result"
             child, = result.children_summary
             waits = _result_items(parent.store, result.turn_id, "wait_subagent")
-            assert [row["metadata"]["children"][0]["state"] for row in waits] == ["running", "done"]
-            assert waits[1]["metadata"]["children"][0]["child_thread_id"] == child.child_thread_id
+            assert [row["evidence"]["children"][0]["state"] for row in waits] == ["running", "done"]
+            assert waits[1]["evidence"]["children"][0]["child_thread_id"] == child.child_thread_id
             messages = [i.payload["text"] for i in parent.store.read_turn_items(child.child_root_turn_id)
                         if i.kind == ItemKind.USER_MESSAGE]
             assert messages == ["shared API\n\nworker"]
 
             def roles(turn_id: str):
                 return [
-                    i.payload["request_basis"]["collaboration"]
-                    for i in parent.store.read_turn_items(turn_id) if i.kind == ItemKind.MODEL_RESPONSE
+                    i.payload["context"]["collaboration"]
+                    for i in parent.store.read_turn_items(turn_id)
+                    if i.kind == ItemKind.MODEL_RESPONSE
                 ]
 
             primary = {"role": "proactive", "slots": 1, "assigned": 1, "planning": False}
@@ -636,9 +633,9 @@ def test_registered_output_reserve_rejects_unstartable_worker_before_checkout(
             result = await parent.submit("go")
             assert result.output == "local fallback" and not result.children_summary
             receipt, = _result_items(parent.store, result.turn_id, "spawn_subagent")
-            assert receipt["error_code"] == "grant_exhausted"
-            assert "11700 usable tokens" in receipt["error_message"]
-            assert "12000 output tokens" in receipt["error_message"]
+            assert receipt["error"]["code"] == "grant_exhausted"
+            assert "11700 usable tokens" in receipt["error"]["message"]
+            assert "12000 output tokens" in receipt["error"]["message"]
 
     asyncio.run(scenario())
 
@@ -695,15 +692,15 @@ def test_child_tool_table_excludes_agent_five_structural_gate(workspace: Path) -
             result = await parent.submit("go")
             assert result.status is TurnStatus.COMPLETED
             child_id = str(
-                _result_items(parent.store, result.turn_id, "spawn_subagent")[0]["metadata"]["child_thread_id"]
+                _result_items(parent.store, result.turn_id, "spawn_subagent")[0]["evidence"]["child_thread_id"]
             )
             child_results = [
                 item.payload
                 for item in parent.store.read_items(child_id)
                 if item.kind == ItemKind.TOOL_RESULT
             ]
-            assert child_results[0]["error_code"] == "unknown_tool"
-            assert "spawn_subagent" in str(child_results[0]["error_message"])
+            assert child_results[0]["error"]["code"] == "unknown_tool"
+            assert "spawn_subagent" in str(child_results[0]["error"]["message"])
         finally:
             await parent.aclose()
 
@@ -736,7 +733,7 @@ def test_spawn_wait_spawns_no_new_process(workspace: Path, monkeypatch: pytest.M
         try:
             result = await parent.submit("go")
             assert result.status is TurnStatus.COMPLETED
-            assert _result_items(parent.store, result.turn_id, "wait_subagent")[0]["metadata"]["state"] == "done"
+            assert _result_items(parent.store, result.turn_id, "wait_subagent")[0]["evidence"]["state"] == "done"
         finally:
             await parent.aclose()
 
@@ -755,10 +752,10 @@ def test_error_code_mapping_on_stub_surface() -> None:
         ctx = ToolExecContext()
         stub.exc = ChildGrantError("parent budget exhausted in dimension 'tokens'")
         result = await tools["spawn_subagent"].run({"task": "t"}, ctx)
-        assert result.error_code == "grant_exhausted"
+        assert result.error.code == "grant_exhausted"
         stub.exc = ChildLimitError("subagent total count limit exceeded (max_total=16)")
         result = await tools["spawn_subagent"].run({"task": "t"}, ctx)
-        assert result.error_code == "child_limit_reached"
+        assert result.error.code == "child_limit_reached"
         stub.exc = ValueError("unknown child thread 'ghost' (no allocation in parent thread)")
         for name, args in (
             ("wait_subagent", {"child_thread_id": "ghost"}),
@@ -766,17 +763,17 @@ def test_error_code_mapping_on_stub_surface() -> None:
             ("cancel_subagent", {"child_thread_id": "ghost"}),
         ):
             result = await tools[name].run(args, ctx)
-            assert result.error_code == "child_not_found", name
+            assert result.error.code == "child_not_found", name
         stub.exc = ValueError("unknown child thread 'ghost' (no allocation in parent thread)")
         result = await tools["integrate_child_workspace"].run(
             {"child_thread_id": "ghost", "action": "inspect"}, ctx
         )
-        assert result.error_code == "child_not_found"
+        assert result.error.code == "child_not_found"
         stub.exc = ChildActiveError("child 'c' is still active; integrate requires a terminal child")
         result = await tools["integrate_child_workspace"].run(
             {"child_thread_id": "c", "action": "apply"}, ctx
         )
-        assert result.error_code == "child_still_active"
+        assert result.error.code == "child_still_active"
         assert result.status is ResultStatus.ERROR
         stub.exc = None
         result = await tools["integrate_child_workspace"].run(
@@ -800,16 +797,16 @@ def test_spawn_success_and_observability_results_on_stub_surface() -> None:
             {"task": "t", "max_tokens": 100, "max_steps": 3, "workspace_mode": "read_only"}, ctx
         )
         assert result.status is ResultStatus.OK
-        assert result.metadata["child_thread_id"] == "child-stub"
+        assert result.evidence["child_thread_id"] == "child-stub"
         assert stub.calls[0][1]["requested"] == Limits(tokens=100, steps=3)
         result = await tools["wait_subagent"].run({"child_thread_id": "child-stub", "timeout": 7}, ctx)
-        assert result.metadata["state"] == "done"
-        assert result.metadata["conclusion"] == "stub conclusion"
+        assert result.evidence["state"] == "done"
+        assert result.evidence["conclusion"] == "stub conclusion"
         assert stub.calls[1][1]["timeout"] == 7.0
         result = await tools["send_to_subagent"].run({"child_thread_id": "child-stub", "message": "focus"}, ctx)
         assert result.status is ResultStatus.OK
         result = await tools["cancel_subagent"].run({"child_thread_id": "child-stub"}, ctx)
-        assert result.metadata["convergence"] == "signalled"
+        assert result.evidence["convergence"] == "signalled"
 
     asyncio.run(scenario())
 
@@ -826,7 +823,7 @@ def test_grant_exhausted_via_real_pipeline(workspace: Path) -> None:
             result = await parent.submit("go")
             assert result.status is TurnStatus.COMPLETED
             payload = _result_items(parent.store, result.turn_id, "spawn_subagent")[0]
-            assert payload["error_code"] == "grant_exhausted"
+            assert payload["error"]["code"] == "grant_exhausted"
             assert not any(
                 item.kind == ItemKind.CHILD_ALLOCATION for item in parent.store.read_items("parent")
             )
@@ -849,8 +846,8 @@ def test_child_limit_reached_via_real_pipeline(workspace: Path) -> None:
             result = await parent.submit("go")
             assert result.status is TurnStatus.COMPLETED
             payload = _result_items(parent.store, result.turn_id, "spawn_subagent")[0]
-            assert payload["error_code"] == "child_limit_reached"
-            assert "concurrent" in str(payload["error_message"])
+            assert payload["error"]["code"] == "child_limit_reached"
+            assert "concurrent" in str(payload["error"]["message"])
         finally:
             await parent.aclose()
 
@@ -877,7 +874,7 @@ def test_paused_child_cancel_releases_slot_with_one_request(workspace: Path) -> 
         stores.append(parent.store)
         try:
             result = await parent.submit("cancel an idle child")
-            assert _result_items(parent.store, result.turn_id, "wait_subagent")[0]["metadata"]["state"] == "paused"
+            assert _result_items(parent.store, result.turn_id, "wait_subagent")[0]["evidence"]["state"] == "paused"
             allocations = [i for i in parent.items() if i.kind == ItemKind.CHILD_ALLOCATION]
             child_items = parent.store.read_items(allocations[0].payload["child_thread_id"])
             assert len([i for i in child_items if i.kind == ItemKind.CANCEL_REQUEST]) == 1
@@ -905,7 +902,7 @@ def test_child_not_found_via_real_pipeline(workspace: Path) -> None:
             result = await parent.submit("go")
             assert result.status is TurnStatus.COMPLETED
             payload = _result_items(parent.store, result.turn_id, "wait_subagent")[0]
-            assert payload["error_code"] == "child_not_found"
+            assert payload["error"]["code"] == "child_not_found"
         finally:
             await parent.aclose()
 
@@ -938,16 +935,19 @@ def test_cross_turn_spawn_still_bounded_by_family_max_total(workspace: Path) -> 
         try:
             first = await parent.submit("go")
             assert first.status is TurnStatus.COMPLETED
-            assert _result_items(parent.store, first.turn_id, "wait_subagent")[0]["metadata"]["state"] == "done"
+            assert _result_items(parent.store, first.turn_id, "wait_subagent")[0]["evidence"]["state"] == "done"
             # 第二个 turn:第一个子已终态,但全家族 max_total 累计口径仍拒。
             second = await parent.submit("again")
             assert second.status is TurnStatus.COMPLETED
-            basis = next(i.payload["request_basis"] for i in parent.store.read_turn_items(second.turn_id)
-                         if i.kind == ItemKind.MODEL_RESPONSE)
+            basis = next(
+                i.payload["context"]
+                for i in parent.store.read_turn_items(second.turn_id)
+                if i.kind == ItemKind.MODEL_RESPONSE
+            )
             assert basis["collaboration"] == {"role": "full", "slots": 0, "assigned": 0, "planning": False}
             payload = _result_items(parent.store, second.turn_id, "spawn_subagent")[0]
-            assert payload["error_code"] == "child_limit_reached"
-            assert "total" in str(payload["error_message"])
+            assert payload["error"]["code"] == "child_limit_reached"
+            assert "total" in str(payload["error"]["message"])
         finally:
             await parent.aclose()
 
@@ -987,11 +987,11 @@ def test_cross_turn_spawn_still_bounded_by_family_max_concurrent(workspace: Path
             second = await parent.submit("again")
             assert second.status is TurnStatus.COMPLETED
             payload = _result_items(parent.store, second.turn_id, "spawn_subagent")[0]
-            assert payload["error_code"] == "child_limit_reached"
-            assert "concurrent" in str(payload["error_message"])
+            assert payload["error"]["code"] == "child_limit_reached"
+            assert "concurrent" in str(payload["error"]["message"])
             child_release.set()
             child_id = str(
-                _result_items(parent.store, first.turn_id, "spawn_subagent")[0]["metadata"]["child_thread_id"]
+                _result_items(parent.store, first.turn_id, "spawn_subagent")[0]["evidence"]["child_thread_id"]
             )
             allocations = [
                 item for item in parent.store.read_items("parent") if item.kind == ItemKind.CHILD_ALLOCATION
@@ -1172,7 +1172,7 @@ def test_cancel_during_child_teardown_does_not_leak_store_writer(workspace: Path
     holder: list[SubagentManager] = []
     results: list[Any] = []
 
-    async def spawn_probe(arguments: Mapping[str, JsonValue], exec_ctx: ToolExecContext) -> ToolResult:
+    async def spawn_probe(arguments: Mapping[str, JsonValue], exec_ctx: ToolExecContext) -> ToolReturn:
         manager = holder[0]
         handle = await manager.spawn("child task")
         results.append(handle)
@@ -1332,9 +1332,9 @@ def test_worker_ceiling_survives_resume(workspace: Path, original: int, host: in
         )) as resumed:
             result = await resumed.resume(paused.turn_id, extend={"steps": 3})
             receipts = _result_items(resumed.store, paused.turn_id, "spawn_subagent")
-            assert receipts[0]["error_code"] == "child_limit_reached"
+            assert receipts[0]["error"]["code"] == "child_limit_reached"
             assert not result.children_summary
             response = next(i for i in resumed.items() if i.kind == "model_response")
-            assert response.payload["request_basis"]["collaboration"]["slots"] == 0
+            assert response.payload["context"]["collaboration"]["slots"] == 0
 
     asyncio.run(scenario())

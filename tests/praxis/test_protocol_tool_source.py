@@ -15,15 +15,16 @@ from pathlib import Path
 import pytest
 
 from praxis.core.events import EventBus
-from praxis.core.pipeline import ExecCtx, execute
-from praxis.interfaces.cli.render import render_item
+from praxis.core.pipeline import ExecCtx
 from praxis.protocol.items import ItemKind
+from praxis.protocol.messages import ToolCall
 from praxis.protocol.permission import PermissionContext
 from praxis.protocol.policy import PermissionPolicy
-from praxis.protocol.tools import Tool, ToolCall, ToolSource
-from praxis.store.log import ItemEntry, Store
+from praxis.protocol.tools import Tool, ToolSource
+from praxis.store.log import Store
 from praxis.store.turns import create_turn
 from tests.praxis.conftest import make_minimal_tool
+from tests.praxis.tool_facts import dispatch
 
 
 def _ctx(store: Store, workspace: Path, tools: dict[str, Tool]) -> ExecCtx:
@@ -88,53 +89,14 @@ def test_non_enum_source_raises_type_error(bad: object) -> None:
 
 def test_pipeline_payload_carries_builtin_source(store: Store, workspace: Path) -> None:
     ctx = _ctx(store, workspace, {"minimal": make_minimal_tool()})
-    asyncio.run(execute(ToolCall("c1", "minimal", {}), ctx))
-    call_item = ctx.store.read_turn_items(ctx.turn_id)[0]
-    assert call_item.kind == ItemKind.TOOL_CALL
+    asyncio.run(dispatch(ToolCall("c1", "minimal", {}), ctx))
+    (call_item,) = [i for i in ctx.store.read_turn_items(ctx.turn_id) if i.kind == ItemKind.TOOL_DISPATCH]
+    assert call_item.kind == ItemKind.TOOL_DISPATCH
     assert call_item.payload["source"] == "builtin"
 
 
 def test_pipeline_payload_carries_mcp_source(store: Store, workspace: Path) -> None:
     ctx = _ctx(store, workspace, {"minimal": make_minimal_tool(source=ToolSource.MCP)})
-    asyncio.run(execute(ToolCall("c1", "minimal", {}), ctx))
-    call_item = ctx.store.read_turn_items(ctx.turn_id)[0]
+    asyncio.run(dispatch(ToolCall("c1", "minimal", {}), ctx))
+    (call_item,) = [i for i in ctx.store.read_turn_items(ctx.turn_id) if i.kind == ItemKind.TOOL_DISPATCH]
     assert call_item.payload["source"] == "mcp"
-
-
-# ---------------------------------------------------------------------------
-# 旧 item 兼容:payload 无 source 的读侧 fail-open
-# ---------------------------------------------------------------------------
-
-
-def _legacy_tool_call_payload() -> dict[str, object]:
-    """3B 之前的 tool_call payload(键集合:call_id/tool_name/arguments/effects/
-    targets/args_digest/idempotent),有意不含 "source"。"""
-    return {
-        "call_id": "legacy-1",
-        "tool_name": "integration-mcp__search",
-        "arguments": {"q": "x"},
-        "effects": ["network"],
-        "targets": [],
-        "args_digest": "0" * 64,
-        "idempotent": True,
-    }
-
-
-def test_legacy_tool_call_without_source_is_fail_open(store: Store, workspace: Path) -> None:
-    """旧库 item 读侧不得崩溃:缺 source 键按 BUILTIN 归类(消费口径统一为 .get)。
-
-    注意 tool_name 故意带 "integration-mcp" 前缀:分类只看 source 缺省值,
-    绝不从名字前缀反推来源(§5.10 反目标)。
-    """
-    turn = create_turn(store, turn_id="turn-legacy", thread_id="thread-1", binding={})
-    store.append_items(
-        "thread-1",
-        turn.turn_id,
-        [ItemEntry(kind=ItemKind.TOOL_CALL, payload=_legacy_tool_call_payload())],
-    )
-    item = store.read_turn_items(turn.turn_id)[0]
-    assert "source" not in item.payload  # 旧库原样读出,不被读路径改写
-    # 消费方口径:payload.get(key, default) —— 缺键回退 BUILTIN,不抛。
-    assert ToolSource(item.payload.get("source", ToolSource.BUILTIN.value)) is ToolSource.BUILTIN
-    # 审计展示最后一道读端永不抛(B1 fail-open)。
-    assert "legacy-1" in render_item(item)

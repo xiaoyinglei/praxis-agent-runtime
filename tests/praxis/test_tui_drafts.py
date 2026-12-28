@@ -16,9 +16,9 @@ from praxis.interfaces.sdk import (
     HostJobs,
     ItemKind,
     ModelResponse,
-    ModelToolCall,
     PermissionPolicy,
     ScriptedAdapter,
+    ToolCall,
     ToolRule,
     TurnStatus,
     Usage,
@@ -72,8 +72,10 @@ def test_interrupted_draft_and_attachments_survive_reopen_and_history_rollover(w
 def test_paused_draft_belongs_to_original_turn_and_is_not_resubmitted(workspace: Path) -> None:
     policy = PermissionPolicy(tools=(ToolRule(pattern="write", decision="ask"),))
     response = ModelResponse(
-        "", (ModelToolCall("edit", "write", {"path": "note.txt", "content": "from draft"}),),
-        Usage(1, 1), "tool_calls",
+        "",
+        (ToolCall("edit", "write", {"path": "note.txt", "content": "from draft"}),),
+        Usage(1, 1),
+        "tool_calls",
     )
 
     async def run() -> None:

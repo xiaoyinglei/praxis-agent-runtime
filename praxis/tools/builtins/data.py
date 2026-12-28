@@ -1,53 +1,4 @@
-"""inspect_data_file 按工作表和行范围读取数据。
-
-支持 .xlsx/.xlsm/.csv/.tsv/.json/.pdf;输出人类可读摘要(每 sheet/页一段),
-``metadata`` 是**扁平摘要**:``format``/``size_bytes``/``sha256``/``valid``/
-``row_count``/``column_count``/``column_names``/``next_row``/``next_column``/
-``next_sheet_offset``/``page_count``/``json_type``/``json_keys``/``truncated``/
-``truncated_cells``。多表返回时表级标量字段与游标取自**最后一张返回的表**
-(游标契约见下),每张表的逐页游标在 content 的各段里如实给出。
-
-R-T12-2(B8 不带病移植):``column_names`` 就是 1-based ``start_row`` 这一行的
-单元格文本,由迭代器行号**直接定位**,绝不叠加任何 skiprows/header-1 语义
-以免重复应用行偏移。
-不猜表头、不求值公式、不做合并单元格填充。
-
-R-T12-1(不堵事件循环):解析主体在 ``await asyncio.to_thread(...)`` 里执行,
-事件循环保持可调度(并发任务、超时定时器、取消信号都能送达)。**线程不可杀**:
-超时/取消后解析必须等它自然结束——继承 pipeline.run_with_timeout 的既有限制,
-工具用 ``InterruptBehavior.FINISH_CURRENT`` 如实声明。
-
-阈值口径(唯一一套):``_MAX_GRID_CELLS`` 是**跨本次调用所有 sheet 共享**的
-预算;``max_rows`` 实际值 = ``min(max_rows, _MAX_GRID_CELLS // max_columns)``。
-截断时 ``truncated_cells`` 记录源 ``(row, col)``:被字符预算缩短的单元格
-(包括预算耗尽后被标记的普通格),以及翻页边界上第一个未返回的单元格;
-``next_row``/``next_column``/``next_sheet_offset`` 一律是可继续翻页的真值
-(绝不出现"截断但不前进")。错误码:``data_inspection_failed``(超 200 MiB /
-扩展名不支持 / 解析异常,消息经 ``_bounded_error`` 空白折叠且 ≤1000 字符)、
-``not_found``。
-
-有界输入 ⇒ 有界输出(各格式的准入与降级口径):
-- CSV/TSV/XLSX/PDF 走流式/有界读;XLSX 用 openpyxl ``read_only=True`` +
-  ``reset_dimensions()``。
-- JSON 会全量物化为解析图,**专属准入上限 8 MiB**(``_MAX_JSON_INPUT_BYTES``),
-  超限即 ``data_inspection_failed``;预览先做紧凑序列化(``separators=(",", ":")``)
-  再切到 ``max_characters``,因此"有界输入 ⇒ 有界 dump"。``NaN``/``Infinity``
-  能进 ``json.load`` 但不是合法 JSON,交给专门错误消息而不是漂在异常分类里。
-- XLSX ``read_only`` 仍会整表加载 sharedStrings,峰值由**解压后**尺寸决定,
-  不受 200 MiB 压缩包准入约束;这是格式本身的既有限制。
-- CSV/TSV 把单字段读取上限抬到 ``_MAX_GRID_CELLS * _MAX_CELL_CHARACTERS``
-  字符,避免默认 128 KiB 让一个长文本字段炸掉整份文件。
-- PDF 页面文本的**总量**受 ``max_characters`` 约束(与网格同一口径),不随
-  ``max_pages`` 线性放大。
-- 游标契约(扁平的 metadata 一次调用只能描述一张表):
-  ``next_row``/``next_column`` 只描述**本次返回的最后一张表**;任何表发生
-  行/列分页截断时它就是本次返回的最后一张(其后的表留到下一次调用)。最后一张表
-  被行/列截断 → ``next_sheet_offset`` 等于**它自己的索引**(调用方先用
-  ``next_row``/``next_column`` 把它读完);一张表都未被分页截断 →
-  ``next_sheet_offset`` 等于最后一张表**之后**的索引。
-- ``start_row``/``start_column`` 只作用于本次调用的第一张被选表;其余表从第 1 行/
-  第 1 列开始。
-"""
+"""Bounded data previews. Only the hash and byte count stay in the private file evidence."""
 
 from __future__ import annotations
 
@@ -69,21 +20,20 @@ from openpyxl import load_workbook
 from openpyxl.worksheet.formula import ArrayFormula, DataTableFormula
 
 from praxis.protocol.json import JsonValue
+from praxis.protocol.messages import ToolError
 from praxis.protocol.sandbox import ToolExecContext
 from praxis.protocol.tools import (
     CancellationMode,
     InterruptBehavior,
     ResolvedUse,
-    ResultStatus,
     Tool,
     ToolDefinition,
     ToolEffect,
-    ToolResult,
+    ToolReturn,
     ToolValidationError,
     json_schema_input,
 )
 from praxis.tools.builtins.paths import bound_workspace_path, open_regular_file, read_target
-from praxis.tools.builtins.results import text_result as _result
 
 _MAX_INSPECTABLE_BYTES = 200 * 1024 * 1024
 # JSON 全量物化(解析图 + 紧凑 dump)的专属准入上限:200 MiB 准入只适用于流式格式。
@@ -125,12 +75,7 @@ class _GridBudget:
 @dataclass(frozen=True, slots=True)
 class _TablePreview:
     name: str
-    start_row: int
-    start_column: int
-    width: int
     rows: list[list[str]]
-    row_numbers: list[int]
-    column_names: list[str]
     row_count: int | None
     column_count: int | None
     next_row: int | None
@@ -139,18 +84,9 @@ class _TablePreview:
     truncated: bool
 
 
-@dataclass(frozen=True, slots=True)
-class _PagePreview:
-    page_number: int
-    text: str
-    truncated: bool
-
-
-@dataclass(frozen=True, slots=True)
-class _Inspection:
-    content: str
-    metadata: dict[str, Any]
-    error_code: str | None = None
+_validate_preview = json_schema_input(
+    json.loads(Path(__file__).with_name("inspect_data_file.return.schema.json").read_text(encoding="utf-8"))
+)
 
 
 _INSPECT_INPUT_SCHEMA: dict[str, Any] = {
@@ -163,23 +99,27 @@ _INSPECT_INPUT_SCHEMA: dict[str, Any] = {
             "description": "Workspace-relative or authorized absolute .xlsx/.xlsm/.csv/.tsv/.json/.pdf file.",
         },
         "max_rows": {
+            "default": 10,
             "type": "integer",
             "minimum": 1,
             "maximum": 100,
             "description": "Maximum raw rows per grid, including titles, headers and blanks (default 10).",
         },
         "start_row": {
+            "default": 1,
             "type": "integer",
             "minimum": 1,
             "description": "One-based source row (worksheet row or logical CSV/TSV record).",
         },
         "start_column": {
+            "default": 1,
             "type": "integer",
             "minimum": 1,
             "maximum": 16_384,
             "description": "One-based source column.",
         },
         "max_columns": {
+            "default": 20,
             "type": "integer",
             "minimum": 1,
             "maximum": 100,
@@ -189,7 +129,7 @@ _INSPECT_INPUT_SCHEMA: dict[str, Any] = {
             "type": "string",
             "minLength": 1,
             "maxLength": 31,
-            "description": "Read only this Excel worksheet; otherwise page through worksheets.",
+            "description": "Read this worksheet only. Cannot be combined with sheet_offset.",
         },
         "sheet_offset": {
             "type": "integer",
@@ -197,27 +137,31 @@ _INSPECT_INPUT_SCHEMA: dict[str, Any] = {
             "description": "Zero-based worksheet offset when sheet_name is omitted.",
         },
         "max_sheets": {
+            "default": 20,
             "type": "integer",
             "minimum": 1,
             "maximum": 100,
             "description": "Maximum worksheets returned from one workbook (default 20).",
         },
         "max_pages": {
+            "default": 10,
             "type": "integer",
             "minimum": 1,
             "maximum": 100,
             "description": "Maximum PDF pages returned (default 10).",
         },
         "max_characters": {
+            "default": 8000,
             "type": "integer",
             "minimum": 100,
             "maximum": 100_000,
             "description": (
-                "Maximum characters per PDF page/JSON preview, or combined grid cell text "
+                "Maximum total characters for PDF/JSON preview, or combined grid cell text "
                 "(hard cap 32000; default 8000)."
             ),
         },
     },
+    "not": {"required": ("sheet_name", "sheet_offset")},
     "required": ("path",),
     "additionalProperties": False,
 }
@@ -225,36 +169,20 @@ _INSPECT_INPUT_SCHEMA: dict[str, Any] = {
 _validate_inspect_schema = json_schema_input(_INSPECT_INPUT_SCHEMA)
 
 
-def _validate_inspect_input(arguments: Mapping[str, JsonValue]) -> Mapping[str, JsonValue]:
-    args = _validate_inspect_schema(arguments)
-    # "同时给"按原始参数键判定:schema 不注入默认值,缺省 sheet_offset 不构成冲突。
-    if args.get("sheet_name") is not None and "sheet_offset" in arguments:
-        raise ToolValidationError(
-            path="$.sheet_offset",
-            message="sheet_name and sheet_offset cannot be combined",
-        )
-    return args
-
-
 def create_inspect_data_file_tool(workspace: Path, *, external_read_dirs: tuple[str, ...] = ()) -> Tool:
-    validate_input = _validate_inspect_input
+    def validate_input(value: Mapping[str, JsonValue]) -> Mapping[str, JsonValue]:
+        if "sheet_name" in value and "sheet_offset" in value:
+            raise ToolValidationError(path="$", message="sheet_name and sheet_offset cannot be combined")
+        return _validate_inspect_schema(value)
 
     async def run(
-        arguments: Mapping[str, JsonValue], exec_ctx: ToolExecContext  # 进程内工具:不消费沙箱
-    ) -> ToolResult:
+        arguments: Mapping[str, JsonValue],
+        exec_ctx: ToolExecContext,  # 进程内工具:不消费沙箱
+    ) -> ToolReturn:
         args = validate_input(arguments)
         target = bound_workspace_path(workspace, cast("str", args["path"]), exec_ctx.resolved_use)
         # 解析是 CPU+IO 重活:放进线程,循环保持可调度(R-T12-1)。
-        inspection = await asyncio.to_thread(_inspect_data_file, target, args)
-        failed = inspection.error_code is not None
-        return _result(
-            "inspect_data_file",
-            content=inspection.content,
-            status=ResultStatus.ERROR if failed else ResultStatus.OK,
-            metadata=inspection.metadata,
-            truncated=False if failed else inspection.metadata.get("truncated") is True,
-            error_code=inspection.error_code,
-        )
+        return await asyncio.to_thread(_inspect_data_file, target, args)
 
     def resolve_use(arguments: Mapping[str, JsonValue]) -> ResolvedUse:
         return ResolvedUse(
@@ -263,36 +191,27 @@ def create_inspect_data_file_tool(workspace: Path, *, external_read_dirs: tuple[
         )
 
     return Tool(
-        discovery_group="data", search_hint="inspect tables spreadsheets XLSX CSV PDF JSON 表格 数据 电子表格 文档",
+        discovery_group="data",
+        search_hint="inspect tables spreadsheets XLSX CSV PDF JSON 表格 数据 电子表格 文档",
         definition=ToolDefinition(
             name="inspect_data_file",
             description=(
-                "Inspect an authorized spreadsheet (.xlsx/.xlsm), PDF, CSV, TSV, or JSON "
-                "file without returning raw binary bytes. The result includes a "
-                "runtime-computed SHA-256 plus raw worksheet/CSV/TSV grids, extracted PDF "
-                "text, or a JSON preview. Grid rows preserve titles, units, repeated/multiple "
-                "header rows and blanks; no row is assumed to be a header (column_names is "
-                "exactly the start_row row) and merged-cell blanks are not filled. Formula "
-                "expressions are never evaluated. Use start_row/start_column with "
-                "max_rows/max_columns to page a grid (1-based source coordinates; CSV rows "
-                "are logical records), sheet_name to select one worksheet, or sheet_offset "
-                "with max_sheets for worksheet pages. Pagination cursors describe only the LAST "
-                "table returned in this call: a table with a row/column cursor is always the "
-                "last table of the page; next_sheet_offset equals that table's own index "
-                "(finish it with next_row/next_column first), otherwise it is the index after "
-                "the last returned table. start_row/start_column apply only to the first "
-                "selected sheet; later sheets start at row 1/column 1. "
-                "One call shares a 2000-cell budget across all returned sheets; "
-                "max_characters bounds combined cell text (hard cap 32000) and also bounds "
-                "total PDF text. truncated_cells lists source (row, column) coordinates of "
-                "cells shortened by the character budget (including ordinary cells once that "
-                "budget is exhausted) or left beyond the page (use bash to read values longer "
-                "than the 2000-character cell cap in full). Files above 200 MiB are rejected; "
-                "JSON above 8 MiB is rejected because it is materialized whole. Parsing runs "
-                "in an in-process worker thread; threads cannot be killed, so after a timeout "
-                "or cancellation the parse must finish naturally before the turn can continue."
+                "Inspect XLSX/XLSM, PDF, CSV, TSV or JSON without returning binary bytes. "
+                "PDF returns page_count, text and truncated. Tables return rows. "
+                "Formulas are never evaluated. Sheet offsets start at zero. Row and column numbers start at one. "
+                f"All sheets share a {_MAX_GRID_CELLS}-cell budget and a character limit "
+                f"(hard cap {_MAX_GRID_CHARACTERS}). "
+                f"truncated_cells lists shortened or omitted cells ({_MAX_CELL_CHARACTERS} characters per cell). "
+                f"Files above {_MAX_INSPECTABLE_BYTES // (1024 * 1024)} MiB are rejected. "
+                f"JSON limit {_MAX_JSON_INPUT_BYTES // (1024 * 1024)} MiB. "
+                "The parser thread cannot be killed. Cancellation waits for it to finish."
             ),
             input_schema=_INSPECT_INPUT_SCHEMA,
+            input_examples=(
+                {"path": "reports/1.pdf", "max_pages": 1},
+                {"path": "sales.xlsx", "sheet_name": "华东"},
+                {"path": "sales.xlsx", "sheet_offset": 1, "max_sheets": 1},
+            ),
         ),
         validate_input=validate_input,
         run=run,
@@ -312,80 +231,78 @@ def create_inspect_data_file_tool(workspace: Path, *, external_read_dirs: tuple[
 # ---------------------------------------------------------------------------
 
 
-def _inspect_data_file(target: Path, requests: Mapping[str, JsonValue]) -> _Inspection:
-    path_value = cast("str", requests["path"])
-    file_format = _format_from_path(target)
+def _failure(message: str, *, code: str = "data_inspection_failed") -> ToolReturn:
+    return ToolReturn(error=ToolError(code, " ".join(message.split())[:_MAX_ERROR_CHARACTERS] or code))
+
+
+def _inspect_data_file(target: Path, requests: Mapping[str, JsonValue]) -> ToolReturn:
     try:
         with open_regular_file(target) as source:
-            return _inspect_open_file(source, target.name, file_format, requests)
+            return _inspect_open_file(source, target.name, _format_from_path(target), requests)
     except FileNotFoundError:
-        return _not_found(path_value, file_format)
-    except OSError as exc:
-        return _failure(
-            file_format, 0, "", f"data inspection failed: {_bounded_error(exc)}"
-        )
+        return _failure(f"workspace data file not found: {requests['path']}", code="not_found")
+    except (OSError, ValueError) as exc:
+        return _failure(f"data inspection failed: {_bounded_error(exc)}")
 
 
 def _inspect_open_file(
-    source: BufferedReader, name: str, file_format: _Format, requests: Mapping[str, JsonValue],
-) -> _Inspection:
-    path_value = cast("str", requests["path"])
-    size_bytes = os.fstat(source.fileno()).st_size
-    if size_bytes > _MAX_INSPECTABLE_BYTES:
-        return _failure(
-            file_format,
-            size_bytes,
-            "",
-            (
-                f"data file exceeds the {_MAX_INSPECTABLE_BYTES // (1024 * 1024)} MiB "
-                "inspection limit; create a bounded sample with bash"
-            ),
-        )
+    source: BufferedReader,
+    name: str,
+    file_format: _Format,
+    requests: Mapping[str, JsonValue],
+) -> ToolReturn:
+    before = os.fstat(source.fileno())
+    size = before.st_size
+    if size > _MAX_INSPECTABLE_BYTES:
+        return _failure(f"data file exceeds the {_MAX_INSPECTABLE_BYTES // (1024 * 1024)} MiB inspection limit")
     if file_format == "unsupported":
-        return _failure(
-            file_format,
-            size_bytes,
-            "",
-            "unsupported data format; expected .xlsx, .xlsm, .pdf, .csv, .tsv, or .json",
-        )
-    if file_format == "json" and size_bytes > _MAX_JSON_INPUT_BYTES:
-        # 哈希之前就挡住:JSON 必然全量物化,拒绝时不必把整个文件再流一遍。
-        return _failure(
-            "json",
-            size_bytes,
-            "",
-            (
-                f"JSON input exceeds the {_MAX_JSON_INPUT_BYTES // (1024 * 1024)} MiB "
-                "preview limit; extract targeted values with bash"
-            ),
-        )
-
-    digest = ""
+        return _failure("unsupported data format; expected .xlsx, .xlsm, .pdf, .csv, .tsv, or .json")
+    if file_format == "json" and size > _MAX_JSON_INPUT_BYTES:
+        return _failure(f"JSON input exceeds the {_MAX_JSON_INPUT_BYTES // (1024 * 1024)} MiB preview limit")
+    error = None
     try:
         digest = hashlib.file_digest(source, "sha256").hexdigest()
         source.seek(0)
-        if file_format in ("xlsx", "xlsm"):
-            return _inspect_workbook(source, path_value, requests, file_format, size_bytes, digest)
-        if file_format in ("csv", "tsv"):
-            return _inspect_delimited(source, name, path_value, requests, file_format, size_bytes, digest)
-        if file_format == "pdf":
-            return _inspect_pdf(source, path_value, requests, size_bytes, digest)
-        if file_format == "json":
-            return _inspect_json(source, path_value, requests, size_bytes, digest)
-    except Exception as exc:  # noqa: BLE001 — 解析异常一律归一为 data_inspection_failed
-        return _failure(file_format, size_bytes, digest, _bounded_error(exc))
-    # 编程错误不是用户级数据失败:放在 try 之外,让它炸到 _call_runner 归 tool_error。
-    raise AssertionError(f"unhandled data format: {file_format}")
+        # CSV and JSON can close their text wrappers without closing the evidence descriptor.
+        with open(os.dup(source.fileno()), "rb") as reader:
+            if file_format in ("xlsx", "xlsm"):
+                output = _inspect_workbook(reader, requests)
+            elif file_format in ("csv", "tsv"):
+                output = _inspect_delimited(reader, name, requests, file_format)
+            elif file_format == "pdf":
+                output, error = _inspect_pdf(reader, requests, size)
+            else:
+                output = _inspect_json(reader, requests)
+        after = os.fstat(source.fileno())
+        if (size, before.st_mtime_ns, before.st_ctime_ns) != (after.st_size, after.st_mtime_ns, after.st_ctime_ns):
+            return _failure("File changed during inspection")
+    except Exception as exc:  # noqa: BLE001 - parser failures are bounded tool errors.
+        return _failure(_bounded_error(exc))
+    value = ToolReturn(output=output, error=error, evidence={"sha256": digest, "size_bytes": size})
+    fields: dict[str, JsonValue] = {"output": output, "evidence": value.evidence}
+    if error:
+        fields["error"] = {"code": error.code, "message": error.message}
+    _validate_preview(fields)
+    return value
 
 
-def _inspect_workbook(
-    source: BinaryIO,
-    path_value: str,
-    requests: Mapping[str, JsonValue],
-    file_format: Literal["xlsx", "xlsm"],
-    size_bytes: int,
-    digest: str,
-) -> _Inspection:
+def _table_output(previews: list[_TablePreview], more: int | None) -> JsonValue:
+    return {
+        "tables": tuple(
+            {
+                "name": p.name,
+                "rows": tuple(tuple(row) for row in p.rows),
+                "row_count": p.row_count,
+                "column_count": p.column_count,
+                "truncated_cells": tuple(p.truncated_cells),
+            }
+            for p in previews
+        ),
+        "truncated": more is not None or any(p.truncated for p in previews),
+    }
+
+
+def _inspect_workbook(source: BinaryIO, requests: Mapping[str, JsonValue]) -> JsonValue:
     sheet_name = _optional_str(requests, "sheet_name")
     sheet_offset = _int_argument(requests, "sheet_offset", 0)
     max_sheets = _int_argument(requests, "max_sheets", 20)
@@ -444,29 +361,15 @@ def _inspect_workbook(
                 assert next_sheet > sheet_offset, "sheet cursor must not move backwards"
     finally:
         workbook.close()
-    lines = [
-        _header_line(file_format, path_value, size_bytes, digest),
-        "sheets: " + ", ".join(sheet_names),
-    ]
-    for preview in previews:
-        lines.extend(_render_grid(preview, f'sheet "{preview.name}"'))
-    if next_sheet is not None:
-        lines.append(f"[next_sheet_offset={next_sheet}]")
-    return _Inspection(
-        content="\n".join(lines),
-        metadata=_tables_metadata(file_format, size_bytes, digest, previews, next_sheet),
-    )
+    return _table_output(previews, next_sheet)
 
 
 def _inspect_delimited(
     source: BinaryIO,
     name: str,
-    path_value: str,
     requests: Mapping[str, JsonValue],
     file_format: Literal["csv", "tsv"],
-    size_bytes: int,
-    digest: str,
-) -> _Inspection:
+) -> JsonValue:
     delimiter = "\t" if file_format == "tsv" else ","
     _raise_csv_field_limit()
     with TextIOWrapper(source, encoding="utf-8-sig", newline="") as stream:
@@ -490,23 +393,14 @@ def _inspect_delimited(
             start_row=_int_argument(requests, "start_row", 1),
             start_column=_int_argument(requests, "start_column", 1),
         )
-    lines = [
-        _header_line(file_format, path_value, size_bytes, digest),
-        *_render_grid(preview, f'table "{preview.name}"'),
-    ]
-    return _Inspection(
-        content="\n".join(lines),
-        metadata=_tables_metadata(file_format, size_bytes, digest, [preview], None),
-    )
+    return _table_output([preview], None)
 
 
 def _inspect_pdf(
     source: BinaryIO,
-    path_value: str,
     requests: Mapping[str, JsonValue],
     size_bytes: int,
-    digest: str,
-) -> _Inspection:
+) -> tuple[JsonValue, ToolError | None]:
     max_pages = _int_argument(requests, "max_pages", 10)
     max_characters = _int_argument(requests, "max_characters", 8_000)
     data = source.read(size_bytes + 1)
@@ -517,99 +411,38 @@ def _inspect_pdf(
         if document.needs_pass:
             raise ValueError("encrypted PDF requires a password")
         page_count = document.page_count
-        pages: list[_PagePreview] = []
-        # 聚合文本总量受 max_characters 约束:不随 max_pages 线性放大输出。
+        pages: list[str] = []
         remaining = max_characters
-        for page_index in range(min(page_count, max_pages)):
+        truncated = False
+        error = None
+        for index in range(min(page_count, max_pages)):
             if remaining <= 0:
                 break
-            text = document.load_page(page_index).get_text("text")
+            try:
+                text = document.load_page(index).get_text("text")
+            except Exception as exc:  # noqa: BLE001 - preserve completed pages even on a parser failure.
+                if not pages:
+                    raise
+                error = ToolError("parse_error", f"Page {index + 1}: {_bounded_error(exc)}")
+                break
             preview = text[:remaining]
-            pages.append(
-                _PagePreview(
-                    page_number=page_index + 1,
-                    text=preview,
-                    truncated=len(text) > len(preview),
-                )
-            )
+            pages.append(preview)
+            truncated |= len(preview) < len(text)
             remaining -= len(preview)
     finally:
         document.close()
-    lines = [_header_line("pdf", path_value, size_bytes, digest), f"page_count={page_count}"]
-    for page in pages:
-        note = ", truncated" if page.truncated else ""
-        lines.append(
-            f"[page {page.page_number}/{page_count}: {len(page.text)} characters{note}]"
-        )
-        lines.append(page.text)
-    if page_count > len(pages):
-        lines.append(
-            f"[only {len(pages)} of {page_count} pages returned; "
-            "increase max_pages or max_characters]"
-        )
-    truncated = page_count > len(pages) or any(page.truncated for page in pages)
-    metadata = _empty_metadata("pdf", size_bytes, digest)
-    metadata.update(
-        {
-            "page_count": page_count,
-            "truncated": truncated,
-        }
-    )
-    return _Inspection(content="\n".join(lines), metadata=metadata)
+    return {"page_count": page_count, "text": "".join(pages), "truncated": truncated or len(pages) < page_count}, error
 
 
-def _inspect_json(
-    source: BinaryIO,
-    path_value: str,
-    requests: Mapping[str, JsonValue],
-    size_bytes: int,
-    digest: str,
-) -> _Inspection:
-    max_characters = _int_argument(requests, "max_characters", 8_000)
+def _inspect_json(source: BinaryIO, requests: Mapping[str, JsonValue]) -> JsonValue:
+    limit = _int_argument(requests, "max_characters", 8000)
     with TextIOWrapper(source, encoding="utf-8-sig") as stream:
         value = json.load(stream)
-    json_type = _json_type(value)
-    json_keys = sorted(str(key) for key in value) if isinstance(value, dict) else []
     try:
-        # 紧凑序列化后再截断:有界输入(≤8 MiB)⇒ 有界 dump(同数量级),不构建
-        # indent=2 的第二份大字符串。allow_nan=False 让 NaN/Infinity 走专门错误。
-        rendered = json.dumps(
-            value,
-            ensure_ascii=False,
-            separators=(",", ":"),
-            allow_nan=False,
-            default=_json_default,
-        )
-    except ValueError:
-        return _failure(
-            "json",
-            size_bytes,
-            digest,
-            "JSON contains NaN/Infinity, which is not valid JSON and cannot be previewed; "
-            "inspect it with bash",
-        )
-    truncated = len(rendered) > max_characters
-    lines = [
-        _header_line("json", path_value, size_bytes, digest),
-        f"json_type={json_type}" + (f" keys={', '.join(json_keys)}" if json_keys else ""),
-        rendered[:max_characters],
-    ]
-    if truncated:
-        lines.append("[preview truncated; increase max_characters]")
-    metadata = _empty_metadata("json", size_bytes, digest)
-    metadata.update(
-        {
-            "json_type": json_type,
-            "json_keys": json_keys,
-            "truncated": truncated,
-        }
-    )
-    return _Inspection(content="\n".join(lines), metadata=metadata)
-
-
-# ---------------------------------------------------------------------------
-# 网格限界与渲染
-# ---------------------------------------------------------------------------
+        rendered = json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+    except ValueError as exc:
+        raise ValueError("JSON contains NaN/Infinity, which is not valid JSON and cannot be previewed") from exc
+    return {"text": rendered[:limit], "truncated": len(rendered) > limit}
 
 
 def _preview_grid(
@@ -635,7 +468,6 @@ def _preview_grid(
     assert width_limit >= 1 and row_limit >= 1  # 共享预算只在完全耗尽时才停
 
     rows: list[list[str]] = []
-    numbers: list[int] = []
     shortened: list[tuple[int, int]] = []
     total_rows = total_columns = page_columns = 0
     more_rows = False
@@ -657,11 +489,9 @@ def _preview_grid(
                 shortened.append((row_number, column))
             values.append(rendered)
         rows.append(values)
-        numbers.append(row_number)
 
     width = min(width_limit, max(0, page_columns - start_column + 1))
     budget.reserve(len(rows), width)
-    column_names = list(rows[0]) if rows else []
     for values in rows:
         values.extend([""] * (width - len(values)))
     next_column = start_column + width if page_columns >= start_column + width else None
@@ -678,12 +508,7 @@ def _preview_grid(
         truncated_cells.append((start_row, next_column))
     return _TablePreview(
         name=name,
-        start_row=start_row,
-        start_column=start_column,
-        width=width,
         rows=rows,
-        row_numbers=numbers,
-        column_names=column_names,
         row_count=None if more_rows else total_rows,
         column_count=None if more_rows else total_columns,
         next_row=next_row,
@@ -691,117 +516,6 @@ def _preview_grid(
         truncated_cells=truncated_cells,
         truncated=more_rows or next_column is not None or bool(shortened),
     )
-
-
-def _render_grid(preview: _TablePreview, label: str) -> list[str]:
-    if preview.row_numbers:
-        rows_span = f"rows {preview.row_numbers[0]}-{preview.row_numbers[-1]}"
-        columns_span = (
-            f"columns {preview.start_column}-{preview.start_column + preview.width - 1}"
-            if preview.width
-            else f"columns from {preview.start_column}"
-        )
-    else:
-        rows_span = f"no rows from row {preview.start_row}"
-        columns_span = f"columns from {preview.start_column}"
-    row_count = "unknown" if preview.row_count is None else str(preview.row_count)
-    column_count = "unknown" if preview.column_count is None else str(preview.column_count)
-    lines = [
-        f"[{label}: {rows_span}, {columns_span}, "
-        f"row_count={row_count}, column_count={column_count}]"
-    ]
-    if preview.column_names:
-        lines.append("header: " + " | ".join(preview.column_names))
-    for number, values in zip(preview.row_numbers, preview.rows, strict=True):
-        lines.append(f"{number} | " + " | ".join(values))
-    cursors: list[str] = []
-    if preview.next_row is not None:
-        cursors.append(f"next_row={preview.next_row}")
-    if preview.next_column is not None:
-        cursors.append(f"next_column={preview.next_column}")
-    if cursors:
-        lines.append("[" + ", ".join(cursors) + "]")
-    return lines
-
-
-def _header_line(file_format: str, path_value: str, size_bytes: int, digest: str) -> str:
-    return (
-        f"format={file_format} path={path_value} "
-        f"size_bytes={size_bytes} sha256={digest}"
-    )
-
-
-def _tables_metadata(
-    file_format: str,
-    size_bytes: int,
-    digest: str,
-    previews: Sequence[_TablePreview],
-    next_sheet: int | None,
-) -> dict[str, Any]:
-    """扁平摘要:表级字段取自**最后一张返回的表**(游标契约);truncated/truncated_cells 覆盖全部表。"""
-    primary = previews[-1] if previews else None
-    truncated_cells: list[tuple[int, int]] = []
-    for preview in previews:
-        truncated_cells.extend(preview.truncated_cells)
-    truncated = next_sheet is not None or any(preview.truncated for preview in previews)
-    metadata = _empty_metadata(file_format, size_bytes, digest)
-    metadata.update(
-        {
-            "row_count": primary.row_count if primary is not None else None,
-            "column_count": primary.column_count if primary is not None else None,
-            "column_names": list(primary.column_names) if primary is not None else [],
-            "next_row": primary.next_row if primary is not None else None,
-            "next_column": primary.next_column if primary is not None else None,
-            "next_sheet_offset": next_sheet,
-            "truncated": truncated,
-            "truncated_cells": truncated_cells,
-        }
-    )
-    return metadata
-
-
-def _empty_metadata(file_format: str, size_bytes: int, digest: str) -> dict[str, Any]:
-    return {
-        "format": file_format,
-        "size_bytes": size_bytes,
-        "sha256": digest,
-        "valid": True,
-        "row_count": None,
-        "column_count": None,
-        "column_names": [],
-        "next_row": None,
-        "next_column": None,
-        "next_sheet_offset": None,
-        "page_count": None,
-        "json_type": None,
-        "json_keys": [],
-        "truncated": False,
-        "truncated_cells": [],
-    }
-
-
-def _failure(
-    file_format: _Format,
-    size_bytes: int,
-    digest: str,
-    message: str,
-) -> _Inspection:
-    bounded = _bounded_error_text(message)
-    metadata = _empty_metadata(file_format, size_bytes, digest)
-    metadata["valid"] = False
-    return _Inspection(content=bounded, metadata=metadata, error_code="data_inspection_failed")
-
-
-def _not_found(path_value: str, file_format: _Format) -> _Inspection:
-    message = f"workspace data file not found: {path_value}"
-    metadata = _empty_metadata(file_format, 0, "")
-    metadata["valid"] = False
-    return _Inspection(content=message, metadata=metadata, error_code="not_found")
-
-
-# ---------------------------------------------------------------------------
-# 小工具
-# ---------------------------------------------------------------------------
 
 
 def _int_argument(
@@ -865,33 +579,6 @@ def _raise_csv_field_limit() -> None:
 def _bounded_error(error: Exception) -> str:
     message = " ".join(str(error).split()) or type(error).__name__
     return message[:_MAX_ERROR_CHARACTERS]
-
-
-def _bounded_error_text(message: str) -> str:
-    collapsed = " ".join(message.split())
-    return collapsed[:_MAX_ERROR_CHARACTERS]
-
-
-def _json_type(value: object) -> str:
-    if value is None:
-        return "null"
-    if isinstance(value, bool):
-        return "boolean"
-    if isinstance(value, dict):
-        return "object"
-    if isinstance(value, list):
-        return "array"
-    if isinstance(value, str):
-        return "string"
-    if isinstance(value, (int, float)):
-        return "number"
-    return type(value).__name__
-
-
-def _json_default(value: object) -> str:
-    if isinstance(value, (datetime, date, time)):
-        return value.isoformat()
-    return str(value)
 
 
 __all__ = ["create_inspect_data_file_tool"]

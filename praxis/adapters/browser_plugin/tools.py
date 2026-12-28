@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import importlib
-import json
 from collections.abc import Awaitable, Callable, Mapping
 from contextlib import suppress
 from pathlib import Path
@@ -14,17 +13,18 @@ from uuid import uuid4
 
 from praxis.adapters.browser_plugin.local import BrowserSessionError, LocalBrowser, load_playwright, local_origin
 from praxis.protocol.json import JsonValue
+from praxis.protocol.messages import ToolError
 from praxis.protocol.sandbox import ToolExecContext
 from praxis.protocol.tools import (
     CancellationMode,
+    ExecutionError,
     InterruptBehavior,
     ResolvedUse,
     ResultStatus,
     Tool,
-    ToolContentBlock,
     ToolDefinition,
     ToolEffect,
-    ToolResult,
+    ToolReturn,
     ToolTarget,
     ToolValidationError,
     json_schema_input,
@@ -164,7 +164,7 @@ class BrowserTools:
                 targets = (*targets, ToolTarget("browser_page", self._page_binding))
             return ResolvedUse(_NETWORK, targets)
 
-        async def run(arguments: Mapping[str, JsonValue], _ctx: ToolExecContext) -> ToolResult:
+        async def run(arguments: Mapping[str, JsonValue], _ctx: ToolExecContext) -> ToolReturn:
             async with self._lock:
                 try:
                     self._dependency_path()
@@ -189,14 +189,16 @@ class BrowserTools:
                         if uncertain else "Chrome did not return the requested page evidence.",
                         uncertain=uncertain,
                     )
-                content = (ToolContentBlock(type="text", data={"text": json.dumps(data, ensure_ascii=False)}),)
                 if data.get("wait_timed_out") is True:
-                    return ToolResult(
-                        "pending", name, content, status=ResultStatus.ERROR, is_error=True,
-                        error_code="browser_wait_timeout", metadata=data,
-                        error_message="Input dispatched. Exact text wait timed out. Check snapshot before retrying.",
+                    return ToolReturn(
+                        output=data,
+                        error=ToolError(
+                            "browser_wait_timeout",
+                            "Input dispatched. Exact text wait timed out. Check snapshot before retrying.",
+                        ),
+                        evidence=data,
                     )
-                return ToolResult("pending", name, content, metadata=data)
+                return ToolReturn(output=data, evidence=data)
 
         return Tool(
             discovery_group="browser", search_hint="live pages inspect interact screenshot 浏览器 交互 截图",
@@ -279,9 +281,9 @@ class BrowserTools:
         return {"url": page.url, "title": page.title, "shared": True}
 
 
-def _error(name: str, code: str, message: str, *, uncertain: bool = False) -> ToolResult:
-    return ToolResult(
-        tool_call_id="pending", tool_name=name,
-        status=ResultStatus.OUTCOME_UNKNOWN if uncertain else ResultStatus.ERROR,
-        is_error=True, error_code=code, error_message=message[:500],
+def _error(name: str, code: str, message: str, *, uncertain: bool = False) -> ToolReturn:
+    return ToolReturn(
+        error=ExecutionError(
+            code, message[:500] or code, ResultStatus.OUTCOME_UNKNOWN if uncertain else ResultStatus.ERROR
+        )
     )

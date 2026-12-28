@@ -43,12 +43,12 @@ from praxis.protocol.completion import CompletionPolicy
 from praxis.protocol.floor import command_jobs_dir
 from praxis.protocol.items import Item, ItemKind
 from praxis.protocol.json import JsonValue
+from praxis.protocol.messages import ToolCall
 from praxis.protocol.models import (
     ModelEvent,
     ModelMessage,
     ModelResponse,
     ModelSettings,
-    ModelToolCall,
     ModelToolCallDelta,
     Usage,
     WireRequest,
@@ -60,11 +60,9 @@ from praxis.protocol.tools import (
     CancellationMode,
     InterruptBehavior,
     ResolvedUse,
-    ResultStatus,
     Tool,
-    ToolContentBlock,
     ToolDefinition,
-    ToolResult,
+    ToolReturn,
 )
 from praxis.store.log import Store
 from praxis.store.turns import get_turn
@@ -80,7 +78,7 @@ def _git(cwd: Path, *args: str) -> subprocess.CompletedProcess[bytes]:
 def _resp(content: str, calls: tuple[tuple[str, str, dict[str, Any]], ...] = ()) -> ModelResponse:
     return ModelResponse(
         content=content,
-        tool_calls=tuple(ModelToolCall(call_id=c, name=n, arguments=a) for c, n, a in calls),
+        tool_calls=tuple(ToolCall(call_id=c, name=n, input=a) for c, n, a in calls),
         usage=Usage(input_tokens=1, output_tokens=1),
         finish_reason="tool_calls" if calls else "stop",
     )
@@ -146,12 +144,12 @@ class _Router:
                 args["child_thread_id"] = self._child_id(str(args["child_thread_id"]))
                 if args.get("bundle_id") == "INSPECTED":
                     args["bundle_id"] = next(
-                        item.payload["metadata"]["bundle_id"]
+                        item.payload["evidence"]["bundle_id"]
                         for item in reversed(self._holder[0].store.read_items(self._thread))
                         if item.kind == ItemKind.TOOL_RESULT
-                        and item.payload.get("tool_name") == "integrate_child_workspace"
-                        and item.payload["metadata"].get("child_thread_id") == args["child_thread_id"]
-                        and item.payload["metadata"].get("action") == "inspect"
+                        and item.payload.get("name") == "integrate_child_workspace"
+                        and item.payload.get("evidence", {}).get("child_thread_id") == args["child_thread_id"]
+                        and item.payload.get("evidence", {}).get("action") == "inspect"
                     )
                 event = replace(event, arguments_fragment=json.dumps(args))
             yield event
@@ -217,15 +215,10 @@ def _barrier_tool(barrier: asyncio.Barrier, arrivals: list[str]) -> Tool:
     编辑本身由子的真 write/bash 工具完成(R-T8-1)。
     """
 
-    async def run(arguments: Mapping[str, Any], exec_ctx: Any) -> ToolResult:
+    async def run(arguments: Mapping[str, Any], exec_ctx: Any) -> ToolReturn:
         await asyncio.wait_for(barrier.wait(), timeout=15)
         arrivals.append(exec_ctx.permissions.workspace)
-        return ToolResult(
-            tool_call_id="pending",
-            tool_name="child_barrier",
-            content=(ToolContentBlock(type="text", data={"text": "barrier passed"}),),
-            status=ResultStatus.OK,
-        )
+        return ToolReturn(output="barrier passed")
 
     return Tool(
         definition=ToolDefinition(
@@ -301,8 +294,7 @@ def _integrate_payloads(session: Any, turn_id: str) -> list[Mapping[str, JsonVal
     return [
         item.payload
         for item in session.store.read_turn_items(turn_id)
-        if item.kind == ItemKind.TOOL_RESULT
-        and item.payload.get("tool_name") == "integrate_child_workspace"
+        if item.kind == ItemKind.TOOL_RESULT and item.payload.get("name") == "integrate_child_workspace"
     ]
 
 
@@ -377,8 +369,8 @@ def test_two_write_children_parallel_adjacent_files_both_integrate(repo: Path, s
             preview_a, preview_b, *payloads = _integrate_payloads(session, result.turn_id)
             assert preview_a["status"] == preview_b["status"] == "ok"
             assert [p["status"] for p in payloads] == ["ok", "ok"]
-            assert payloads[0]["metadata"]["applied"] == ("a.txt",)
-            assert payloads[1]["metadata"]["applied"] == ("b.txt",)
+            assert payloads[0]["evidence"]["applied"] == ("a.txt",)
+            assert payloads[1]["evidence"]["applied"] == ("b.txt",)
             assert (repo / "a.txt").read_text(encoding="utf-8") == "child-a\n"
             assert (repo / "b.txt").read_text(encoding="utf-8") == "child-b\n"
         finally:
@@ -473,16 +465,18 @@ def test_delivery_requires_verification_after_last_child_apply(repo: Path) -> No
             feedback, = [i for i in items if i.kind == ItemKind.COMPLETION_FEEDBACK]
             assert "local_check_required (combined)" in feedback.payload["text"]
             assert "child_disposition_required" not in feedback.payload["text"]
-            first, last = [i for i in items if i.kind == ItemKind.TOOL_RESULT
-                           and i.payload["tool_name"] == "verify_changes"]
+            first, last = [i for i in items if i.kind == ItemKind.TOOL_RESULT and i.payload["name"] == "verify_changes"]
             assert first.payload["status"] == last.payload["status"] == "ok"
-            assert first.payload["metadata"]["version"] != last.payload["metadata"]["version"]
+            assert first.payload["evidence"]["version"] != last.payload["evidence"]["version"]
             assert result.status is TurnStatus.COMPLETED and result.verification == "passed"
             assert result.verification_proof_ids == (last.item_id,)
             candidate = next(i for i in reversed(items) if i.kind == ItemKind.COMPLETION_CANDIDATE)
             # Cleaning up worker 1 must not erase evidence that it was inspected and applied.
-            integration = [i.item_id for i in items if i.kind == ItemKind.TOOL_RESULT
-                           and i.payload["tool_name"] == "integrate_child_workspace"]
+            integration = [
+                i.item_id
+                for i in items
+                if i.kind == ItemKind.TOOL_RESULT and i.payload["name"] == "integrate_child_workspace"
+            ]
             assert len(integration) == 5
             assert set(candidate.payload["proof_ids"]) == {last.item_id, *integration}
             assert (repo / "a.txt").read_text() == "worker 1\n"
@@ -548,11 +542,11 @@ def test_two_write_children_same_line_second_conflicts_bytes_preserved(repo: Pat
             preview_a, preview_b, *payloads = _integrate_payloads(session, result.turn_id)
             assert preview_a["status"] == preview_b["status"] == "ok"
             assert payloads[0]["status"] == "ok"
-            assert payloads[0]["metadata"]["applied"] == ("a.txt",)
+            assert payloads[0]["evidence"]["applied"] == ("a.txt",)
             assert payloads[1]["status"] == "error"
-            assert payloads[1]["error_code"] == "integrate_conflict"
-            assert payloads[1]["metadata"]["conflicts"] == ("a.txt",)
-            assert payloads[1]["metadata"]["applied"] == ()
+            assert payloads[1]["error"]["code"] == "integrate_conflict"
+            assert payloads[1]["evidence"]["conflicts"] == ("a.txt",)
+            assert payloads[1]["evidence"]["applied"] == ()
             allocations = _allocations(session)
             ws_a = Path(str(allocations[0]["workspace"]))
             ws_b = Path(str(allocations[1]["workspace"]))
@@ -631,7 +625,7 @@ def test_inspect_applies_parent_path_policy_without_running_git_helpers(repo: Pa
             result, = _integrate_payloads(session, inspected.turn_id)
             assert result["status"] == "ok"
             assert "allowed changed content" in str(result)
-            assert "visible.txt" in result["metadata"]["paths"]
+            assert "visible.txt" in result["evidence"]["paths"]
             for value in (
                 "denied tracked content", "denied untracked content", "b.txt", "private/",
                 "alias.txt", "pivot", "dotdot-alias.txt", "nested/tracked.txt", str(external), "outside content",
@@ -697,7 +691,7 @@ def test_writing_command_blocks_consuming_a_terminal_child_workspace(repo: Path,
             workspace = Path(str(allocation["workspace"]))
             child_items = session.store.read_turn_items(str(allocation["child_root_turn_id"]))
             command = next(item for item in child_items if item.kind == ItemKind.TOOL_RESULT)
-            session_id = command.payload["metadata"]["session_id"]
+            session_id = command.payload["evidence"]["session_id"]
             marker = json.loads((command_jobs_dir() / f"{session_id}.json").read_bytes())
             registration = marker["anchor_pid"], marker["pgid"], marker["anchor_birth"]
             assert in_process_group(*registration)
@@ -705,7 +699,7 @@ def test_writing_command_blocks_consuming_a_terminal_child_workspace(repo: Path,
             result = await session.resume(paused.turn_id, approval={"consume": "allow"})
             statuses = _integrate_payloads(session, result.turn_id)
             assert statuses[0]["status"] == "ok"
-            assert statuses[1]["error_code"] == "child_still_active"
+            assert statuses[1]["error"]["code"] == "child_still_active"
             assert not (repo / "marker.txt").exists()
             assert (workspace / "marker.txt").is_file()
             assert in_process_group(*registration)
@@ -726,7 +720,7 @@ def _spec(response: ModelResponse) -> dict[str, Any]:
     return {
         "content": response.content,
         "tool_calls": [
-            {"call_id": c.call_id, "name": c.name, "arguments": dict(c.arguments)}
+            {"type": "tool_call", "call_id": c.call_id, "name": c.name, "input": dict(c.input)}
             for c in response.tool_calls
         ],
         "usage": {"input_tokens": 1, "output_tokens": 1},
@@ -735,7 +729,7 @@ def _spec(response: ModelResponse) -> dict[str, Any]:
 
 
 def _calls(items: Sequence[Item], call_id: str) -> list[Item]:
-    return [i for i in items if i.kind == ItemKind.TOOL_CALL and i.payload.get("call_id") == call_id]
+    return [i for i in items if i.kind == ItemKind.TOOL_DISPATCH and i.payload.get("call_id") == call_id]
 
 
 def _results(items: Sequence[Item], call_id: str) -> list[Item]:
@@ -888,7 +882,7 @@ def test_kill9_mid_integrate_apply_reconcile_chain(repo: Path, tmp_path: Path) -
             assert result.status is TurnStatus.COMPLETED
             payloads = _integrate_payloads(session, result.turn_id)
             assert payloads[0]["status"] == "ok"
-            assert payloads[0]["metadata"]["applied"] == ("a.txt",)
+            assert payloads[0]["evidence"]["applied"] == ("a.txt",)
             assert payloads[1]["status"] == "ok"
             assert not child_ws.exists()
         finally:

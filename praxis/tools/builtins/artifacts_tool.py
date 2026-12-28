@@ -19,23 +19,21 @@ from typing import cast
 
 from praxis.protocol.artifacts import ArtifactIntegrityError, ArtifactReader
 from praxis.protocol.json import JsonValue
+from praxis.protocol.messages import ToolError
 from praxis.protocol.sandbox import ToolExecContext
 from praxis.protocol.tools import (
     CancellationMode,
     InterruptBehavior,
     ResolvedUse,
-    ResultStatus,
     Tool,
-    ToolContentBlock,
     ToolDefinition,
     ToolEffect,
-    ToolResult,
+    ToolReturn,
     ToolTarget,
     ToolValidationError,
     json_schema_input,
 )
 from praxis.tools.builtins.filesystem import complete_text_page
-from praxis.tools.builtins.results import PENDING_TOOL_CALL_ID
 
 _DEFAULT_MAX_BYTES = 65_536
 # 必须严格小于本工具 max_model_output_bytes(200_000):否则取满一页会被管道
@@ -44,20 +42,8 @@ _MAX_BYTES_LIMIT = 196_608
 _TOOL_NAME = "read_artifact"
 
 
-def _text(text: str) -> ToolContentBlock:
-    return ToolContentBlock(type="text", data={"text": text})
-
-
-def _error(error_code: str, message: str) -> ToolResult:
-    return ToolResult(
-        tool_call_id=PENDING_TOOL_CALL_ID,
-        tool_name=_TOOL_NAME,
-        content=(_text(f"{error_code}: {message}"),),
-        status=ResultStatus.ERROR,
-        is_error=True,
-        error_code=error_code,
-        error_message=message,
-    )
+def _error(error_code: str, message: str) -> ToolReturn:
+    return ToolReturn(error=ToolError(error_code, message))
 
 
 def create_read_artifact_tool(
@@ -90,11 +76,12 @@ def create_read_artifact_tool(
         }
         schema.pop("required")
         schema["oneOf"] = ({"required": ("digest",)}, {"required": ("find",)})
-    validate_input = json_schema_input(schema, normalize_integers=True)
+    validate_input = json_schema_input(schema)
 
     async def run(
-        arguments: Mapping[str, JsonValue], exec_ctx: ToolExecContext  # 进程内工具:不消费沙箱
-    ) -> ToolResult:
+        arguments: Mapping[str, JsonValue],
+        exec_ctx: ToolExecContext,  # 进程内工具:不消费沙箱
+    ) -> ToolReturn:
         try:
             args = validate_input(arguments)
         except ToolValidationError as exc:
@@ -124,13 +111,15 @@ def create_read_artifact_tool(
         consumed = len(page)
         has_more = offset + consumed < len(data)
         text = page.decode("utf-8", errors="replace")
-        return ToolResult(
-            tool_call_id=PENDING_TOOL_CALL_ID,
-            tool_name=_TOOL_NAME,
-            content=(_text(text),),
-            status=ResultStatus.OK,
-            truncated=has_more,
-            metadata={
+        return ToolReturn(
+            output={
+                "text": text,
+                "offset": offset,
+                "size_bytes": len(data),
+                "next_offset": offset + consumed if has_more else None,
+                "truncated": has_more,
+            },
+            evidence={
                 **({"digest": digest} if digest is not None else {}),
                 **({"journal_page": True} if digest is None and source_seq is None else {}),
                 "offset": offset,

@@ -11,10 +11,18 @@ from typing import Any
 from praxis.protocol.items import Item, ItemKind
 
 BUDGET_INPUT_KINDS = (
-    ItemKind.MODEL_RESPONSE, ItemKind.SUMMARY, ItemKind.MODEL_BUDGET_CLAIM,
-    ItemKind.MODEL_BUDGET_DISPATCH, ItemKind.MODEL_BUDGET_SETTLED, ItemKind.COMPLETION_FEEDBACK,
-    ItemKind.TOOL_CALL, ItemKind.TOOL_RESULT, ItemKind.OPERATOR_REQUEST, ItemKind.TURN_STATUS,
-    ItemKind.BUDGET_EXTENSION, ItemKind.CHILD_ALLOCATION,
+    ItemKind.MODEL_RESPONSE,
+    ItemKind.SUMMARY,
+    ItemKind.MODEL_BUDGET_CLAIM,
+    ItemKind.MODEL_BUDGET_DISPATCH,
+    ItemKind.MODEL_BUDGET_SETTLED,
+    ItemKind.COMPLETION_FEEDBACK,
+    ItemKind.TOOL_DISPATCH,
+    ItemKind.TOOL_RESULT,
+    ItemKind.OPERATOR_REQUEST,
+    ItemKind.TURN_STATUS,
+    ItemKind.BUDGET_EXTENSION,
+    ItemKind.CHILD_ALLOCATION,
 )
 BUDGET_INPUT_KINDS_SQL = ", ".join(repr(kind.value) for kind in BUDGET_INPUT_KINDS)
 
@@ -25,8 +33,8 @@ _FIELDS = {
     ItemKind.MODEL_BUDGET_DISPATCH: ("claim_id",),
     ItemKind.MODEL_BUDGET_SETTLED: ("claim_id", "outcome", "tokens", "cost_micros"),
     ItemKind.COMPLETION_FEEDBACK: ("response_seq",),
-    ItemKind.TOOL_CALL: ("call_id", "tool_name", "window_seq", "web_dispatch_accounting", "budget_browser"),
-    ItemKind.TOOL_RESULT: ("call_id", "tool_name", "window_seq", "web_dispatch_accounting", "status", "error_code"),
+    ItemKind.TOOL_DISPATCH: ("name",),
+    ItemKind.TOOL_RESULT: ("dispatch_id",),
     ItemKind.OPERATOR_REQUEST: ("tool_calls",),
     ItemKind.TURN_STATUS: ("to",),
     ItemKind.BUDGET_EXTENSION: ("limits_delta",),
@@ -38,14 +46,16 @@ def _budget_fields_sql() -> str:
     """Keep large response text and tool output off the budget read path."""
     expressions = []
     for kind, fields in _FIELDS.items():
-        pairs = [f"'{field}', payload -> '$.{field}'" for field in fields]
+        pairs = [f"'{field}',payload -> '$.{field}'" for field in fields]
         if kind == ItemKind.TOOL_RESULT:
-            pairs.append("'metadata', json_object('browser_render', payload -> '$.metadata.browser_render')")
+            pairs.append("'evidence',json_object('browser_render',payload -> '$.evidence.browser_render')")
         expressions.append(f"WHEN '{kind}' THEN json_object({', '.join(pairs)})")
     return "CASE kind " + " ".join(expressions) + " END"
 
 
-_SELECT_INPUT = f"""SELECT item_id, seq, kind, {_budget_fields_sql()}, created_at
+_SELECT_INPUT = f"""SELECT item_id, seq, kind, {_budget_fields_sql()}, created_at,
+  CASE WHEN kind IN ('tool_dispatch','tool_result','model_response') THEN
+    (SELECT body FROM tool_runtime WHERE item_id=items.item_id) END
   FROM items INDEXED BY items_budget_projection
   WHERE thread_id = ? AND turn_id = ? AND seq > ? AND kind IN ({BUDGET_INPUT_KINDS_SQL})"""
 
@@ -88,8 +98,11 @@ class BudgetProjectionRows:
             rows = self.conn.execute(
                 _SELECT_INPUT + " AND seq < ? ORDER BY seq", (self.thread_id, self.turn_id, seq, before),
             )
-        for item_id, seq, kind, payload, created_at in rows:
-            yield Item(item_id, self.thread_id, self.turn_id, seq, kind, json.loads(payload), created_at)
+        for item_id, seq, kind, payload, created_at, details in rows:
+            data = json.loads(payload)
+            if details:
+                data.update(json.loads(details))
+            yield Item(item_id, self.thread_id, self.turn_id, seq, kind, data, created_at)
 
     def entries(self, kind: str) -> Iterator[dict[str, Any]]:
         rows = self.conn.execute(

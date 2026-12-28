@@ -21,15 +21,12 @@ from praxis.protocol.tools import (
     CancellationMode,
     InterruptBehavior,
     ResolvedUse,
-    ResultStatus,
     Tool,
-    ToolContentBlock,
     ToolDefinition,
-    ToolResult,
+    ToolReturn,
     ToolValidationError,
     json_schema_input,
 )
-from praxis.tools.builtins.results import PENDING_TOOL_CALL_ID
 
 # Derive status enum for JSON Schema — single source of truth with read side.
 _STATUS_VALUES = list(get_args(PlanStatus))
@@ -119,7 +116,7 @@ def create_update_plan_tool() -> Tool:
     async def run(
         arguments: Mapping[str, JsonValue],
         exec_ctx: ToolExecContext,  # noqa: ARG001 — unused, advisory-only tool
-    ) -> ToolResult:
+    ) -> ToolReturn:
         validated = _validate_plan_input(arguments)
         plan = cast("list[dict[str, Any]]", validated["plan"])
 
@@ -154,13 +151,7 @@ def create_update_plan_tool() -> Tool:
 
         text = "\n".join(content_lines)
 
-        return ToolResult(
-            tool_call_id=PENDING_TOOL_CALL_ID,
-            tool_name="update_plan",
-            content=(ToolContentBlock(type="text", data={"text": text}),),
-            status=ResultStatus.OK,
-            metadata=metadata,
-        )
+        return ToolReturn(output=text, evidence=metadata)
 
     return Tool(
         definition=ToolDefinition(

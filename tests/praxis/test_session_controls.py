@@ -20,13 +20,14 @@ from praxis.interfaces.cli.main import app
 from praxis.protocol.hooks import HookOutcome, HookSetup, HookSpec
 from praxis.protocol.items import ItemKind
 from praxis.protocol.json import JsonValue
-from praxis.protocol.models import ModelEvent, ModelResponse, ModelToolCall, Usage, WireRequest
+from praxis.protocol.messages import ToolCall
+from praxis.protocol.models import ModelEvent, ModelResponse, Usage, WireRequest
 from praxis.protocol.policy import PathRule, ToolRule
 from praxis.store.log import ItemEntry
 
 
 def _response(text: str, path: str | None = None) -> ModelResponse:
-    calls = (ModelToolCall("same", "write", {"path": path, "content": text}),) if path else ()
+    calls = (ToolCall("same", "write", {"path": path, "content": text}),) if path else ()
     return ModelResponse(
         content=text, tool_calls=calls, usage=Usage(input_tokens=1, output_tokens=1),
         finish_reason="tool_calls" if calls else "stop",
@@ -91,7 +92,7 @@ def test_approval_first_writer_wins_and_reopen_consumes_once(workspace: Path) ->
         decisions = [
             item for item in control.read_items_after(thread_id, req) if item.kind == ItemKind.APPROVAL_DECISION
         ]
-        assert [item.payload["verdict"] for item in decisions] == [winner]
+        assert [item.payload["decision"] for item in decisions] == [winner]
     finally:
         control.close()
 
@@ -262,14 +263,17 @@ with session.claim_execution(turn) as ownership:
             with pytest.raises(sdk.ResumeNotConfirmed):
                 asyncio.run(reboot.resume(paused.turn_id))
             completed = asyncio.run(reboot.resume(paused.turn_id, confirm=True))
-        if changed_policy:
-            assert completed.status is sdk.TurnStatus.PAUSED
-            request = next(item for item in reversed(reboot.items()) if item.kind == ItemKind.APPROVAL_REQUEST)
-            assert request.payload["reason"] == "stale_revision"
-            assert request.seq > seq
-            assert not (workspace / "a.txt").exists()
+        assert completed.status is sdk.TurnStatus.COMPLETED
+        if before_commit:
+            assert (workspace / "a.txt").is_file()
         else:
-            assert completed.status is sdk.TurnStatus.COMPLETED
+            # A consumed approval is not a dispatch. Even a newly permissive policy
+            # cannot reissue the interrupted declaration.
+            assert not (workspace / "a.txt").exists()
+            assert not any(item.kind == ItemKind.TOOL_DISPATCH for item in reboot.items())
+            (receipt,) = [item for item in reboot.items() if item.kind == ItemKind.TOOL_RESULT]
+            assert receipt.payload["status"] == "not_executed"
+            assert "dispatch_id" not in receipt.payload
         assert reboot.ready_approvals() == ()
         assert sum(item.kind == ItemKind.APPROVAL_CONSUMED for item in reboot.items()) == 1
     finally:

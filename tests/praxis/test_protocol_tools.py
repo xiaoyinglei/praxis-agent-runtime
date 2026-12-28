@@ -10,6 +10,7 @@ from hypothesis import given
 from hypothesis import strategies as st
 
 from praxis.protocol.json import freeze_json, thaw_json
+from praxis.protocol.messages import ToolCall
 from praxis.protocol.sandbox import SandboxRefusal, SandboxSpec, ToolExecContext
 from praxis.protocol.tools import (
     CancellationMode,
@@ -17,11 +18,9 @@ from praxis.protocol.tools import (
     ResolvedUse,
     ResultStatus,
     Tool,
-    ToolCall,
-    ToolContentBlock,
     ToolDefinition,
     ToolEffect,
-    ToolResult,
+    ToolReturn,
     ToolTarget,
     ToolValidationError,
     args_digest,
@@ -83,72 +82,59 @@ def test_args_digest_differs_for_different_values() -> None:
 
 
 # ---------------------------------------------------------------------------
-# ToolResult:status × is_error 一致性(移植旧错误字段检查 + 新 status 规则)
+# ToolReturn:status × is_error 一致性(移植旧错误字段检查 + 新 status 规则)
 
 
-def test_tool_result_error_fields_require_is_error() -> None:
+def test_runner_must_return_a_value_or_error() -> None:
+    from praxis.protocol.messages import ToolError
+
     with pytest.raises(ValueError):
-        ToolResult(tool_call_id="c", tool_name="read", error_code="boom")
-
-
-@pytest.mark.parametrize(
-    "status",
-    [
-        ResultStatus.ERROR,
-        ResultStatus.DENIED,
-        ResultStatus.TIMEOUT,
-        ResultStatus.CANCELLED,
-    ],
-)
-def test_tool_result_error_like_status_requires_is_error(status: ResultStatus) -> None:
-    with pytest.raises(ValueError):
-        ToolResult(tool_call_id="c", tool_name="read", status=status)
-    result = ToolResult(tool_call_id="c", tool_name="read", status=status, is_error=True, error_code="x")
-    assert result.is_error
-
-
-def test_tool_result_ok_status_forbids_error_flag_and_fields() -> None:
-    with pytest.raises(ValueError):
-        ToolResult(tool_call_id="c", tool_name="read", status=ResultStatus.OK, is_error=True, error_code="x")
-    with pytest.raises(ValueError):
-        ToolResult(tool_call_id="c", tool_name="read", status=ResultStatus.OK, error_code="x")
-
-
-@pytest.mark.parametrize(
-    "status",
-    [ResultStatus.NOT_EXECUTED, ResultStatus.OUTCOME_UNKNOWN, ResultStatus.PAUSED],
-)
-def test_tool_result_neutral_status_has_no_is_error_constraint(status: ResultStatus) -> None:
-    ToolResult(tool_call_id="c", tool_name="read", status=status)
-    ToolResult(tool_call_id="c", tool_name="read", status=status, is_error=True, error_code="halted")
-
-
-def test_tool_result_text_joins_text_blocks() -> None:
-    result = ToolResult(
-        tool_call_id="c",
-        tool_name="read",
-        content=(
-            ToolContentBlock(type="text", data={"text": "a"}),
-            ToolContentBlock(type="image", data={"media_type": "image/png"}),
-            ToolContentBlock(type="text", data={"text": "b"}),
-        ),
-    )
-    assert result.text == "a\nb"
-
-
-def test_tool_result_content_must_be_blocks() -> None:
+        ToolReturn()
     with pytest.raises(TypeError):
-        ToolResult(tool_call_id="c", tool_name="read", content=({"text": "x"},))  # type: ignore[arg-type]
+        ToolReturn(error="error")  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        ToolReturn(output=object())  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        ToolReturn(output={"number": float("inf")})
+    error = ToolError("partial", "truncated while reading")
+    result = ToolReturn(output={"pages": [1]}, error=error, evidence={"sha256": "private"})
+    assert result.status == ResultStatus.ERROR
+    assert result.error == error
+    assert result.public("c").to_dict() == {
+        "type": "tool_result",
+        "call_id": "c",
+        "output": {"pages": [1]},
+        "error": {"code": "partial", "message": "truncated while reading"},
+    }
+    with pytest.raises(TypeError):
+        result.evidence["sha256"] = "other"  # type: ignore[index]
 
 
-# ---------------------------------------------------------------------------
-# ToolCall / ToolTarget / ResolvedUse
+@pytest.mark.parametrize(
+    "status", [ResultStatus.DENIED, ResultStatus.OK, ResultStatus.PAUSED, ResultStatus.NOT_EXECUTED]
+)
+def test_tools_cannot_forge_host_outcomes(status: ResultStatus) -> None:
+    from praxis.protocol.tools import ExecutionError
+
+    with pytest.raises(ValueError):
+        ExecutionError("forged", "forged", status)
+    with pytest.raises(TypeError):
+        ToolReturn(status=status, output="x")  # type: ignore[call-arg]
+
+
+@pytest.mark.parametrize("status", [ResultStatus.TIMEOUT, ResultStatus.CANCELLED, ResultStatus.OUTCOME_UNKNOWN])
+def test_runtime_execution_errors(status: ResultStatus) -> None:
+    from praxis.protocol.tools import ExecutionError
+
+    value = ToolReturn(error=ExecutionError("stopped", "the runner stopped", status))
+    assert value.status == status
+    assert value.public("c").to_dict()["error"] == {"code": "stopped", "message": "the runner stopped"}
 
 
 def test_tool_call_freezes_arguments() -> None:
-    call = ToolCall(tool_call_id="c", tool_name="read", arguments={"path": "x"})
+    call = ToolCall(call_id="c", name="read", input={"path": "x"})
     with pytest.raises(TypeError):
-        call.arguments["path"] = "y"  # type: ignore[index]
+        call.input["path"] = "y"  # type: ignore[index]
 
 
 def test_tool_target_requires_non_empty_strings() -> None:
@@ -223,7 +209,7 @@ def _make_tool(**overrides: object) -> Tool:
     kwargs: dict[str, object] = dict(
         definition=definition,
         validate_input=lambda arguments: arguments,
-        run=lambda arguments, exec_ctx: ToolResult(tool_call_id="c", tool_name="demo"),
+        run=lambda arguments, exec_ctx: ToolReturn(output=""),
         static_effects=frozenset({ToolEffect.READ_WORKSPACE}),
         resolve_use=lambda arguments: ResolvedUse(effects=frozenset({ToolEffect.READ_WORKSPACE}), targets=()),
         idempotent=True,
@@ -271,7 +257,7 @@ def test_tool_runner_receives_exec_context() -> None:
 
     async def run(args, exec_ctx):
         seen.append(exec_ctx)
-        return ToolResult(tool_call_id="pending", tool_name="t")
+        return ToolReturn(output="")
 
     tool = make_minimal_tool(run=run)
     spec = SandboxSpec(

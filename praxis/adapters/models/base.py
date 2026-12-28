@@ -17,7 +17,7 @@ from dataclasses import replace
 from typing import Any
 
 from praxis.adapters.models.tokenization import deepseek_thinking_mode
-from praxis.protocol.json import thaw_json
+from praxis.protocol.json import canonical_json, thaw_json
 from praxis.protocol.models import ModelMessage, WireRequest, collect_events
 from praxis.protocol.tools import ToolDefinition
 
@@ -46,27 +46,32 @@ _TOP_LEVEL_PROVIDER_OPTION_KEYS: frozenset[str] = frozenset(
 def paired_messages(messages: Sequence[ModelMessage]) -> list[ModelMessage]:
     """Normalize only the wire view. Keep the ledger and original tool identities intact."""
     result: list[ModelMessage] = []
-    pending: dict[str, list[str]] = {}
+    pending: dict[str, str] = {}
     used: set[str] = set()
     for message in messages:
-        if message.role == "tool":
-            ids = pending.get(message.tool_call_id or "")
-            if ids:
-                result.append(replace(message, tool_call_id=ids.pop(0)))
-            else:
-                result.append(ModelMessage(role="user", content="[Unpaired historical observation] " + message.content))
+        if message.result is not None:
+            wire_id = pending.pop(message.result.call_id, None)
+            if wire_id is None:
+                raise ValueError("unpaired tool result")
+            result.append(
+                message
+                if wire_id == message.result.call_id
+                else replace(message, result=replace(message.result, call_id=wire_id))
+            )
             continue
         pending.clear()
         if message.tool_calls:
             calls = []
             for call in message.tool_calls:
                 key = call.call_id
+                if key in pending:
+                    raise ValueError("duplicate call_id in one assistant message")
                 if key in used:
                     key = f"call_{len(used)}"
                     while key in used:
                         key += "_"
                 used.add(key)
-                pending.setdefault(call.call_id, []).append(key)
+                pending[call.call_id] = key
                 calls.append(replace(call, call_id=key))
             message = replace(message, tool_calls=tuple(calls))
         result.append(message)
@@ -83,7 +88,8 @@ def to_openai_messages(
     """
     out: list[dict[str, Any]] = []
     for message in messages:
-        entry: dict[str, Any] = {"role": message.role, "content": message.content}
+        content = canonical_json(message.result.value()) if message.result is not None else message.content
+        entry: dict[str, Any] = {"role": message.role, "content": content}
         if message.tool_calls:
             entry["tool_calls"] = [
                 {
@@ -91,13 +97,13 @@ def to_openai_messages(
                     "type": "function",
                     "function": {
                         "name": call.name,
-                        "arguments": json.dumps(thaw_json(call.arguments), ensure_ascii=False),
+                        "arguments": json.dumps(thaw_json(call.input), ensure_ascii=False),
                     },
                 }
                 for call in message.tool_calls
             ]
-        if message.tool_call_id is not None:
-            entry["tool_call_id"] = message.tool_call_id
+        if message.result is not None:
+            entry["tool_call_id"] = message.result.call_id
         if reasoning_scope is not None and message.role == "assistant":
             entry["reasoning_content"] = (
                 message.reasoning_content if message.reasoning_scope == reasoning_scope else ""
@@ -113,7 +119,7 @@ def to_openai_tools(tools: Sequence[ToolDefinition]) -> list[dict[str, Any]]:
             "type": "function",
             "function": {
                 "name": tool.name,
-                "description": tool.description,
+                "description": tool.model_description,
                 "parameters": thaw_json(tool.input_schema),
             },
         }

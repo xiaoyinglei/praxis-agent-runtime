@@ -233,7 +233,7 @@ def test_public_compaction_keeps_files_steering_and_approval_across_reopen(tmp_p
             obsolete, = [item for item in controls.items() if item.kind == ItemKind.TOOL_RESULT
                          and item.payload["call_id"] == approval.call_id]
             assert obsolete.payload["status"] == "not_executed"
-            assert obsolete.payload["metadata"]["reason"] == "request_changed"
+            assert obsolete.payload["error"]["code"] == "request_changed"
             run("approve", source.turn_id, str(replacement.request_seq), "allow")
             paused_output = run("resume", source.turn_id, "--allow", replacement.call_id, "--model", _MODEL, code=2)
             assert "budget exhausted (cost_micros)" in paused_output
@@ -319,7 +319,7 @@ def test_public_compaction_keeps_files_steering_and_approval_across_reopen(tmp_p
         receipt, = [item for item in controls.items()
                     if item.turn_id == verified["turn_id"] and item.kind == ItemKind.TOOL_RESULT]
         assert receipt.payload["status"] == "ok"
-        metadata = receipt.payload["metadata"]
+        metadata = receipt.payload["evidence"]
         assert metadata["source_turn_id"] == source.turn_id and metadata["exit_code"] == 0
         assert metadata["version"] == metadata["observed_version"]
         print(json.dumps({
@@ -456,6 +456,7 @@ def test_cli_to_public_sdk_preserves_an_edit_and_checks_the_delivered_executable
         results = [item.payload for item in reader.items(_THREAD)
                    if item.turn_id == source.turn_id and item.kind == ItemKind.TOOL_RESULT]
         assert [p["status"] for p in results if p["call_id"] == "edit"] == ["not_executed", "ok"]
-        assert [p["metadata"]["plan"][0]["status"] for p in results if p["call_id"] == "plan"] == [
-            "in_progress", "completed",
+        assert [p["evidence"]["plan"][0]["status"] for p in results if p["call_id"] == "plan"] == [
+            "in_progress",
+            "completed",
         ]

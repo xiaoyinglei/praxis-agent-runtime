@@ -51,8 +51,9 @@ def tool_result(
         "tool_result",
         {
             "call_id": call_id,
-            "tool_name": tool_name,
-            "content": [{"type": "text", "data": {"text": text}}],
+            "name": tool_name,
+            "output": text,
+            "status": "ok",
         },
         turn_id=turn_id,
     )
@@ -76,11 +77,11 @@ def test_elide_is_pure_and_idempotent() -> None:
     assert [dict(item.payload) for item in items] == original_payloads  # 输入不被修改
 
     assert once[0].payload["elided"] is True
-    assert ELIDED_MARKER in once[0].payload["content"][0]["data"]["text"]
+    assert ELIDED_MARKER in once[0].payload["output"]
     assert once[1].payload["elided"] is True
     # 最后 keep_last(=1) 条完整
     assert "elided" not in once[2].payload
-    assert once[2].payload["content"][0]["data"]["text"] == original_payloads[2]["content"][0]["data"]["text"]
+    assert once[2].payload["output"] == original_payloads[2]["output"]
 
 
 def test_keep_last_zero_elides_every_eligible_result() -> None:
@@ -126,7 +127,7 @@ def test_elide_preserves_artifact_pointer() -> None:
     body = "HEADER-BODY\n" + "x" * 500 + "\n" + ARTIFACT_POINTER
     item = tool_result(1, body)
     [out] = elide_old_tool_outputs([item], keep_last=0, min_bytes=10)
-    text: str = out.payload["content"][0]["data"]["text"]
+    text: str = out.payload["output"]
 
     assert out.payload["elided"] is True
     assert ELIDED_MARKER in text
@@ -142,7 +143,7 @@ def test_elide_keeps_every_pointer_line() -> None:
     second = ARTIFACT_POINTER.replace("artifact://" + "a" * 64, "artifact://" + "b" * 64)
     item = tool_result(1, "junk" * 100 + "\n" + ARTIFACT_POINTER + "\n" + second)
     [out] = elide_old_tool_outputs([item], keep_last=0, min_bytes=10)
-    text: str = out.payload["content"][0]["data"]["text"]
+    text: str = out.payload["output"]
     assert ARTIFACT_POINTER in text
     assert second in text
 
@@ -190,7 +191,7 @@ def item_lists(draw: st.SearchStrategy) -> list[Item]:  # type: ignore[misc]
             "user_message",
             "steering",
             "model_response",
-            "tool_call",
+            "tool_dispatch",
             "tool_result",
             "approval_request",
             "approval_decision",
@@ -211,7 +212,7 @@ def item_lists(draw: st.SearchStrategy) -> list[Item]:  # type: ignore[misc]
     tool_payload = st.fixed_dictionaries(
         {"call_id": st.text(min_size=1, max_size=6)},
         optional={
-            "tool_name": st.text(max_size=8),
+            "name": st.text(max_size=8),
             "content": st.lists(
                 st.fixed_dictionaries(
                     {

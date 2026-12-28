@@ -40,7 +40,8 @@ from praxis.interfaces.sdk import Limits, open_session
 from praxis.protocol.budget import UNLIMITED
 from praxis.protocol.items import ItemKind
 from praxis.protocol.json import JsonValue
-from praxis.protocol.models import CostMicros, ModelResponse, ModelSpec, ModelToolCall, Usage, WireRequest
+from praxis.protocol.messages import ToolCall
+from praxis.protocol.models import CostMicros, ModelResponse, ModelSpec, Usage, WireRequest
 from praxis.protocol.permission import PermissionContext
 from praxis.protocol.policy import PermissionPolicy
 from praxis.protocol.sandbox import ToolExecContext
@@ -48,11 +49,9 @@ from praxis.protocol.tools import (
     CancellationMode,
     InterruptBehavior,
     ResolvedUse,
-    ResultStatus,
     Tool,
-    ToolContentBlock,
     ToolDefinition,
-    ToolResult,
+    ToolReturn,
     json_schema_input,
 )
 from praxis.store.log import ItemEntry, Store
@@ -85,20 +84,15 @@ def _resp(
 ) -> ModelResponse:
     return ModelResponse(
         content=content,
-        tool_calls=tuple(ModelToolCall(call_id=c, name=n, arguments=a) for c, n, a in calls),
+        tool_calls=tuple(ToolCall(call_id=c, name=n, input=a) for c, n, a in calls),
         usage=usage,
         finish_reason="tool_calls" if calls else "stop",
     )
 
 
 def _toy_tool(name: str, *, text: str = "ok") -> Tool:
-    async def run(arguments: Mapping[str, JsonValue], exec_ctx: ToolExecContext) -> ToolResult:
-        return ToolResult(
-            tool_call_id="pending",
-            tool_name=name,
-            content=(ToolContentBlock(type="text", data={"text": text}),),
-            status=ResultStatus.OK,
-        )
+    async def run(arguments: Mapping[str, JsonValue], exec_ctx: ToolExecContext) -> ToolReturn:
+        return ToolReturn(output=text)
 
     return Tool(
         definition=ToolDefinition(name=name, description=f"{name} toy", input_schema=_EMPTY_SCHEMA),
@@ -188,7 +182,7 @@ def test_steps_budget_exhaustion_pauses_not_fails(store: Store, bus: Any, worksp
     assert turn is not None and turn.status == "paused"
     kinds = _kinds(store)
     assert kinds.count(ItemKind.MODEL_RESPONSE) == 2  # 第 3 次 dispatch 被挡在门前
-    assert kinds.count(ItemKind.TOOL_CALL) == 2
+    assert kinds.count(ItemKind.TOOL_DISPATCH) == 2
 
 
 # ---------------------------------------------------------------------------
@@ -462,17 +456,17 @@ def _seed_round(store: Store, call_id: str) -> None:
                 kind=ItemKind.MODEL_RESPONSE,
                 payload={
                     "content": "",
-                    "tool_calls": ({"call_id": call_id, "name": "noop", "arguments": {}},),
+                    "tool_calls": ({"type": "tool_call", "call_id": call_id, "name": "noop", "input": {}},),
                     "usage": {"input_tokens": 0, "output_tokens": 0},
                     "finish_reason": "tool_calls",
                 },
             ),
-            ItemEntry(kind=ItemKind.TOOL_CALL, payload={"call_id": call_id, "tool_name": "noop"}),
+            ItemEntry(kind=ItemKind.TOOL_DISPATCH, payload={"call_id": call_id, "name": "noop"}),
             ItemEntry(
                 kind=ItemKind.TOOL_RESULT,
                 payload={
                     "call_id": call_id,
-                    "tool_name": "noop",
+                    "name": "noop",
                     "status": "ok",
                     "content": ({"type": "text", "data": {"text": "ok"}},),
                 },
@@ -572,6 +566,7 @@ def test_submit_binding_carries_budget_payload(workspace: Path, open_ws: Callabl
     assert result.status is TurnStatus.COMPLETED
     # T15(Q8):显式维优先,None 维折入 web 默认(32/64)。
     assert session.status(result.turn_id).binding == {
+        "tool_protocol": 2,
         "model": "scripted",
         "enable_subagents": True,
         "subagent_limits": {"max_concurrent": 4, "max_depth": 2, "max_total": 16},
@@ -590,6 +585,7 @@ def test_submit_default_binding_carries_web_defaults(workspace: Path, open_ws: C
     result = asyncio.run(session.submit("go"))
 
     assert session.status(result.turn_id).binding == {
+        "tool_protocol": 2,
         "model": "scripted",
         "enable_subagents": True,
         "subagent_limits": {"max_concurrent": 4, "max_depth": 2, "max_total": 16},
@@ -824,7 +820,7 @@ def _turn_id_from_output(output: str) -> str:
 
 
 def _list_call(call_id: str) -> dict[str, Any]:
-    return {"content": "", "tool_calls": [{"call_id": call_id, "name": "list_files", "arguments": {}}]}
+    return {"content": "", "tool_calls": [{"type": "tool_call", "call_id": call_id, "name": "list_files", "input": {}}]}
 
 
 def test_cli_run_max_steps_pauses_with_resume_hint(workspace: Path, tmp_path: Path) -> None:

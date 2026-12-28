@@ -55,13 +55,13 @@ def test_no_blind_replay_after_installed_write(tmp_path: Path, change: str) -> N
         turn, = session.turns()
         assert turn.status == "interrupted"
         assert not any(i.kind == "tool_result" for i in session.items())
-        dispatch, = [i for i in session.items() if i.kind == "tool_call"]
-        marker, = [i for i in session.items() if i.kind == "write_started"]
-        assert marker.payload["dispatch_item_id"] == dispatch.item_id
+        (dispatch,) = [i for i in session.items() if i.kind == "tool_dispatch"]
+        (marker,) = [i for i in session.items() if i.kind == "write_started"]
+        assert marker.payload["dispatch_id"] == dispatch.item_id
         result = asyncio.run(session.resume(turn.turn_id, confirm=True))
         assert observed() == expected
         assert (result.status, result.reason, result.unknown_calls) == ("paused", "outcome_unknown", ("edit",))
-        assert len([i for i in session.items() if i.kind == "tool_call"]) == 1
+        assert len([i for i in session.items() if i.kind == "tool_dispatch"]) == 1
         assert session.result(turn.turn_id).unknown_calls == ("edit",)
         if change == "same":
             ticket, = result.pending_resolutions
@@ -103,7 +103,7 @@ def test_unstarted_write_rechecks_the_original_condition(tmp_path: Path, manual:
     store = _open_store(workspace)
     try:
         def dispatched(item):
-            return item.kind == "tool_call" and item.payload["tool_name"] == "write"
+            return item.kind == "tool_dispatch" and item.payload["name"] == "write"
 
         items = _wait_for(store, "writer", child, lambda rows: any(dispatched(i) for i in rows), "dispatch")
         dispatch, = [item for item in items if dispatched(item)]
@@ -207,23 +207,25 @@ def test_review_accounts_for_command_write_capability(tmp_path: Path, write: boo
             result = asyncio.run(session.resume(result.turn_id, approval={"c": "allow"}))
         assert result.status == "completed"
         items = session.items()
-        dispatches = [i for i in items if i.kind == "tool_call"]
+        dispatches = [i for i in items if i.kind == "tool_dispatch"]
         receipt, = [i.payload for i in items if i.kind == "tool_result"]
         assert receipt["call_id"] == "c"
-        assert receipt["tool_name"] == ("bash" if write else "search_text")
+        assert receipt["name"] == ("bash" if write else "search_text")
         # Both tools launch a process. Without a sandbox, refusal precedes dispatch.
         if not probe_backend().available:
-            assert (receipt["status"], receipt["error_code"], receipt["error_message"]) == (
-                "denied", "permission_denied", "sandbox_unavailable",
+            assert (receipt["status"], receipt["error"]["code"], receipt["error"]["message"]) == (
+                "denied",
+                "permission_denied",
+                "sandbox_unavailable",
             )
-            assert not dispatches and "dispatch_item_id" not in receipt
+            assert not dispatches and "dispatch_id" not in receipt
             assert note.read_text() == "before"
             assert session.review_turn(result.turn_id) == (None, [], False)
             return
 
         dispatch, = dispatches
         assert receipt["status"] == "ok"
-        assert receipt["dispatch_item_id"] == dispatch.item_id
+        assert receipt["dispatch_id"] == dispatch.item_id
         assert note.read_text() == ("changed" if write else "before")
         assert dispatch.payload["workspace_writable"] is write
         assert session.review_turn(result.turn_id) == (None, [], write)
@@ -268,7 +270,7 @@ def test_interrupted_rename_never_overwrites_an_intervening_file(tmp_path: Path,
     session = sdk.open_session(root, sdk.ScriptedAdapter([_response(RESP_DONE)]), thread_id="writer")
     try:
         turn, = session.turns()
-        dispatch, = [i for i in session.items() if i.kind == "tool_call" and i.payload["tool_name"] == "write"]
+        (dispatch,) = [i for i in session.items() if i.kind == "tool_dispatch" and i.payload["name"] == "write"]
         backup = root / (".praxis-write-old-" + dispatch.item_id)
         staged = root / (".praxis-write-" + dispatch.item_id)
         assert backup.read_bytes() == b"original"
@@ -318,7 +320,7 @@ def test_unread_overwrite_refused_then_succeeds_after_read(tmp_path: Path) -> No
         result = asyncio.run(session.submit("edit"))
         assert result.status == "completed"
         refused, read, applied = [i.payload for i in session.items() if i.kind == "tool_result"]
-        assert refused["status"] == "error" and refused["error_code"] == "baseline_required"
+        assert refused["status"] == "error" and refused["error"]["code"] == "baseline_required"
         assert "initial" in str(read) and applied["status"] == "ok"
         assert target.read_bytes() == b"approved"
     finally:

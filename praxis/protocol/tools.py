@@ -1,10 +1,8 @@
-"""工具通过 json_schema_input 校验输入，执行后直接返回 ToolResult。
-"""
+"""Tool declarations, schema validation, resolved effects and execution receipts."""
 
 from __future__ import annotations
 
 import hashlib
-import json
 import math
 import re
 from collections.abc import Awaitable, Callable, Iterable, Mapping
@@ -12,7 +10,6 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from ipaddress import ip_address
 from numbers import Real
-from typing import Literal
 
 from jsonschema import exceptions as jsonschema_exceptions  # type: ignore[import-untyped]
 from jsonschema.protocols import (  # type: ignore[import-untyped]
@@ -23,7 +20,9 @@ from referencing import Registry
 from referencing.exceptions import Unresolvable
 
 from praxis.protocol.items import Item
-from praxis.protocol.json import JsonValue, freeze_json, thaw_json
+from praxis.protocol.json import JsonValue, canonical_json, freeze_json, require_utf8, thaw_json
+from praxis.protocol.messages import Missing, ToolCall, ToolError
+from praxis.protocol.messages import ToolResult as PublicResult
 from praxis.protocol.permission import Decision, PermissionContext
 from praxis.protocol.sandbox import ToolExecContext
 
@@ -55,6 +54,7 @@ def _require_non_empty_string(value: object, *, field_name: str) -> None:
         raise TypeError(f"{field_name} must be a string")
     if not value:
         raise ValueError(f"{field_name} must not be empty")
+    require_utf8(value)
 
 
 def _require_exact_bool(value: object, *, field_name: str) -> None:
@@ -86,25 +86,6 @@ def _canonical_mapping(value: Mapping[str, object], *, subject: str) -> Mapping[
     return canonical
 
 
-def _validate_error_fields(
-    *,
-    is_error: object,
-    error_code: object,
-    error_message: object,
-    retryable: object,
-) -> None:
-    _require_exact_bool(is_error, field_name="is_error")
-    _require_exact_bool(retryable, field_name="retryable")
-    if error_code is not None:
-        _require_non_empty_string(error_code, field_name="error_code")
-    if error_message is not None and not isinstance(error_message, str):
-        raise TypeError("error_message must be a string when provided")
-    if is_error and error_code is None:
-        raise ValueError("error_code is required when is_error=True")
-    if not is_error and (error_code is not None or error_message is not None or retryable):
-        raise ValueError("error fields require is_error=True")
-
-
 class ToolEffect(StrEnum):
     READ_WORKSPACE = "read_workspace"
     WRITE_WORKSPACE = "write_workspace"
@@ -130,7 +111,7 @@ class CancellationMode(StrEnum):
 
 
 class ToolSource(StrEnum):
-    """工具来源分类的唯一事实(§5.10:禁止用 revision/名字字符串前缀反推来源)。"""
+    """Declared tool origin. A name or revision cannot establish provenance."""
 
     BUILTIN = "builtin"
     MCP = "mcp"
@@ -150,16 +131,6 @@ class ResultStatus(StrEnum):
     PAUSED = "paused"
     TIMEOUT = "timeout"
     CANCELLED = "cancelled"
-
-
-_ERROR_IMPLYING_STATUSES = frozenset(
-    {
-        ResultStatus.ERROR,
-        ResultStatus.DENIED,
-        ResultStatus.TIMEOUT,
-        ResultStatus.CANCELLED,
-    }
-)
 
 
 @dataclass(frozen=True, slots=True)
@@ -200,7 +171,7 @@ def normalize_process_network_domain(value: str) -> str:
 
 @dataclass(frozen=True, slots=True)
 class ResolvedUse:
-    """一次调用实际触达的副作用与目标(权限判定的输入,移植旧 ResolvedToolUse)。"""
+    """Concrete effects and targets used for authorization and sandboxing."""
 
     effects: frozenset[ToolEffect]
     targets: tuple[ToolTarget, ...]
@@ -236,6 +207,7 @@ class ToolDefinition:
     name: str
     description: str
     input_schema: Mapping[str, JsonValue]
+    input_examples: tuple[Mapping[str, JsonValue], ...] = ()
 
     def __post_init__(self) -> None:
         _require_non_empty_string(self.name, field_name="tool name")
@@ -245,120 +217,97 @@ class ToolDefinition:
             "input_schema",
             _freeze_mapping(self.input_schema, path="input_schema"),
         )
-
-
-@dataclass(frozen=True, slots=True)
-class ToolCall:
-    """一次工具调用请求;旧 origin/argument_error 随 fencing 一并删除。
-
-    ``window_seq``(Task 14,尾部默认零破坏)= 声明该调用的 model_response item
-    的 seq(模型路径,审批的声明窗口绑定键);None = CLI/工具直调域,天然无
-    "跨窗继承"面。
-    """
-
-    tool_call_id: str
-    tool_name: str
-    arguments: Mapping[str, JsonValue]
-    window_seq: int | None = None
-    retry_of: Item | None = None
-    request_basis: Mapping[str, JsonValue] | None = None
-
-    def __post_init__(self) -> None:
-        _require_non_empty_string(self.tool_call_id, field_name="tool_call_id")
-        _require_non_empty_string(self.tool_name, field_name="tool_name")
-        if self.window_seq is not None and (
-            isinstance(self.window_seq, bool) or not isinstance(self.window_seq, int) or self.window_seq < 0
-        ):
-            raise TypeError("window_seq must be a non-negative int or None")
-        object.__setattr__(
-            self,
-            "arguments",
-            _freeze_mapping(self.arguments, path="arguments"),
+        examples = tuple(
+            _freeze_mapping(example, path=f"input_examples[{i}]") for i, example in enumerate(self.input_examples)
         )
+        for example in examples:
+            json_schema_input(self.input_schema)(example)
+        object.__setattr__(self, "input_examples", examples)
 
-
-@dataclass(frozen=True, slots=True)
-class ToolContentBlock:
-    """One model-visible block with an immutable JSON-compatible payload."""
-
-    type: Literal["text", "image", "resource"]
-    data: Mapping[str, JsonValue]
-
-    def __post_init__(self) -> None:
-        if self.type not in {"text", "image", "resource"}:
-            raise ValueError("tool content block type must be text, image, or resource")
-        object.__setattr__(
-            self,
-            "data",
-            _freeze_mapping(self.data, path="content block data"),
+    def to_dict(self) -> dict[str, object]:
+        fields: dict[str, object] = dict(
+            name=self.name, description=self.description, input_schema=thaw_json(self.input_schema)
         )
-
-
-def _freeze_content(content: Iterable[ToolContentBlock]) -> tuple[ToolContentBlock, ...]:
-    blocks = tuple(content)
-    if any(not isinstance(block, ToolContentBlock) for block in blocks):
-        raise TypeError("content must contain ToolContentBlock values")
-    return blocks
-
-
-@dataclass(frozen=True, slots=True)
-class ToolResult:
-    """工具结果:模型可见内容与运行时元数据分离;run 直接返回本类型。"""
-
-    tool_call_id: str
-    tool_name: str
-    content: tuple[ToolContentBlock, ...] = ()
-    status: ResultStatus = ResultStatus.OK
-    is_error: bool = False
-    error_code: str | None = None
-    error_message: str | None = None
-    retryable: bool = False
-    truncated: bool = False
-    metadata: Mapping[str, JsonValue] = field(default_factory=dict)
-
-    def __post_init__(self) -> None:
-        _require_non_empty_string(self.tool_call_id, field_name="tool_call_id")
-        _require_non_empty_string(self.tool_name, field_name="tool_name")
-        if not isinstance(self.status, ResultStatus):
-            raise TypeError("status must be a ResultStatus")
-        _validate_error_fields(
-            is_error=self.is_error,
-            error_code=self.error_code,
-            error_message=self.error_message,
-            retryable=self.retryable,
-        )
-        _require_exact_bool(self.truncated, field_name="truncated")
-        if self.status in _ERROR_IMPLYING_STATUSES and not self.is_error:
-            raise ValueError(f"status={self.status.value} requires is_error=True")
-        if self.status is ResultStatus.OK and self.is_error:
-            raise ValueError("status=ok requires is_error=False")
-        object.__setattr__(self, "content", _freeze_content(self.content))
-        object.__setattr__(
-            self,
-            "metadata",
-            _freeze_mapping(self.metadata, path="metadata"),
-        )
+        if self.input_examples:
+            fields["input_examples"] = thaw_json(self.input_examples)
+        return fields
 
     @property
-    def text(self) -> str:
-        """拼接所有 text 块的 ``data["text"]``(非字符串值跳过)。"""
-        parts: list[str] = []
-        for block in self.content:
-            if block.type == "text":
-                value = block.data.get("text")
-                if isinstance(value, str):
-                    parts.append(value)
-        return "\n".join(parts)
+    def model_description(self) -> str:
+        """Project examples into ordinary function descriptions on compatible adapters."""
+        if not self.input_examples:
+            return self.description
+        return self.description + "\nExample inputs:\n" + "\n".join(map(canonical_json, self.input_examples))
+
+
+@dataclass(frozen=True, slots=True)
+class BoundCall(ToolCall):
+    """A host-bound declaration, including its precise origin for resume and approval."""
+
+    declaration_seq: int
+    retry_of: Item | None = None
+    request: Mapping[str, JsonValue] | None = None
+
+    def __post_init__(self) -> None:
+        ToolCall.__post_init__(self)
+        if type(self.declaration_seq) is not int or self.declaration_seq < 1:
+            raise ValueError("declaration_seq must be a positive integer")
+        if self.request is not None:
+            object.__setattr__(self, "request", _freeze_mapping(self.request, path="request"))
+
+
+@dataclass(frozen=True, slots=True)
+class ExecutionError(ToolError):
+    """A host execution failure with a more specific settlement than error."""
+
+    status: ResultStatus
+
+    def __post_init__(self) -> None:
+        ToolError.__post_init__(self)
+        if self.status not in (
+            ResultStatus.ERROR,
+            ResultStatus.OUTCOME_UNKNOWN,
+            ResultStatus.CANCELLED,
+            ResultStatus.TIMEOUT,
+        ):
+            raise ValueError("invalid execution failure")
+
+
+@dataclass(frozen=True, slots=True)
+class ToolReturn:
+    """Unbound runner value. Only the host can create a dispatch or bind an ID."""
+
+    output: JsonValue | Missing = Missing.OUTPUT
+    error: ToolError | None = None
+    evidence: Mapping[str, JsonValue] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        if self.error is not None and not isinstance(self.error, ToolError):
+            raise TypeError("expected ToolError")
+        if isinstance(self.output, Missing):
+            if self.error is None:
+                raise ValueError("tool return needs output or error")
+        elif self.status == ResultStatus.OUTCOME_UNKNOWN:
+            raise ValueError("an unknown outcome cannot have output")
+        else:
+            object.__setattr__(self, "output", freeze_json(self.output, path="output"))
+        object.__setattr__(self, "evidence", _freeze_mapping(self.evidence, path="evidence"))
+
+    @property
+    def status(self) -> ResultStatus:
+        if isinstance(self.error, ExecutionError):
+            return self.error.status
+        return ResultStatus.ERROR if self.error else ResultStatus.OK
+
+    def public(self, call_id: str) -> PublicResult:
+        error = ToolError(self.error.code, self.error.message) if self.error else None
+        return PublicResult(call_id, self.output, error)
 
 
 type ValidateInput = Callable[[Mapping[str, JsonValue]], Mapping[str, JsonValue]]
-# 阶段 2 Task 1:双参签名——执行环境(沙箱等)经 ToolExecContext 传入(D3)。
-type ToolRunner = Callable[
-    [Mapping[str, JsonValue], ToolExecContext], ToolResult | Awaitable[ToolResult]
-]
+type ToolRunner = Callable[[Mapping[str, JsonValue], ToolExecContext], ToolReturn | Awaitable[ToolReturn]]
 type ResolveUse = Callable[[Mapping[str, JsonValue]], ResolvedUse]
-# 工具自带的权限回调:返回 Decision 即表态,None=passthrough 交还判定管线
-# (decide 的步骤表在 Task 4/5 消费此字段;本任务只落形状)。
+# Tool callbacks can only restrict an operation. None leaves the policy decision unchanged.
 type CheckPermission = Callable[[ResolvedUse, PermissionContext], Decision | None]
 
 
@@ -394,10 +343,22 @@ def _tool_error_from_jsonschema_validation(
     error: jsonschema_exceptions.ValidationError,
 ) -> ToolValidationError:
     validator = error.validator if isinstance(error.validator, str) else "validation"
-    return ToolValidationError(
-        path=_jsonschema_error_path(error),
-        message=f"{validator}: validation failed",
-    )
+    # Report the constraint, never the rejected value or the full validator
+    # message (which may contain credentials from the request).
+    expected = error.validator_value
+    if validator == "required":
+        message = "required field is missing"
+    elif validator == "additionalProperties":
+        message = "unexpected field, use only the published properties"
+    elif validator == "type" and isinstance(expected, str):
+        message = f"expected {expected}"
+    elif validator in {"minimum", "maximum", "minLength", "maxLength", "minItems", "maxItems"}:
+        message = f"{validator} is {expected}"
+    elif validator == "enum":
+        message = "choose one of the published enum values"
+    else:
+        message = f"{validator}: validation failed"
+    return ToolValidationError(path=_jsonschema_error_path(error), message=message)
 
 
 def _tool_error_from_jsonschema_schema(
@@ -449,9 +410,16 @@ def _validate_with_json_schema(
 
 
 def json_schema_input(
-    schema: Mapping[str, JsonValue], *, normalize_integers: bool = False,
+    schema: Mapping[str, JsonValue],
+    *,
+    normalize_integers: bool = True,
 ) -> ValidateInput:
-    """Build an input validator directly from a complete JSON Schema document."""
+    """Compile once and normalize declared top-level integer fields after validation.
+
+    JSON Schema accepts integral floats. Local tools need Python integers for
+    indexing and a stable approval digest. Remote tools can preserve the
+    original representation. Number fields and unknown properties stay intact.
+    """
 
     validator = _json_schema_validator(schema)
     properties = schema.get("properties")
@@ -476,13 +444,13 @@ def json_schema_input(
 
 def args_digest(arguments: Mapping[str, JsonValue]) -> str:
     """参数规范化摘要:键序无关,供审计与幂等判断使用。"""
-    payload = json.dumps(thaw_json(arguments), sort_keys=True, separators=(",", ":"))
+    payload = canonical_json(arguments)
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
 @dataclass(frozen=True, slots=True)
 class Tool:
-    """工具契约:定义 + 校验 + 运行 + 副作用声明 + 执行策略 + 可选权限回调(瘦身移植)。"""
+    """A model-facing definition, executable behavior and host-side permission and scheduling constraints."""
 
     definition: ToolDefinition
     validate_input: ValidateInput
@@ -504,12 +472,39 @@ class Tool:
     discovery_group: str | None = None
     search_hint: str = ""
     active: Callable[[], bool] | None = None
-    recover_result: Callable[[str], ToolResult | None] | None = None
+    recover_result: Callable[[str], ToolReturn | None] | None = None
     # Observe a conditional mutation under the workspace lease, without changing files.
     prepare_write: Callable[[Mapping[str, JsonValue], ResolvedUse, int], Mapping[str, JsonValue] | None] | None = None
     restore_write: Callable[[Mapping[str, JsonValue], Mapping[str, JsonValue], int], None] | None = None
 
+    # Normally direct. Only fall back to this group when the measured request cannot fit.
+    overflow_group: str | None = None
+    implementation: str = "1"
+    program_versions: Mapping[str, str] | None = None
+    config_snapshot: Mapping[str, JsonValue] | None = None
+
     def __post_init__(self) -> None:
+        _require_non_empty_string(self.implementation, field_name="implementation")
+        if self.config_snapshot is not None:
+            frozen = _freeze_mapping(self.config_snapshot, path="config_snapshot")
+            if hashlib.sha256(canonical_json(frozen).encode()).hexdigest() != self.approval_binding:
+                raise ValueError("config snapshot does not match its digest")
+            object.__setattr__(self, "config_snapshot", frozen)
+        if self.program_versions is not None:
+            if (
+                not self.program_versions
+                or self.source != ToolSource.BUILTIN
+                or self.config_snapshot
+                != {"network": False, "workspace": "none", "tool_versions": self.program_versions}
+                or self.static_effects != {ToolEffect.EXECUTE_PROCESS}
+                or not all(
+                    isinstance(v, str) and re.fullmatch(r"[0-9a-f]{64}", v) for v in self.program_versions.values()
+                )
+            ):
+                raise ValueError("invalid program grants")
+            object.__setattr__(
+                self, "program_versions", _freeze_mapping(self.program_versions, path="program_versions")
+            )
         if not isinstance(self.definition, ToolDefinition):
             raise TypeError("definition must be a ToolDefinition")
         for name in ("validate_input", "run", "resolve_use"):
@@ -517,6 +512,10 @@ class Tool:
                 raise TypeError(f"{name} must be callable")
         if self.discovery_group is not None:
             _require_non_empty_string(self.discovery_group, field_name="discovery_group")
+        if self.overflow_group is not None:
+            _require_non_empty_string(self.overflow_group, field_name="overflow_group")
+            if self.discovery_group is not None or self.source == ToolSource.MCP:
+                raise ValueError("only direct built-ins can have an overflow group")
         if not isinstance(self.search_hint, str):
             raise TypeError("search_hint must be a string")
         if self.active is not None and not callable(self.active):

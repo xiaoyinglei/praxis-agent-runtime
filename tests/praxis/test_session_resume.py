@@ -22,6 +22,7 @@ from praxis.core.events import EventBus
 from praxis.core.locks import thread_execution_lock
 from praxis.core.recovery import sweep
 from praxis.core.statemachine import TurnStatus
+from praxis.core.tool_discovery import tool_revision
 from praxis.interfaces.sdk import (
     ConversationBusy,
     Limits,
@@ -30,7 +31,8 @@ from praxis.interfaces.sdk import (
     open_session,
 )
 from praxis.protocol.items import ItemKind
-from praxis.protocol.models import ModelResponse, ModelToolCall, Usage
+from praxis.protocol.messages import ToolCall
+from praxis.protocol.models import ModelResponse, Usage
 from praxis.protocol.permission import Decision
 from praxis.protocol.policy import PathRule, PermissionPolicy, ToolRule
 from praxis.protocol.tools import args_digest
@@ -49,7 +51,7 @@ _OUTCOME_UNKNOWN_TEXT = "[outcome unknown: process died during execution]"
 def _resp(content: str, calls: tuple[tuple[str, str, dict[str, Any]], ...] = ()) -> ModelResponse:
     return ModelResponse(
         content=content,
-        tool_calls=tuple(ModelToolCall(call_id=c, name=n, arguments=a) for c, n, a in calls),
+        tool_calls=tuple(ToolCall(call_id=c, name=n, input=a) for c, n, a in calls),
         usage=Usage(input_tokens=3, output_tokens=5),
         finish_reason="tool_calls" if calls else "stop",
     )
@@ -60,7 +62,7 @@ def _model_response_entry(content: str, calls: tuple[tuple[str, str, dict[str, A
         kind=ItemKind.MODEL_RESPONSE,
         payload={
             "content": content,
-            "tool_calls": tuple({"call_id": c, "name": n, "arguments": a} for c, n, a in calls),
+            "tool_calls": tuple({"type": "tool_call", "call_id": c, "name": n, "input": a} for c, n, a in calls),
             "usage": _EMPTY_USAGE,
             "finish_reason": "tool_calls" if calls else "stop",
         },
@@ -69,14 +71,14 @@ def _model_response_entry(content: str, calls: tuple[tuple[str, str, dict[str, A
 
 def _tool_call_entry(call_id: str, name: str, args: dict[str, Any]) -> ItemEntry:
     return ItemEntry(
-        kind=ItemKind.TOOL_CALL,
+        kind=ItemKind.TOOL_DISPATCH,
         payload={
             "call_id": call_id,
-            "tool_name": name,
-            "arguments": args,
+            "name": name,
+            "input": args,
             "effects": (),
             "targets": (),
-            "args_digest": args_digest(args),
+            "input_hash": args_digest(args),
             "idempotent": name != "bash",
         },
     )
@@ -106,14 +108,48 @@ def _with_other_store(workspace: Path, fn: Callable[[Store], Any]) -> Any:
         other.close()
 
 
-def _dead_turn(workspace: Path, thread_id: str, entries: Sequence[ItemEntry]) -> str:
+def _dead_turn(workspace: Path, session: Any, entries: Sequence[ItemEntry]) -> str:
     """构造崩溃遗留 turn:running + 已落 item → sweep 标 interrupted。"""
 
     def _make(other: Store) -> str:
+        thread_id = session.thread_id
         turn_id = f"dead-{uuid4().hex}"
         create_turn(other, turn_id=turn_id, thread_id=thread_id, binding={})
-        if entries:
-            other.append_items(thread_id, turn_id, list(entries))
+        declaration = 0
+        approvals: dict[str, int] = {}
+        dispatched: dict[str, str] = {}
+        for entry in entries:
+            payload = dict(entry.payload)
+            cid = payload.get("call_id")
+            if entry.kind == ItemKind.MODEL_RESPONSE:
+                names = {call["name"] for call in payload["tool_calls"]}
+                payload["request"] = {
+                    "through_seq": len(other.read_items(thread_id)),
+                    "tool_versions": {name: tool_revision(session.tools[name]) for name in names},
+                    "instruction_versions": {},
+                }
+            else:
+                payload["declaration_seq"] = declaration
+                if entry.kind == ItemKind.TOOL_DISPATCH:
+                    payload["permission"] = {"decision": "allow", "reason": "test", "policy_version": "0" * 64}
+                elif entry.kind == ItemKind.TOOL_RESULT:
+                    payload["dispatch_id"] = dispatched[cid]
+                    if payload["status"] == "ok":
+                        payload["output"] = "confirmed"
+                    else:
+                        payload["error"] = {"code": payload["status"], "message": _OUTCOME_UNKNOWN_TEXT}
+                elif entry.kind == ItemKind.APPROVAL_DECISION:
+                    payload["request_seq"] = approvals[cid]
+                    payload["source"] = "user"
+                elif entry.kind == ItemKind.APPROVAL_REQUEST:
+                    payload["permission"] = {"decision": "ask", "reason": "test", "policy_version": "0" * 64}
+            (item,) = other.append_items(thread_id, turn_id, [ItemEntry(entry.kind, payload)])
+            if entry.kind == ItemKind.MODEL_RESPONSE:
+                declaration = item.seq
+            elif entry.kind == ItemKind.TOOL_DISPATCH:
+                dispatched[cid] = item.item_id
+            elif entry.kind == ItemKind.APPROVAL_REQUEST:
+                approvals[cid] = item.seq
         assert turn_id in sweep(other, EventBus(), workspace)
         return turn_id
 
@@ -142,6 +178,7 @@ def test_submit_completes_and_result_reconstructs(workspace: Path, open_ws: Call
     assert turn.status == "completed" and turn.thread_id == session.thread_id
     # T15(Q8):默认 root limits 折入 web 维默认(32/64);adapter spec id 进 binding。
     assert turn.binding == {
+        "tool_protocol": 2,
         "model": "scripted",
         "enable_subagents": True,
         "subagent_limits": {"max_concurrent": 4, "max_depth": 2, "max_total": 16},
@@ -194,7 +231,7 @@ def test_submit_busy_raises_conversation_busy(workspace: Path, open_ws: Callable
 
 def test_resume_interrupted_requires_confirm(workspace: Path, open_ws: Callable[..., Any]) -> None:
     session = open_ws(ScriptedAdapter([_resp("done after confirm")]))
-    turn_id = _dead_turn(workspace, session.thread_id, [])
+    turn_id = _dead_turn(workspace, session, [])
 
     with pytest.raises(ResumeNotConfirmed):
         asyncio.run(session.resume(turn_id))
@@ -205,22 +242,25 @@ def test_resume_interrupted_requires_confirm(workspace: Path, open_ws: Callable[
 
 
 # ---------------------------------------------------------------------------
-def test_resume_unstarted_call_runs_under_current_policy(workspace: Path, open_ws: Callable[..., Any]) -> None:
+def test_resume_unstarted_call_requires_new_request_under_current_policy(
+    workspace: Path, open_ws: Callable[..., Any]
+) -> None:
     policy = PermissionPolicy(tools=(ToolRule(pattern="write", decision="ask"),))
-    session = open_ws(ScriptedAdapter([_resp("recovered")]), policy=policy)
     call = ("c1", "write", {"path": "after.txt", "content": "resumed"})
-    turn_id = _dead_turn(workspace, session.thread_id, [_model_response_entry("", (call,))])
+    session = open_ws(ScriptedAdapter([_resp("", (call,)), _resp("recovered")]), policy=policy)
+    turn_id = _dead_turn(workspace, session, [_model_response_entry("", (call,))])
 
     waiting = asyncio.run(session.resume(turn_id, confirm=True))
     assert waiting.status is TurnStatus.PAUSED
     assert [request.call_id for request in waiting.pending_approvals] == ["c1"]
     assert not (workspace / "after.txt").exists()
-    assert not any(i.kind == ItemKind.TOOL_RESULT for i in session.items())
+    (skipped,) = [i for i in session.items() if i.kind == ItemKind.TOOL_RESULT]
+    assert skipped.payload["status"] == "not_executed" and "dispatch_id" not in skipped.payload
 
     done = asyncio.run(session.resume(turn_id, approval={"c1": "allow"}))
     assert done.status is TurnStatus.COMPLETED and done.output == "recovered"
     assert (workspace / "after.txt").read_text() == "resumed"
-    assert [i.payload["status"] for i in session.items() if i.kind == ItemKind.TOOL_RESULT] == ["ok"]
+    assert [i.payload["status"] for i in session.items() if i.kind == ItemKind.TOOL_RESULT] == ["not_executed", "ok"]
 
 
 def test_resume_non_idempotent_unknown_pauses_then_reconcile(
@@ -228,9 +268,7 @@ def test_resume_non_idempotent_unknown_pauses_then_reconcile(
 ) -> None:
     session = open_ws(ScriptedAdapter([_resp("reconciled and done")]))
     call = ("c1", "bash", {"command": "touch marker.txt"})
-    turn_id = _dead_turn(
-        workspace, session.thread_id, [_model_response_entry("running bash", (call,)), _tool_call_entry(*call)]
-    )
+    turn_id = _dead_turn(workspace, session, [_model_response_entry("running bash", (call,)), _tool_call_entry(*call)])
 
     paused = asyncio.run(session.resume(turn_id, confirm=True))
     assert paused.status is TurnStatus.PAUSED
@@ -244,7 +282,7 @@ def test_resume_non_idempotent_unknown_pauses_then_reconcile(
 
     unknown_payload = _with_other_store(workspace, _first_result)
     assert unknown_payload["status"] == "outcome_unknown"
-    assert unknown_payload["content"][0]["data"]["text"] == _OUTCOME_UNKNOWN_TEXT
+    assert unknown_payload["error"]["message"] == _OUTCOME_UNKNOWN_TEXT
 
     done = asyncio.run(session.resume(turn_id, reconcile={"c1": "failed"}))
     assert done.status is TurnStatus.COMPLETED and done.output == "reconciled and done"
@@ -258,8 +296,8 @@ def test_resume_non_idempotent_unknown_pauses_then_reconcile(
     results, completed_turns = _with_other_store(workspace, _check)
     assert len(results) == 2  # outcome_unknown 留在日志(审计),reconcile 是第二条
     assert results[1]["status"] == "error"
-    assert results[1]["content"][0]["data"]["text"] == "reconciled by user: failed"  # type: ignore[index]
-    assert results[1]["metadata"] == {"reconciled": True}
+    assert results[1]["error"]["message"] == "reconciled by user: failed"  # type: ignore[index]
+    assert results[1]["evidence"] == {"reconciled": True}
     assert any(t.turn_id == turn_id for t in completed_turns)
     assert not (workspace / "marker.txt").exists()  # reconcile 绝不重跑 bash
     rebuilt = session.result(turn_id)
@@ -270,9 +308,7 @@ def test_resume_reconcile_with_ok_outcome(workspace: Path, open_ws: Callable[...
     """reconcile ok → tool_result status=ok;投影只有 ok(R10)由 test_context 钉死。"""
     session = open_ws(ScriptedAdapter([_resp("ok path done")]))
     call = ("c9", "bash", {"command": "true"})
-    turn_id = _dead_turn(
-        workspace, session.thread_id, [_model_response_entry("running bash", (call,)), _tool_call_entry(*call)]
-    )
+    turn_id = _dead_turn(workspace, session, [_model_response_entry("running bash", (call,)), _tool_call_entry(*call)])
     asyncio.run(session.resume(turn_id, confirm=True))  # → PAUSED/outcome_unknown
     done = asyncio.run(session.resume(turn_id, reconcile={"c9": "ok"}))
     assert done.status is TurnStatus.COMPLETED
@@ -282,8 +318,8 @@ def test_resume_reconcile_with_ok_outcome(workspace: Path, open_ws: Callable[...
 
     results = _with_other_store(workspace, _check)
     assert results[-1]["status"] == "ok"
-    assert results[-1]["metadata"] == {"reconciled": True}
-    assert results[-1]["is_error"] is False
+    assert results[-1]["evidence"] == {"reconciled": True}
+    assert "error" not in results[-1] and "output" in results[-1]
 
 
 @pytest.mark.parametrize("preexisting_unknown", [False, True])
@@ -297,14 +333,24 @@ def test_reconcile_reused_call_id_preserves_other_window(
     late = ("same", "read", {"path": "a.txt"})
     entries = [_model_response_entry("first", (early,)), _tool_call_entry(*early)]
     if preexisting_unknown:
-        entries.append(ItemEntry(ItemKind.TOOL_RESULT, {
-            "call_id": "same", "tool_name": "bash", "status": "outcome_unknown",
-        }))
-    entries.extend([
-        _model_response_entry("later", (late,)), _tool_call_entry(*late),
-        ItemEntry(ItemKind.TOOL_RESULT, {"call_id": "same", "tool_name": "read", "status": "ok"}),
-    ])
-    turn_id = _dead_turn(workspace, session.thread_id, entries)
+        entries.append(
+            ItemEntry(
+                ItemKind.TOOL_RESULT,
+                {
+                    "call_id": "same",
+                    "name": "bash",
+                    "status": "outcome_unknown",
+                },
+            )
+        )
+    entries.extend(
+        [
+            _model_response_entry("later", (late,)),
+            _tool_call_entry(*late),
+            ItemEntry(ItemKind.TOOL_RESULT, {"call_id": "same", "name": "read", "status": "ok"}),
+        ]
+    )
+    turn_id = _dead_turn(workspace, session, entries)
     if preexisting_unknown:
         assert session.result(turn_id).unknown_calls == ("same",)
         done = asyncio.run(session.resume(turn_id, confirm=True, reconcile={"same": "failed"}))
@@ -314,14 +360,15 @@ def test_reconcile_reused_call_id_preserves_other_window(
         done = asyncio.run(session.resume(turn_id, reconcile={"same": "failed"}))
     assert done.status is TurnStatus.COMPLETED
     items = session.store.read_turn_items(turn_id)
-    paired, _ = pair_tool_results(items)
+    paired = pair_tool_results(items)
     results = [items[position] for _, position in paired.values()]
-    assert {(item.payload["tool_name"], item.payload["status"]) for item in results} == {
-        ("bash", "error"), ("read", "ok"),
+    assert {(item.payload["name"], item.payload["status"]) for item in results} == {
+        ("bash", "error"),
+        ("read", "ok"),
     }
-    reconciled = next(item for item in results if item.payload["tool_name"] == "bash")
+    reconciled = next(item for item in results if item.payload["name"] == "bash")
     first = next(item for item in items if item.kind == ItemKind.MODEL_RESPONSE)
-    assert reconciled.payload["window_seq"] == first.seq
+    assert reconciled.payload["declaration_seq"] == first.seq
 
 
 def test_reconcile_rejects_two_unknown_windows_with_same_id(
@@ -329,10 +376,16 @@ def test_reconcile_rejects_two_unknown_windows_with_same_id(
 ) -> None:
     session = open_ws(ScriptedAdapter([]))
     call = ("same", "bash", {"command": "true"})
-    turn_id = _dead_turn(workspace, session.thread_id, [
-        _model_response_entry("first", (call,)), _tool_call_entry(*call),
-        _model_response_entry("later", (call,)), _tool_call_entry(*call),
-    ])
+    turn_id = _dead_turn(
+        workspace,
+        session,
+        [
+            _model_response_entry("first", (call,)),
+            _tool_call_entry(*call),
+            _model_response_entry("later", (call,)),
+            _tool_call_entry(*call),
+        ],
+    )
     paused = asyncio.run(session.resume(turn_id, confirm=True))
     assert paused.status is TurnStatus.PAUSED
     before = session.store.read_turn_items(turn_id)
@@ -344,10 +397,16 @@ def test_reconcile_rejects_two_unknown_windows_with_same_id(
 def test_resolution_tokens_disambiguate_windows_and_reject_stale_batch(workspace: Path, open_ws) -> None:
     session = open_ws(ScriptedAdapter([_resp("resolved")]))
     call = ("same", "bash", {"command": "true"})
-    turn_id = _dead_turn(workspace, session.thread_id, [
-        _model_response_entry("first", (call,)), _tool_call_entry(*call),
-        _model_response_entry("later", (call,)), _tool_call_entry(*call),
-    ])
+    turn_id = _dead_turn(
+        workspace,
+        session,
+        [
+            _model_response_entry("first", (call,)),
+            _tool_call_entry(*call),
+            _model_response_entry("later", (call,)),
+            _tool_call_entry(*call),
+        ],
+    )
     paused = asyncio.run(session.resume(turn_id, confirm=True))
     first, second = paused.pending_resolutions
     assert first.resolution_id != second.resolution_id
@@ -380,24 +439,24 @@ def test_resume_approved_started_non_idempotent_marks_unknown_not_replay(
     digest = args_digest(args)
     turn_id = _dead_turn(
         workspace,
-        session.thread_id,
+        session,
         [
             _model_response_entry("running bash", (call,)),
             ItemEntry(
                 kind=ItemKind.APPROVAL_REQUEST,
                 payload={
                     "call_id": "c1",
-                    "tool_name": "bash",
-                    "arguments": args,
+                    "name": "bash",
+                    "input": args,
                     "effects": ("execute_process",),
                     "targets": (),
-                    "args_digest": digest,
+                    "input_hash": digest,
                     "policy_revision": "0" * 64,
                 },
             ),
             ItemEntry(
                 kind=ItemKind.APPROVAL_DECISION,
-                payload={"call_id": "c1", "verdict": "allow", "args_digest": digest, "destination": "once"},
+                payload={"call_id": "c1", "decision": "allow", "input_hash": digest, "destination": "once"},
             ),
             _tool_call_entry(*call),  # 崩溃点在 dispatch 之后:tool_call 已落库、无 result
         ],
@@ -411,14 +470,14 @@ def test_resume_approved_started_non_idempotent_marks_unknown_not_replay(
 
     def _counts(other: Store) -> tuple[int, list[Any]]:
         items = other.read_turn_items(turn_id)
-        calls = sum(1 for i in items if i.kind == ItemKind.TOOL_CALL)
+        calls = sum(1 for i in items if i.kind == ItemKind.TOOL_DISPATCH)
         results = [i.payload for i in items if i.kind == ItemKind.TOOL_RESULT]
         return calls, results
 
     call_count, results = _with_other_store(workspace, _counts)
     assert call_count == 1  # 重放没有经管道二次 dispatch
     assert results[-1]["status"] == "outcome_unknown"
-    assert results[-1]["tool_name"] == "bash"
+    assert results[-1]["name"] == "bash"
 
     done = asyncio.run(session.resume(turn_id, reconcile={"c1": "ok"}))
     assert done.status is TurnStatus.COMPLETED and done.output == "reconciled after crash"
@@ -431,35 +490,25 @@ def test_resume_approved_started_non_idempotent_marks_unknown_not_replay(
 # ---------------------------------------------------------------------------
 
 
-def test_resume_idempotent_retries(workspace: Path, open_ws: Callable[..., Any]) -> None:
+def test_resume_does_not_replay_unconfirmed_idempotent_dispatch(workspace: Path, open_ws: Callable[..., Any]) -> None:
     (workspace / "note.txt").write_text("contents here", encoding="utf-8")
     session = open_ws(ScriptedAdapter([_resp("read done")]))
     call = ("c1", "read", {"path": "note.txt"})
-    turn_id = _dead_turn(
-        workspace, session.thread_id, [_model_response_entry("reading", (call,)), _tool_call_entry(*call)]
-    )
+    turn_id = _dead_turn(workspace, session, [_model_response_entry("reading", (call,)), _tool_call_entry(*call)])
 
-    result = asyncio.run(session.resume(turn_id, confirm=True))
-
-    assert result.status is TurnStatus.COMPLETED and result.output == "read done"
-
-    def _counts(other: Store) -> tuple[int, list[Any]]:
-        items = other.read_turn_items(turn_id)
-        return (
-            sum(1 for i in items if i.kind == ItemKind.TOOL_CALL),
-            [i.payload for i in items if i.kind == ItemKind.TOOL_RESULT],
-        )
-
-    call_count, results = _with_other_store(workspace, _counts)
-    assert call_count == 2  # 原 tool_call + 重放的 tool_call(经唯一管道)
-    assert len(results) == 1
-    assert results[0]["status"] == "ok"
-    assert "contents here" in results[0]["content"][0]["data"]["text"]  # type: ignore[index]
-
-
-# ---------------------------------------------------------------------------
-# brief 草图 6:steer 不取执行锁(§5.8)
-# ---------------------------------------------------------------------------
+    paused = asyncio.run(session.resume(turn_id, confirm=True))
+    assert paused.status == TurnStatus.PAUSED and paused.unknown_calls == ("c1",)
+    assert session.adapter.last_request is None
+    done = asyncio.run(session.resume(turn_id, reconcile={"c1": "failed"}))
+    assert done.status == TurnStatus.COMPLETED and done.output == "read done"
+    items = session.store.read_turn_items(turn_id)
+    (sent,) = [i for i in items if i.kind == ItemKind.TOOL_DISPATCH]
+    original, resolution = [i for i in items if i.kind == ItemKind.TOOL_RESULT]
+    assert original.payload["status"] == "outcome_unknown"
+    assert resolution.payload["status"] == "error"
+    assert resolution.payload["resolves_seq"] == original.seq
+    assert original.payload["dispatch_id"] == resolution.payload["dispatch_id"] == sent.item_id
+    assert "contents here" not in str(session.adapter.last_request)
 
 
 def test_steer_needs_no_lock(workspace: Path, open_ws: Callable[..., Any]) -> None:
@@ -504,14 +553,14 @@ def test_resume_approval_allow_executes_once_then_completes(
     def _check(other: Store) -> tuple[Any, int, int]:
         items = other.read_turn_items(paused.turn_id)
         decisions = [i.payload for i in items if i.kind == ItemKind.APPROVAL_DECISION]
-        calls = sum(1 for i in items if i.kind == ItemKind.TOOL_CALL)
+        calls = sum(1 for i in items if i.kind == ItemKind.TOOL_DISPATCH)
         results = sum(1 for i in items if i.kind == ItemKind.TOOL_RESULT)
         return decisions, calls, results
 
     decisions, call_count, result_count = _with_other_store(workspace, _check)
     assert len(decisions) == 1
-    assert decisions[0]["verdict"] == "allow"
-    assert decisions[0]["args_digest"] == args_digest(args)  # 摘要绑定进 decision item
+    assert decisions[0]["decision"] == "allow"
+    assert decisions[0]["input_hash"] == args_digest(args)  # 摘要绑定进 decision item
     assert decisions[0]["destination"] == "once"
     # R5(b):批准时刻的 policy revision 落 decision item(默认策略的 revision)
     assert decisions[0]["policy_revision"] == PermissionPolicy().revision
@@ -672,25 +721,25 @@ def test_stale_revision_reask_pending_visible_and_approvable(
     monkeypatch.setattr(permission, "decide", lambda *a: Decision.ask("test"))
     new_policy = PermissionPolicy(filesystem=(PathRule(path="extra", access="read"),))
     assert new_policy.revision != PermissionPolicy().revision
-    session = open_ws(ScriptedAdapter([_resp("all done")]), policy=new_policy)
     args = {"path": "f.txt", "content": "revision reask"}
     digest = args_digest(args)
     call = ("c1", "write", args)
     old_policy = PermissionPolicy()
+    session = open_ws(ScriptedAdapter([_resp("", (call,)), _resp("all done")]), policy=new_policy)
     turn_id = _dead_turn(
         workspace,
-        session.thread_id,
+        session,
         [
             _model_response_entry("write it", (call,)),
             ItemEntry(
                 kind=ItemKind.APPROVAL_REQUEST,
                 payload={
                     "call_id": "c1",
-                    "tool_name": "write",
-                    "arguments": args,
+                    "name": "write",
+                    "input": args,
                     "effects": ("write_workspace",),
                     "targets": (),
-                    "args_digest": digest,
+                    "input_hash": digest,
                     "policy_revision": old_policy.revision,
                 },
             ),
@@ -698,8 +747,8 @@ def test_stale_revision_reask_pending_visible_and_approvable(
                 kind=ItemKind.APPROVAL_DECISION,
                 payload={
                     "call_id": "c1",
-                    "verdict": "allow",
-                    "args_digest": digest,
+                    "decision": "allow",
+                    "input_hash": digest,
                     "destination": "once",
                     "policy_revision": old_policy.revision,
                 },
@@ -811,9 +860,7 @@ def test_resume_paused_bad_reconcile_raises_before_transition(
 ) -> None:
     session = open_ws(ScriptedAdapter([_resp("reconciled and done")]))
     call = ("c1", "bash", {"command": "true"})
-    turn_id = _dead_turn(
-        workspace, session.thread_id, [_model_response_entry("running bash", (call,)), _tool_call_entry(*call)]
-    )
+    turn_id = _dead_turn(workspace, session, [_model_response_entry("running bash", (call,)), _tool_call_entry(*call)])
     asyncio.run(session.resume(turn_id, confirm=True))  # → PAUSED/outcome_unknown
     assert session.status(turn_id).status == "paused"
 
@@ -839,9 +886,7 @@ def test_resume_interrupted_bad_reconcile_stays_interrupted(
     """INTERRUPTED 路径同理:校验失败绝不先转 RUNNING(否则 sweep 场景失真)。"""
     session = open_ws(ScriptedAdapter([_resp("never reached via bad input")]))
     call = ("c1", "bash", {"command": "true"})
-    turn_id = _dead_turn(
-        workspace, session.thread_id, [_model_response_entry("running bash", (call,)), _tool_call_entry(*call)]
-    )
+    turn_id = _dead_turn(workspace, session, [_model_response_entry("running bash", (call,)), _tool_call_entry(*call)])
     assert session.status(turn_id).status == "interrupted"
     before = _facts(workspace, turn_id)
 
@@ -901,7 +946,7 @@ def test_build_session_validates_thread_id(workspace: Path) -> None:
 def test_build_session_sweeps_dead_turn_on_open(workspace: Path) -> None:
     """打开即 sweep:同 thread 的 dead running turn → interrupted;confirm 后可续跑。"""
     first = open_session(workspace, ScriptedAdapter([]), thread_id="alpha")
-    turn_id = _dead_turn(workspace, "alpha", [_model_response_entry("was running", ())])
+    turn_id = _dead_turn(workspace, first, [_model_response_entry("was running", ())])
     first.close()
 
     second = open_session(workspace, ScriptedAdapter([_resp("swept and resumed")]), thread_id="alpha")
@@ -940,25 +985,39 @@ def test_resume_approval_keeps_remaining_declarations(workspace: Path, open_ws: 
     ]
 
 
-def test_unknown_write_preserves_and_allows_pending_read(workspace: Path, open_ws: Callable[..., Any]) -> None:
+def test_unknown_write_holds_new_requests_until_reconciled(workspace: Path, open_ws: Callable[..., Any]) -> None:
     (workspace / "evidence.txt").write_text("durable original evidence")
     policy = PermissionPolicy(tools=(ToolRule(pattern="write", decision="ask"),))
-    session = open_ws(ScriptedAdapter([_resp("done")]), policy=policy)
     unknown = ("uncertain", "bash", {"command": "touch should_not_run"})
     safe = ("safe", "read", {"path": "evidence.txt"})
     deferred = ("deferred", "write", {"path": "after.txt", "content": "later"})
-    turn_id = _dead_turn(workspace, session.thread_id, [
-        _model_response_entry("", (unknown, safe, deferred)), _tool_call_entry(*unknown),
-    ])
+    session = open_ws(ScriptedAdapter([_resp("", (safe, deferred)), _resp("done")]), policy=policy)
+    turn_id = _dead_turn(
+        workspace,
+        session,
+        [
+            _model_response_entry("", (unknown, safe, deferred)),
+            _tool_call_entry(*unknown),
+        ],
+    )
 
     paused = asyncio.run(session.resume(turn_id, confirm=True))
     assert paused.status is TurnStatus.PAUSED and paused.unknown_calls == ("uncertain",)
     results = [i.payload for i in session.items() if i.kind == ItemKind.TOOL_RESULT]
-    assert [(p["call_id"], p["status"]) for p in results] == [("uncertain", "outcome_unknown"), ("safe", "ok")]
+    assert {p["call_id"]: p["status"] for p in results} == {
+        "uncertain": "outcome_unknown",
+        "safe": "not_executed",
+        "deferred": "not_executed",
+    }
+    assert session.adapter.last_request is None
     assert not (workspace / "should_not_run").exists()
 
     approval = asyncio.run(session.resume(turn_id, reconcile={"uncertain": "ok"}))
     assert [pending.call_id for pending in approval.pending_approvals] == ["deferred"]
+    assert any(
+        i.kind == ItemKind.TOOL_RESULT and i.payload.get("call_id") == "safe" and i.payload["status"] == "ok"
+        for i in session.items()
+    )
     final = asyncio.run(session.resume(turn_id, approval={"deferred": "allow"}))
     assert final.status is TurnStatus.COMPLETED
     assert (workspace / "after.txt").read_text() == "later"

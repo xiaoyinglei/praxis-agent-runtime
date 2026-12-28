@@ -29,7 +29,7 @@ from praxis.core.memory import (
     run_update,
 )
 from praxis.core.statemachine import TurnStatus, transition
-from praxis.interfaces.sdk import ModelResponse, ModelToolCall, ScriptedAdapter, Usage, open_session
+from praxis.interfaces.sdk import ModelResponse, ScriptedAdapter, ToolCall, Usage, open_session
 from praxis.protocol.agents import ROOT_WORKSPACE_KEY
 from praxis.protocol.budget import UNLIMITED, Limits, allocation_payload
 from praxis.protocol.items import Item, ItemKind
@@ -38,6 +38,7 @@ from praxis.store.memory import cas_put_metadata, get_metadata, read_state_verif
 from praxis.store.turns import create_turn, get_turn, list_turns
 from tests.praxis.acceptance.test_background_host import HostCLI, _wait_for
 from tests.praxis.conftest import make_turn
+from tests.praxis.tool_facts import append_history
 
 
 def _response(text: str) -> ModelResponse:
@@ -449,22 +450,49 @@ def test_aged_interrupted_sibling_releases_completed_evidence_only(workspace: Pa
     session = open_session(workspace, scripted, tools=(), thread_id="notes")
     manager = SubagentManager(parent=session, store=session.store)
     interrupted = make_turn(session.store, "interrupted", "notes")
-    session.store.append_items("notes", interrupted.turn_id, [
-        ItemEntry(ItemKind.USER_MESSAGE, {"text": "Incomplete transcript sentinel"}),
-        *([ItemEntry(ItemKind.MODEL_RESPONSE, {"tool_calls": [{"call_id": "c", "name": "write"}]}),
-           ItemEntry(ItemKind.TOOL_CALL, {"call_id": "c", "tool_name": "write"}),
-           ItemEntry(ItemKind.TOOL_RESULT, {"call_id": "c", "tool_name": "write", "status": "outcome_unknown"})]
-          if tool_state != "none" else []),
-    ])
+    recorded = append_history(
+        session.store,
+        "notes",
+        interrupted.turn_id,
+        [
+            ItemEntry(ItemKind.USER_MESSAGE, {"text": "Incomplete transcript sentinel"}),
+            *(
+                [
+                    ItemEntry(
+                        ItemKind.MODEL_RESPONSE,
+                        {"tool_calls": [{"type": "tool_call", "call_id": "c", "name": "write", "input": {}}]},
+                    ),
+                    ItemEntry(ItemKind.TOOL_DISPATCH, {"call_id": "c", "name": "write"}),
+                    ItemEntry(ItemKind.TOOL_RESULT, {"call_id": "c", "name": "write", "status": "outcome_unknown"}),
+                ]
+                if tool_state != "none"
+                else []
+            ),
+        ],
+    )
 
     async def run() -> None:
         try:
             before = await run_update(session.store, manager, now=interrupted.updated_at + 1)
             assert before.status != "updated"
             if tool_state == "reconciled":
-                session.store.append_items("notes", interrupted.turn_id, [
-                    ItemEntry(ItemKind.TOOL_RESULT, {"call_id": "c", "tool_name": "write", "status": "ok"}),
-                ])
+                session.store.append_items(
+                    "notes",
+                    interrupted.turn_id,
+                    [
+                        ItemEntry(
+                            ItemKind.TOOL_RESULT,
+                            {
+                                "call_id": "c",
+                                "declaration_seq": recorded[1].seq,
+                                "dispatch_id": recorded[2].item_id,
+                                "resolves_seq": recorded[3].seq,
+                                "status": "ok",
+                                "output": None,
+                            },
+                        ),
+                    ],
+                )
             after = await run_update(session.store, manager, now=interrupted.updated_at + MEMORY_RETRY_SECONDS + 1)
             if tool_state == "unknown":
                 assert after.status != "updated"
@@ -644,9 +672,20 @@ def test_competing_source_write_blocks_stale_memory_before_dispatch(
         nonlocal injected
         if snapshot.path[0].turn_id == anchor and not injected:
             if len(_job(other)["turn_ids"]) == allowed_count:
-                other.append_items("notes", anchor, [ItemEntry(ItemKind.TOOL_RESULT, {
-                    "call_id": "rival", "tool_name": "write", "status": "outcome_unknown",
-                })])
+                other.append_items(
+                    "notes",
+                    anchor,
+                    [
+                        ItemEntry(
+                            ItemKind.TOOL_RESULT,
+                            {
+                                "call_id": "rival",
+                                "name": "write",
+                                "status": "outcome_unknown",
+                            },
+                        )
+                    ],
+                )
                 injected = True
         return commit_if_current(self, snapshot, write)
 
@@ -684,11 +723,12 @@ def test_model_visible_memory_requires_the_database_workspace(tmp_path: Path, cu
     store.close()
 
     async def read(workspace: Path, thread: str) -> str:
-        adapter = ScriptedAdapter([
-            ModelResponse("", (ModelToolCall("read", "read_memory", {"key": "owner-key"}),),
-                          Usage(0, 0), "tool_calls"),
-            _response("done"),
-        ])
+        adapter = ScriptedAdapter(
+            [
+                ModelResponse("", (ToolCall("read", "read_memory", {"key": "owner-key"}),), Usage(0, 0), "tool_calls"),
+                _response("done"),
+            ]
+        )
         session = open_session(workspace, adapter, db_path=db, thread_id=thread,
                                enable_memory=True, consume_memory=False)
         try:

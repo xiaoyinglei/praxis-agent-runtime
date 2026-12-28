@@ -33,9 +33,21 @@ type _MutableJsonValue = (
 )
 
 
+def require_utf8(text: str) -> None:
+    """Reject lone surrogate escapes before hashing, sending or saving a JSON value."""
+    if not text.isascii():
+        try:
+            text.encode("utf-8")
+        except UnicodeEncodeError:
+            raise ValueError("JSON strings must be valid UTF-8") from None
+
+
 def freeze_json(value: object, *, path: str) -> JsonValue:
     """规范化为不可变 JSON 值;path 用于错误定位(如 ``$``、``arguments.items[0]``)。"""
-    if value is None or isinstance(value, (str, bool, int)):
+    if isinstance(value, str):
+        require_utf8(value)
+        return value
+    if value is None or isinstance(value, (bool, int)):
         return value
     if isinstance(value, float):
         if not math.isfinite(value):
@@ -46,6 +58,7 @@ def freeze_json(value: object, *, path: str) -> JsonValue:
         for key, item in value.items():
             if not isinstance(key, str):
                 raise TypeError(f"{path} keys must be strings")
+            require_utf8(key)
             frozen[key] = freeze_json(item, path=f"{path}.{key}")
         return MappingProxyType(frozen)
     if isinstance(value, (list, tuple)):

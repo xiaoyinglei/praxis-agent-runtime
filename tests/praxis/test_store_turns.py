@@ -18,7 +18,7 @@ def test_create_and_get_roundtrip(store: Store) -> None:
     assert isinstance(turn, Turn)
     assert turn.status == "running"  # 初始 INSERT,不走 UPDATE 路径
     assert turn.created_at == turn.updated_at
-    assert thaw_json(turn.binding) == binding
+    assert thaw_json(turn.binding) == {**binding, "tool_protocol": 2}
     assert get_turn(store, "turn-1") == turn
     assert get_turn(store, "ghost") is None
 

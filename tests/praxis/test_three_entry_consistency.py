@@ -70,22 +70,22 @@ from praxis.adapters.mcp.descriptors import mcp_tools_for_connection
 from praxis.adapters.mcp.lifecycle import McpConnection
 from praxis.adapters.models.scripted import ScriptedAdapter
 from praxis.adapters.sandbox.base import probe_backend
-from praxis.adapters.workspaces.git import GitWorktreeProvisioner
 from praxis.adapters.web.client import PublicHttpClient
 from praxis.adapters.web.limits import WebLimits
 from praxis.adapters.web.search import create_web_search_tools, load_web_search_config
 from praxis.adapters.web.tools import create_web_fetch_tools
+from praxis.adapters.workspaces.git import GitWorktreeProvisioner
 from praxis.core import permission
 from praxis.interfaces.cli import app
 from praxis.interfaces.sdk import HostJobs, open_session, open_session_controls
 from praxis.protocol.floor import host_config_dir
 from praxis.protocol.items import Item, ItemKind
+from praxis.protocol.messages import ToolCall
 from praxis.protocol.models import (
     ModelEvent,
     ModelMessage,
     ModelResponse,
     ModelSettings,
-    ModelToolCall,
     ModelToolCallDelta,
     Usage,
     WireRequest,
@@ -255,14 +255,14 @@ def _payloads(items: list[Item], kind: str, call_id: str) -> list[Mapping[str, A
 
 def observe_first_decision(items: list[Item], call_id: str, workspace: Path) -> Observation:
     results = _payloads(items, ItemKind.TOOL_RESULT, call_id)
-    calls = _payloads(items, ItemKind.TOOL_CALL, call_id)
+    calls = _payloads(items, ItemKind.TOOL_DISPATCH, call_id)
     requests = _payloads(items, ItemKind.APPROVAL_REQUEST, call_id)
     decisions = _payloads(items, ItemKind.APPROVAL_DECISION, call_id)
     if results:
         result = results[0]
         status = result.get("status")
-        error_code = result.get("error_code")
-        message = result.get("error_message") or ""
+        error_code = result.get("error", {}).get("code")
+        message = result.get("error", {}).get("message") or ""
         if status == "denied" or error_code in {"permission_denied", "sandbox_refused"} or message.startswith("floor"):
             return Observation("denied", _normalize_reason(str(message), workspace))
         if calls:
@@ -279,23 +279,25 @@ def _assert_reentry_outcome(items: list[Item], call_id: str, policy: PermissionP
     """Approved scopes execute only where the execution guard can enforce them."""
     decisions = _payloads(items, ItemKind.APPROVAL_DECISION, call_id)
     requests = _payloads(items, ItemKind.APPROVAL_REQUEST, call_id)
-    calls = _payloads(items, ItemKind.TOOL_CALL, call_id)
+    calls = _payloads(items, ItemKind.TOOL_DISPATCH, call_id)
     results = _payloads(items, ItemKind.TOOL_RESULT, call_id)
-    assert decisions and decisions[-1].get("verdict") == "allow"
+    assert decisions and decisions[-1].get("decision") == "allow"
     assert decisions[-1].get("policy_revision") == policy.revision, "approval must bind current policy revision"
-    assert requests and decisions[-1].get("args_digest") == requests[-1].get("args_digest"), "digest binding"
+    assert requests and decisions[-1].get("input_hash") == requests[-1].get("input_hash"), "digest binding"
     assert results, "reentry must produce a result"
     result = results[-1]
     if calls:
         # 批准后的非地板调用必须被 dispatch(存在 tool_call item)。工具自身业务
         # 失败(如 manage_command 的未知 session)不算决策层面的 deny。
         assert result.get("status") != "denied", "approved non-floor call must execute"
-        assert decisions[-1].get("args_digest") == calls[-1].get("args_digest"), "approval digest binds executed args"
+        assert decisions[-1].get("input_hash") == calls[-1].get("input_hash"), "approval digest binds executed args"
     elif any(target["kind"] == "network_domain" for target in requests[-1].get("targets", ())):
-        assert result.get("error_code") == "sandbox_refused", "approved egress must still require a managed sandbox"
+        assert result.get("error", {}).get("code") == "sandbox_refused", (
+            "approved egress must still require a managed sandbox"
+        )
     else:
         assert result.get("status") == "denied", "floor target must be denied at execution guard"
-        assert str(result.get("error_message") or "").startswith("floor"), "R5c execution floor guard"
+        assert str(result.get("error", {}).get("message") or "").startswith("floor"), "R5c execution floor guard"
 
 
 # ---------------------------------------------------------------------------
@@ -430,7 +432,7 @@ def _read_items(workspace: Path, thread_id: str) -> list[Item]:
 def _resp_call(call: Call) -> ModelResponse:
     return ModelResponse(
         content="",
-        tool_calls=(ModelToolCall(call_id=CALL_ID, name=call.tool, arguments=dict(call.arguments)),),
+        tool_calls=(ToolCall(call_id=CALL_ID, name=call.tool, input=dict(call.arguments)),),
         usage=Usage(input_tokens=1, output_tokens=1),
         finish_reason="tool_calls",
     )
@@ -481,7 +483,12 @@ def run_via_cli(workspace: Path, call: Call, scenario: Scenario, example_root: P
     script_file.write_text(
         json.dumps(
             [
-                {"content": "", "tool_calls": [{"call_id": CALL_ID, "name": call.tool, "arguments": dict(call.arguments)}]},
+                {
+                    "content": "",
+                    "tool_calls": [
+                        {"type": "tool_call", "call_id": CALL_ID, "name": call.tool, "input": dict(call.arguments)}
+                    ],
+                },
                 {"content": "done"},
             ]
         ),
@@ -548,10 +555,10 @@ def _resp_spawn() -> ModelResponse:
     return ModelResponse(
         content="",
         tool_calls=(
-            ModelToolCall(
+            ToolCall(
                 call_id=_SPAWN_CALL_ID,
                 name="spawn_subagent",
-                arguments={"task": "four-entry property child task", "workspace_mode": "write"},
+                input={"task": "four-entry property child task", "workspace_mode": "write"},
             ),
         ),
         usage=Usage(input_tokens=1, output_tokens=1),
@@ -563,10 +570,10 @@ def _resp_wait() -> ModelResponse:
     return ModelResponse(
         content="",
         tool_calls=(
-            ModelToolCall(
+            ToolCall(
                 call_id=_WAIT_CALL_ID,
                 name="wait_subagent",
-                arguments={"child_thread_id": _CHILD_ID_PLACEHOLDER, "timeout": 30},
+                input={"child_thread_id": _CHILD_ID_PLACEHOLDER, "timeout": 30},
             ),
         ),
         usage=Usage(input_tokens=1, output_tokens=1),
@@ -631,7 +638,7 @@ def _child_observation(workspace: Path) -> tuple[Observation, Path]:
         # (window_seq/args_digest/policy_revision;管道唯一写点,无第二形状)。
         requests = _payloads(child_items, ItemKind.APPROVAL_REQUEST, CALL_ID)
         assert requests, "asked child must carry an approval_request"
-        for key in ("window_seq", "args_digest", "policy_revision"):
+        for key in ("declaration_seq", "input_hash", "policy_revision"):
             assert key in requests[0], f"child approval_request missing {key}"
     return observation, child_workspace
 
@@ -785,10 +792,20 @@ def test_detached_host_matches_the_four_reference_entry_decisions(
     config = cli.workspace / ".praxis" / "permissions.json"
     config.write_text(scenario.policy.model_dump_json(), encoding="utf-8")
     script = tmp_path / "host-script.json"
-    script.write_text(json.dumps([
-        {"content": "", "tool_calls": [{"call_id": CALL_ID, "name": call.tool, "arguments": dict(call.arguments)}]},
-        {"content": "done"},
-    ]), encoding="utf-8")
+    script.write_text(
+        json.dumps(
+            [
+                {
+                    "content": "",
+                    "tool_calls": [
+                        {"type": "tool_call", "call_id": CALL_ID, "name": call.tool, "input": dict(call.arguments)}
+                    ],
+                },
+                {"content": "done"},
+            ]
+        ),
+        encoding="utf-8",
+    )
     cli.run("host", "start", "--tool-mode", "full", "--scripted", str(script))
     try:
         receipt = json.loads(cli.run("run", "Detached host property.", "--background", "--thread", "host"))
