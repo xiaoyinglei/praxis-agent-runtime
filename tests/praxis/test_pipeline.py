@@ -68,7 +68,6 @@ def make_ctx(
         ),
         turn_id=turn.turn_id,
         thread_id="thread-1",
-        policy_revision=policy.revision,
         artifacts=artifacts,
     )
 
@@ -459,7 +458,6 @@ def test_fresh_sandbox_deny_not_overridden_by_bound_allow(store: Store, workspac
         permissions=PermissionContext(workspace=str(workspace), policy=policy, mode="on-request"),
         turn_id=turn.turn_id,
         thread_id="thread-1",
-        policy_revision=policy.revision,
     )
     args = {"command": "echo should-not-run"}
     with pytest.MonkeyPatch.context() as mp:

@@ -2,7 +2,7 @@
 
 Use preview_tools for an offline view, open_connected_session for managed
 model and MCP lifetimes, and open_session_controls for durable operations.
-open_session is the lower-level builder for callers supplying their own adapters.
+build_session constructs a session for callers supplying their own adapters.
 Direct adapter constructors leave endpoint and credential validation to the caller.
 """
 
@@ -65,12 +65,15 @@ from praxis.adapters.web.search import (
     load_web_search_config,
 )
 from praxis.composition import (
+    WorkspaceAccess,
+    bind_model,
     build_session,
     channel_resume_ceiling,
     configured_approval_reviewer,
     connect_mcp_servers,
     login_mcp_oauth,
     model_adapter_for,
+    model_from_spec,
     open_channels,
     open_session_controls,
     preview_tools,
@@ -194,12 +197,14 @@ from praxis.store.verify import VerifyReport, verify_store
 from praxis.tools.builtins.agent_tools import create_agent_tools
 from praxis.tools.builtins.skills import create_invoke_skill_tool, load_skill_catalog
 
+# Compatibility for internal clients that supply their own adapter and own teardown.
 open_session = build_session
 
 
 async def open_connected_session(
     workspace: Path, *, thread_id: str, options: SessionOptions,
-    adapter: ModelAdapter | None = None, model: str | None = None, db_path: Path | None = None,
+    adapter: ModelAdapter | None = None, model: str | None = None,
+    default_model: str | None = None, db_path: Path | None = None,
     policy: PermissionPolicy | None = None, mode: PermissionMode | None = None,
     resume_turn_id: str | None = None, job_ceiling: Callable[[], PermissionPolicy | None] | None = None,
     report: Callable[[McpBundle], None] | None = None,
@@ -230,25 +235,18 @@ async def open_connected_session(
     try:
         if bundle is not None and report is not None:
             report(bundle)
-        session = open_session(
+        session = build_session(
             workspace,
-            adapter,
+            adapter if adapter is not None else model,
             thread_id=thread_id,
-            model=model,
+            default_model=default_model,
             db_path=db_path,
             policy=policy,
             mode=mode,
             resume_turn_id=resume_turn_id,
-            run_sweep=job_ceiling is None,
-            consume_memory=job_ceiling is None,
-            extra_tools=bundle.tools if bundle else (),
-            integrations=(bundle,) if bundle else (),
-            budget=options.budget,
-            enable_memory=options.enable_memory,
-            enable_delivery=options.enable_delivery,
-            completion_policy=options.completion_policy,
-            tool_mode=options.tool_mode,
-            enable_program=options.enable_program,
+            role="standalone" if job_ceiling is None else "job",
+            mcp=bundle,
+            options=options,
         )
         return session, bundle
     except BaseException:
@@ -422,11 +420,14 @@ __all__ = [
     "VerifyReport",
     "WEB_SEARCH_PROVIDER_ENV",
     "WebLimits",
+    "WorkspaceAccess",
     "WorkspaceCheckpoint",
     "apply_update",
     "assemble_model_events",
     "available_catalog",
+    "bind_model",
     "browser_plugin_store",
+    "build_session",
     "build_tree",
     "bundled_catalog",
     "catalog_entry",
@@ -461,6 +462,7 @@ __all__ = [
     "mcp_bearer_provider",
     "mcp_config_write_path",
     "model_adapter_for",
+    "model_from_spec",
     "normalize_mcp_name",
     "open_channels",
     "open_connected_session",

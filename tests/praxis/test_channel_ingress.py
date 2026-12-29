@@ -40,6 +40,7 @@ from praxis.interfaces.sdk import (
     open_session,
     open_session_controls,
 )
+from praxis.protocol.session import SessionOptions
 from praxis.tools.builtins.filesystem import create_read_tool
 
 _GITHUB_SECRET = "test-github-signer"
@@ -336,7 +337,9 @@ def test_local_cancel_releases_paused_revoked_channel_queue(tmp_path: Path) -> N
     frame = _response("", ToolCall("denied-write", "write", {"path": "blocked.txt", "content": "blocked"}))
 
     async def run() -> None:
-        first = open_session(tmp_path, ScriptedAdapter([frame]), thread_id="channel-root", budget=Limits(steps=1))
+        first = open_session(
+            tmp_path, ScriptedAdapter([frame]), thread_id="channel-root", options=SessionOptions(budget=Limits(steps=1))
+        )
         try:
             job = await HostJobs(first).run(accepted["job_id"])
             turn_id = job.turn_id
@@ -383,7 +386,12 @@ def test_registered_ceiling_survives_direct_resume_and_revocation(tmp_path: Path
     db_path = tmp_path / ".praxis" / "praxis.sqlite"
 
     async def run() -> None:
-        started = open_session(tmp_path, ScriptedAdapter([attempt]), thread_id="channel-root", budget=Limits(steps=1))
+        started = open_session(
+            tmp_path,
+            ScriptedAdapter([attempt]),
+            thread_id="channel-root",
+            options=SessionOptions(budget=Limits(steps=1)),
+        )
         try:
             finished_job = await HostJobs(started).run(accepted["job_id"])
             turn_id = finished_job.turn_id
@@ -444,7 +452,9 @@ def test_revoked_unconsumed_input_never_reaches_model_or_memory(
                     yield event
 
         adapter = RecordingAdapter([_response("local work")])
-        session = open_session(tmp_path, adapter, thread_id="channel-root", budget=Limits(steps=4), tools=())
+        session = open_session(
+            tmp_path, adapter, thread_id="channel-root", options=SessionOptions(budget=Limits(steps=4)), tools=()
+        )
         try:
             with monkeypatch.context() as patch:
                 if boundary == "admitted":
@@ -558,7 +568,11 @@ def test_revoked_source_cannot_commit_tool_dispatch(tmp_path: Path, monkeypatch:
 
     async def run() -> None:
         session = open_session(
-            tmp_path, ScriptedAdapter([frame]), thread_id="channel-root", tools=(observed_tool,), budget=limits,
+            tmp_path,
+            ScriptedAdapter([frame]),
+            thread_id="channel-root",
+            tools=(observed_tool,),
+            options=SessionOptions(budget=limits),
         )
         try:
             job = await HostJobs(session).run(accepted["job_id"])

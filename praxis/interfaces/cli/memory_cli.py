@@ -12,9 +12,7 @@ relocate 因每 workspace 一库(scope 机制消亡)不存在。
   CLI 只把 KeyError/ValueError/RuntimeError 映射为统一退出码;
 - 退出码与主 CLI 一致:0 完成 / 1 失败 / 2 暂停待输入 / 3 参数错误。
 
-实现说明:memory 状态在 workspace 库里,CLI 经 ``sdk.open_session``(唯一装配
-根,空剧本 adapter 只是 open_session 的必填参数)取得 store/tools,再调用
-sdk 的 memory 助手。打开会话会走既有 sweep,与 ``praxis status/log`` 同口径。
+记忆命令通过 sdk.build_session 取得工作区的 store 和工具，空剧本不会连接模型。
 """
 
 from __future__ import annotations
@@ -37,11 +35,11 @@ from praxis.interfaces.sdk import (
     MemoryStatusView,
     ScriptedAdapter,
     Session,
+    build_session,
     configure_memory,
     delete_memory,
     edit_memory,
     explain_memory,
-    open_session,
     read_memory_status,
     remember_memory,
 )
@@ -86,7 +84,7 @@ def _session(workspace: Path | None) -> Iterator[Session]:
     """打开 workspace 会话(空剧本 adapter);装配错误 → 退出码 1。"""
     root = Path(workspace) if workspace is not None else Path.cwd()
     try:
-        session = open_session(root, ScriptedAdapter([]), thread_id="default")
+        session = build_session(root, ScriptedAdapter([]), thread_id="default")
     except (KeyError, OSError, ValueError) as exc:
         _fail(str(exc), EXIT_FAILED)
     try:

@@ -8,6 +8,7 @@ import pytest
 
 from praxis.core.locks import WorkspaceWriteLock
 from praxis.interfaces import sdk
+from praxis.protocol.session import SessionOptions
 from praxis.protocol.tools import ToolSource
 from praxis.tools.builtins.filesystem import create_read_tool, create_write_tool
 from tests.praxis.acceptance.test_kill9_command_inflight import _tool_resp
@@ -168,7 +169,7 @@ def test_deferred_extension_must_be_discovered_before_dispatch(tmp_path: Path) -
         _tool_resp("allowed", "extra_reader", {"path": "goal"}), RESP_DONE,
     )
     session = sdk.open_session(
-        tmp_path, adapter, extra_tools=[tool], tool_mode="auto",
+        tmp_path, adapter, extra_tools=[tool], options=SessionOptions(tool_mode="auto"),
         policy=sdk.PermissionPolicy(tools=(sdk.ToolRule(pattern="extra_reader", decision="allow"),)),
     )
     try:
@@ -181,7 +182,9 @@ def test_deferred_extension_must_be_discovered_before_dispatch(tmp_path: Path) -
 
 
 def test_deferred_session_reopens_with_a_newly_available_extension(tmp_path: Path) -> None:
-    session = sdk.open_session(tmp_path, Capture(), budget=sdk.Limits(steps=0), tool_mode="auto")
+    session = sdk.open_session(
+        tmp_path, Capture(), options=SessionOptions(budget=sdk.Limits(steps=0), tool_mode="auto")
+    )
     try:
         pending = asyncio.run(session.submit("inspect"))
         assert pending.reason == "budget_exhausted"

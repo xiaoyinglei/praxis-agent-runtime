@@ -670,7 +670,7 @@ class _FlakySession:
 
 
 def _stub_chat_open(monkeypatch: pytest.MonkeyPatch, session: Any) -> None:
-    monkeypatch.setattr(sdk_pkg, "open_session", lambda *args, **kwargs: session)
+    monkeypatch.setattr(sdk_pkg, "build_session", lambda *args, **kwargs: session)
 
 
 def test_chat_error_boundary_survives(workspace: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1084,7 +1084,7 @@ def test_cli_mode_bad_choice_exit_3(workspace: Path, tmp_path: Path) -> None:
 def test_cli_policy_and_mode_forwarded_orthogonally(
     workspace: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """C5 透传契约:--policy 解析为 PermissionPolicy、--mode 原样传 open_session,互不折叠。"""
+    """C5 透传契约:--policy 解析为 PermissionPolicy、--mode 原样传 build_session,互不折叠。"""
     from praxis.interfaces.sdk import PermissionPolicy
 
     captured: dict[str, Any] = {}
@@ -1094,7 +1094,7 @@ def test_cli_policy_and_mode_forwarded_orthogonally(
         captured.update(kwargs)
         return _FlakySession([], ["ok"])
 
-    monkeypatch.setattr(sdk_pkg, "open_session", fake_open)
+    monkeypatch.setattr(sdk_pkg, "build_session", fake_open)
     policy = _write_policy(
         tmp_path, "pol.json", json.dumps({"approval": "never", "tools": [{"pattern": "bash", "decision": "deny"}]})
     )
@@ -1752,19 +1752,19 @@ def test_cli_run_forwards_model_and_no_adapter(
     """R-T6-2:main.py 不再构造 adapter;模型 id 原样交给 composition。"""
     captured: dict[str, Any] = {}
 
-    def fake_open(root: Any, adapter: Any, **kwargs: Any) -> Any:
-        captured["adapter"] = adapter
+    def fake_open(root: Any, model: Any, **kwargs: Any) -> Any:
+        captured["model"] = model
         captured.update(kwargs)
         return _FlakySession([], ["forwarded"])
 
-    monkeypatch.setattr(sdk_pkg, "open_session", fake_open)
+    monkeypatch.setattr(sdk_pkg, "build_session", fake_open)
     result = runner.invoke(
         app,
         ["run", "hi", "--workspace", str(workspace), "--model", "ds"],
         env=_env(tmp_path),
     )
     assert result.exit_code == 0, result.output
-    assert captured["adapter"] is None
+    assert "adapter" not in captured
     assert captured["model"] == "ds"
     assert "forwarded" in result.output
 
@@ -1794,7 +1794,7 @@ def test_build_session_resolves_registered_model_spec(
             return ScriptedAdapter([])
 
         monkeypatch.setattr(composition, "_adapter_for", fake_adapter)
-        session = composition.build_session(workspace, model="m", config_store=store)
+        session = composition.build_session(workspace, model="m")
         session.close()
     finally:
         store.close()
@@ -1808,26 +1808,21 @@ def test_build_session_escape_hatch_only_builds_a_spec(
     workspace: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import praxis.composition as composition
-    from praxis.adapters.config.store import ModelConfigStore
 
     monkeypatch.setenv("PRAXIS_CONFIG_DIR", str(tmp_path))
     monkeypatch.setenv("PRAXIS_MODEL_ID", "temporary-model")
     monkeypatch.setenv("PRAXIS_BASE_URL", "https://temporary.test/v1")
     monkeypatch.setenv("PRAXIS_API_KEY", "temporary-secret")
-    store = ModelConfigStore()
-    try:
-        captured: dict[str, Any] = {}
+    captured: dict[str, Any] = {}
 
-        def fake_adapter(spec: Any, api_key: Any = None, *, http_client: Any = None) -> Any:
-            captured["spec"] = spec
-            captured["api_key"] = api_key
-            return ScriptedAdapter([])
+    def fake_adapter(spec: Any, api_key: Any = None, *, http_client: Any = None) -> Any:
+        captured["spec"] = spec
+        captured["api_key"] = api_key
+        return ScriptedAdapter([])
 
-        monkeypatch.setattr(composition, "_adapter_for", fake_adapter)
-        session = composition.build_session(workspace, config_store=store)
-        session.close()
-    finally:
-        store.close()
+    monkeypatch.setattr(composition, "_adapter_for", fake_adapter)
+    session = composition.build_session(workspace)
+    session.close()
 
     assert captured["spec"].model_id == "temporary-model"
     assert captured["spec"].base_url == "https://temporary.test/v1"
@@ -1838,15 +1833,9 @@ def test_build_session_without_registry_is_actionable(
     workspace: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import praxis.composition as composition
-    from praxis.adapters.config.store import ModelConfigStore
-
     monkeypatch.setenv("PRAXIS_CONFIG_DIR", str(tmp_path))
-    store = ModelConfigStore()
-    try:
-        with pytest.raises(KeyError, match="agent models add"):
-            composition.build_session(workspace, config_store=store)
-    finally:
-        store.close()
+    with pytest.raises(KeyError, match="agent models add"):
+        composition.build_session(workspace)
 
 
 # ---------------------------------------------------------------------------

@@ -27,13 +27,15 @@ from praxis.core.events import EventBus
 from praxis.core.memory import (
     MAX_MEMORY_ENTRIES,
     STATE_KEY,
+    MemorySnapshot,
     initial_state,
     memory_snapshot,
     read_memory_status,
 )
 from praxis.core.pipeline import ExecCtx
+from praxis.core.session import SessionModel
 from praxis.core.statemachine import TurnStatus
-from praxis.core.turn import TurnDeps, TurnState, run_turn
+from praxis.core.turn import ModelTurn, TurnIdentity, run_turn
 from praxis.interfaces.sdk import configure_memory, open_session, remember_memory
 from praxis.protocol.items import ItemKind
 from praxis.protocol.json import JsonValue
@@ -46,6 +48,7 @@ from praxis.protocol.models import (
 from praxis.protocol.permission import PermissionContext
 from praxis.protocol.policy import PermissionPolicy
 from praxis.protocol.sandbox import ToolExecContext
+from praxis.protocol.session import SessionOptions
 from praxis.protocol.tools import (
     CancellationMode,
     InterruptBehavior,
@@ -62,7 +65,7 @@ from praxis.store.memory import put_state_enveloped
 from praxis.store.turns import create_turn
 from praxis.tools.builtins.memory_tools import create_read_memory_tool
 from tests.praxis.acceptance.test_background_host import HostCLI
-from tests.praxis.tool_facts import dispatch
+from tests.praxis.tool_facts import dispatch, turn_context
 
 THREAD = "thread-1"
 TURN = "turn-1"
@@ -165,19 +168,13 @@ def _turn_deps(
     workspace: Path,
     adapter: ScriptedAdapter,
     *,
-    memory_navigation: Any = None,
-) -> TurnDeps:
-    return TurnDeps(
-        store=store,
-        bus=bus,
-        adapter=adapter,
-        tools={},
-        permissions=PermissionContext(
-            workspace=str(workspace), policy=PermissionPolicy(), mode="never"
-        ),
-        workspace=workspace,
+    memory_navigation: MemorySnapshot | None = None,
+) -> ModelTurn:
+    return ModelTurn(
+        dispatch=turn_context(store, bus, workspace, TurnIdentity(TURN, THREAD), mode="never"),
+        model=SessionModel(adapter=adapter),
         system_prompt=SYSTEM_PROMPT,
-        memory_navigation=memory_navigation,
+        load_memory_navigation=(lambda: memory_navigation) if memory_navigation is not None else None,
     )
 
 
@@ -289,7 +286,7 @@ def test_turn_with_empty_memory_state_changes_no_message(
     deps = _turn_deps(
         store, bus, workspace, adapter, memory_navigation=memory_snapshot(_state())
     )
-    result = asyncio.run(run_turn(deps, TurnState(TURN, THREAD)))
+    result = asyncio.run(run_turn(deps))
 
     assert result.status is TurnStatus.COMPLETED and result.output == "done"
     request = adapter.last_request
@@ -313,7 +310,7 @@ def test_turn_with_navigation_none_changes_no_message(
 
     adapter = ScriptedAdapter([_resp("done")])
     deps = _turn_deps(store, bus, workspace, adapter, memory_navigation=None)
-    asyncio.run(run_turn(deps, TurnState(TURN, THREAD)))
+    asyncio.run(run_turn(deps))
 
     request = adapter.last_request
     assert request is not None and request.messages == baseline
@@ -482,7 +479,6 @@ def test_read_memory_output_limit_is_262144_bytes(
         ),
         turn_id="turn-big",
         thread_id="thread-big",
-        policy_revision=policy.revision,
     )
 
     result = asyncio.run(dispatch(ToolCall("c1", "read_memory", {}), ctx))
@@ -495,13 +491,13 @@ def test_read_memory_output_limit_is_262144_bytes(
 def test_composition_registers_read_memory_only_when_memory_enabled(
     workspace: Path,
 ) -> None:
-    off = build_session(workspace, ScriptedAdapter([]), enable_memory=False)
+    off = build_session(workspace, ScriptedAdapter([]), options=SessionOptions(enable_memory=False))
     try:
         assert "read_memory" not in off.tools
     finally:
         off.close()
 
-    on = build_session(workspace, ScriptedAdapter([]), enable_memory=True)
+    on = build_session(workspace, ScriptedAdapter([]), options=SessionOptions(enable_memory=True))
     try:
         assert "read_memory" in on.tools
         assert on.tools["read_memory"].max_model_output_bytes == 262_144
@@ -526,7 +522,7 @@ def test_configure_use_off_is_visible_to_open_session_and_recall(tmp_path: Path)
     adapter = ScriptedAdapter([_resp("memory was available"), tool_call, _resp("done")])
 
     async def run() -> None:
-        session = open_session(cli.workspace, adapter, enable_memory=True, consume_memory=False)
+        session = open_session(cli.workspace, adapter, options=SessionOptions(enable_memory=True), role="job")
         try:
             assert (await session.submit("before configuration")).status is TurnStatus.COMPLETED
             assert adapter.last_request is not None
@@ -575,7 +571,11 @@ def test_configure_use_off_removes_navigation_from_the_next_request_in_the_same_
 
         adapter = GatedAdapter([tool_call, _resp("done")])
         session = open_session(
-            cli.workspace, adapter, enable_memory=True, consume_memory=False, thread_id="navigation",
+            cli.workspace,
+            adapter,
+            options=SessionOptions(enable_memory=True),
+            role="job",
+            thread_id="navigation",
         )
         running = asyncio.create_task(session.submit("Recall a memory during this turn"))
         try:
@@ -617,7 +617,7 @@ def test_configure_before_first_turn_in_custom_db_preserves_memory_assembly_boun
 
         session = open_session(
             workspace, ScriptedAdapter([_resp("done")]), db_path=database, thread_id="root",
-            enable_memory=True, consume_memory=False,
+            options=SessionOptions(enable_memory=True), role="job",
         )
         try:
             assert ("read_memory" in session.tools) is not unattributed_entry
@@ -674,7 +674,9 @@ def test_three_entrypoints_model_cli_resume_navigation_identical(workspace: Path
 
     # model 入口
     model_adapter = ScriptedAdapter([_resp("done")])
-    model_session = open_session(workspace, model_adapter, enable_memory=True, thread_id="model")
+    model_session = open_session(
+        workspace, model_adapter, options=SessionOptions(enable_memory=True), thread_id="model"
+    )
     try:
         asyncio.run(model_session.submit("hi"))
     finally:
@@ -685,7 +687,7 @@ def test_three_entrypoints_model_cli_resume_navigation_identical(workspace: Path
 
     # CLI 入口(sdk.open_session = CLI 唯一组合根;--scripted 同 ScriptedAdapter)
     cli_adapter = ScriptedAdapter([_resp("done")])
-    cli_session = open_session(workspace, cli_adapter, enable_memory=True, thread_id="cli")
+    cli_session = open_session(workspace, cli_adapter, options=SessionOptions(enable_memory=True), thread_id="cli")
     try:
         asyncio.run(cli_session.submit("hi"))
     finally:
@@ -709,7 +711,7 @@ def test_three_entrypoints_model_cli_resume_navigation_identical(workspace: Path
     resume_session = open_session(
         workspace,
         resume_adapter,
-        enable_memory=True,
+        options=SessionOptions(enable_memory=True),
         thread_id="resume",
         extra_tools=[_approval_tool()],
     )
@@ -752,7 +754,11 @@ def test_cross_process_resume_rebuilds_memory_navigation_and_enqueue(workspace: 
         ]
     )
     run_session = open_session(
-        workspace, run_adapter, enable_memory=True, thread_id="run", extra_tools=[_approval_tool()]
+        workspace,
+        run_adapter,
+        options=SessionOptions(enable_memory=True),
+        thread_id="run",
+        extra_tools=[_approval_tool()],
     )
     try:
         paused = asyncio.run(run_session.submit("hi"))

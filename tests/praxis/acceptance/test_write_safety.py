@@ -11,6 +11,7 @@ from praxis.adapters.sandbox.base import probe_backend
 from praxis.interfaces import sdk
 from praxis.interfaces.cli import app
 from praxis.interfaces.host import _run_job
+from praxis.protocol.session import SessionOptions
 from praxis.tools.builtins.filesystem import create_write_tool
 from tests.praxis.acceptance.test_kill9_command_inflight import _tool_resp
 from tests.praxis.acceptance.test_kill9_resume import (
@@ -134,7 +135,11 @@ def test_resume_does_not_create_or_adopt_workspace(tmp_path: Path, replacement: 
     workspace.mkdir()
     db = tmp_path / "external.sqlite"
     session = sdk.open_session(
-        workspace, sdk.ScriptedAdapter([]), thread_id="root", db_path=db, budget=sdk.Limits(steps=0),
+        workspace,
+        sdk.ScriptedAdapter([]),
+        thread_id="root",
+        db_path=db,
+        options=SessionOptions(budget=sdk.Limits(steps=0)),
     )
     try:
         paused = asyncio.run(session.submit("list files"))

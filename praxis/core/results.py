@@ -10,7 +10,7 @@ from sqlite3 import Connection
 from typing import Literal
 
 from praxis.core.agents import children_summary_tx
-from praxis.core.approvals import pending_approval_summaries
+from praxis.core.approvals import current_pause, pending_approval_summaries
 from praxis.core.compensation import unknown_tool_results
 from praxis.core.completion import ToolProof, verification_outcome, workspace_mutated
 from praxis.core.context import operator_tool_result, tool_result_text
@@ -18,7 +18,8 @@ from praxis.core.delivery import dispatch_results
 from praxis.core.resolutions import RESOLUTION_PAUSES, PendingResolution, pending_resolutions
 from praxis.core.statemachine import TurnStatus
 from praxis.protocol.agents import ChildSummary
-from praxis.protocol.completion import completion_from_binding
+from praxis.protocol.budget import BUDGET_CONTENTION_REASON
+from praxis.protocol.completion import COMPLETION_RETRY_REASONS, completion_from_binding
 from praxis.protocol.delivery import VERIFY_CHANGES_TOOL
 from praxis.protocol.hooks import fold_hook_items
 from praxis.protocol.items import Item, ItemKind
@@ -37,17 +38,23 @@ class ResumeAction(StrEnum):
     RETRY = "retry"
 
 
+def retry_transition(reason: str | None) -> str | None:
+    """Return the transition reason for a pause that can be retried without new input."""
+    if reason in COMPLETION_RETRY_REASONS:
+        return "completion_recheck"
+    if reason == BUDGET_CONTENTION_REASON:
+        return "budget_recheck"
+    if reason == "pricing_unavailable":
+        return "pricing_recheck"
+    return None
+
+
 @dataclass(frozen=True)
 class TurnResult:
-    """run_turn 的终结结果:status 即 TurnStatus,reason 即状态机的 reason。
+    """A Session result describes one committed Turn, including all its permission notices.
 
-    ``notices`` 是本次续跑**落地权限更新**时的如实披露(如 NetworkRule 授权
-    使 bash 命令网络 fail-closed 的 D9 提示);空元组 = 无披露,既有构造零改动。
-    ``budget_dimension``(R-T3-6,尾部默认零破坏)只在 reason=="budget_exhausted"
-    时填耗尽维名,供 CLI 点名对应补预算出路;其余结局恒 None。
-    ``children_summary``(阶段4 T5,尾部默认零破坏)是 Session._execute 完成后
-    并入的本 turn 子代理状态注记(children 注册表 = child_allocation items
-    折叠);无子代理恒空元组。
+    unknown_tool_calls diagnoses unrecognized names. unknown_calls identifies unresolved
+    effects and Stop hooks. Only pending_resolutions identifies each actionable receipt.
     """
 
     turn_id: str
@@ -65,6 +72,7 @@ class TurnResult:
     verification_checks: tuple[str, ...] = ()
     verification_proof_ids: tuple[str, ...] = ()
     workspace_matches_verification: bool | None = None
+    unknown_tool_calls: tuple[str, ...] = ()
 
     @property
     def resume_actions(self) -> tuple[ResumeAction, ...]:
@@ -73,13 +81,15 @@ class TurnResult:
             return (ResumeAction.CONFIRM,)
         if self.status is not TurnStatus.PAUSED:
             return ()
-        if self.reason == "approval_required":
+        if self.reason == "approval_required" and self.pending_approvals:
             return (ResumeAction.APPROVE,)
-        if self.reason in RESOLUTION_PAUSES:
+        if self.reason in RESOLUTION_PAUSES and any(item.actions for item in self.pending_resolutions):
             return (ResumeAction.RECONCILE,)
         if self.reason == "budget_exhausted":
             return (ResumeAction.EXTEND_BUDGET,)
-        return (ResumeAction.RETRY,)
+        if retry_transition(self.reason) is not None:
+            return (ResumeAction.RETRY,)
+        return ()
 
 
 def pending_stop_hooks(items: Sequence[Item]) -> dict[str, str]:
@@ -239,6 +249,18 @@ def compare_verified_workspace(
     return result
 
 
+def _unknown_tool_calls(items: Sequence[Item]) -> tuple[str, ...]:
+    calls = []
+    for item in items:
+        if item.kind != ItemKind.TOOL_RESULT or item.payload.get("dispatch_id") is not None:
+            continue
+        error = item.payload.get("error")
+        call_id = item.payload.get("call_id")
+        if isinstance(error, Mapping) and error.get("code") == "unknown_tool" and isinstance(call_id, str):
+            calls.append(call_id)
+    return tuple(calls)
+
+
 def project_result(
     turn: Turn, items: Sequence[Item], workspace: Path, database: Path, *, policy_revision: str,
     approval_mode_changed: Callable[[Item], bool], children: tuple[ChildSummary, ...],
@@ -250,10 +272,9 @@ def project_result(
     hooks = pending_stop_hooks(items)
     operator = turn.binding.get("operator_tool")
     receipt = operator_tool_result(items, operator) if isinstance(operator, str) else None
-    mode_changed = {
-        item.seq for item in items
-        if item.kind == ItemKind.APPROVAL_REQUEST and approval_mode_changed(item)
-    }
+    pause = current_pause(items)
+    current_requests = {item.seq for item in pause[1] if not approval_mode_changed(item)} if pause else set()
+    approvals = pending_approval_summaries(items, policy_revision=policy_revision) if current_requests else ()
     result = TurnResult(
         turn_id=turn.turn_id,
         status=TurnStatus(turn.status),
@@ -261,9 +282,8 @@ def project_result(
         reason=reason if isinstance(reason, str) else None,
         budget_dimension=dimension if isinstance(dimension, str) and reason == "budget_exhausted" else None,
         children_summary=children,
-        pending_approvals=tuple(approval for approval in pending_approval_summaries(
-            items, policy_revision=policy_revision,
-        ) if approval.request_seq not in mode_changed),
+        pending_approvals=tuple(a for a in approvals if a.request_seq in current_requests),
+        unknown_tool_calls=_unknown_tool_calls(items),
         unknown_calls=tuple(dict.fromkeys((*unknown_tool_results(items), *hooks))),
         pending_resolutions=pending_resolutions(
             items, hooks, workspace, database,

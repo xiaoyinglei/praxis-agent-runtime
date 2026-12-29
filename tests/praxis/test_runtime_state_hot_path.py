@@ -220,7 +220,6 @@ def _ctx(
         permissions=PermissionContext(workspace=str(workspace), policy=policy, mode="on-request"),
         turn_id=turn,
         thread_id=thread,
-        policy_revision=policy.revision,
         budget=tracker,
     )
 
@@ -243,7 +242,7 @@ def test_tool_admission_materializes_only_current_facts(
     async def run() -> list[ToolReturn]:
         if call_count == 1:
             return [await execute(calls[0], ctx)]
-        return await execute_batch(calls, ctx, verify_authority=lambda: None)
+        return await execute_batch(calls, ctx)
 
     with _measure(store, call_count, monkeypatch) as work:
         results = asyncio.run(run())
@@ -333,7 +332,7 @@ def test_child_budget_admission_is_bounded_by_family_and_new_facts(
     calls = _declare(store, "child-thread", "child", tool, _WEB_ARGS, 3)
     with _measure(store, len(calls) + 1, monkeypatch) as work:
         grant, _ = parent.child_grant(Limits(web_requests=1), lambda _conn, _family: None)
-        results = asyncio.run(execute_batch(calls, ctx, verify_authority=lambda: None))
+        results = asyncio.run(execute_batch(calls, ctx))
 
     assert grant.web_requests == 0  # Both active children reserve the whole parent allowance.
     assert [result.status for result in results] == [ResultStatus.OK, ResultStatus.OK, ResultStatus.ERROR]
@@ -370,7 +369,7 @@ def test_successful_writes_update_the_current_file_preimage(store: Store, worksp
     ctx = _ctx(store, workspace, reader)
     ctx = replace(
         ctx, tools={"read": reader, "write": writer}, delivery_enabled=True,
-        permissions=replace(ctx.permissions, policy=policy), policy_revision=policy.revision,
+        permissions=replace(ctx.permissions, policy=policy),
     )
 
     async def run() -> None:
@@ -419,7 +418,7 @@ def test_cancel_from_another_writer_between_permission_and_dispatch(
             result = asyncio.run(
                 execute(
                     call,
-                    replace(ctx, permissions=permissions, policy_revision=policy.revision, refresh_permissions=refresh),
+                    replace(ctx, permissions=permissions, refresh_permissions=refresh),
                 ),
             )
     finally:
@@ -540,7 +539,7 @@ def test_other_process_cancel_stops_inflight_runner(
         tool = replace(create_read_tool(workspace), run=blocking_runner, interrupt_behavior=InterruptBehavior.CANCEL)
         ctx = _ctx(store, workspace, tool)
         calls = _declare(store, _THREAD, _TURN, tool, _READ_ARGS, 1)
-        batch = asyncio.create_task(execute_batch(calls, ctx, verify_authority=lambda: None))
+        batch = asyncio.create_task(execute_batch(calls, ctx))
         await asyncio.wait_for(started.wait(), 3)
         writer = await asyncio.create_subprocess_exec(
             sys.executable, "-c", _CRASH_WRITER, str(store.db_path), _THREAD, _TURN, "yes",

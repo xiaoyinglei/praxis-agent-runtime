@@ -67,7 +67,6 @@ def _ctx(
         permissions=PermissionContext(workspace=str(workspace), policy=policy, mode="on-request"),
         turn_id=turn.turn_id,
         thread_id="thread-art",
-        policy_revision=policy.revision,
         artifacts=artifacts,
     )
 
@@ -439,25 +438,36 @@ def test_read_artifact_missing_digest_is_result_not_exception(tmp_path: Path) ->
     assert r.status is ResultStatus.ERROR and r.error.code == "invalid_input"
 
 
-def test_composition_registers_read_artifact(workspace: Path) -> None:
-    """默认工具表包含 read_artifact(组合根装配),tools 参数仍可整体替换。"""
+@pytest.mark.parametrize("custom_tools", [False, True])
+def test_composition_registers_read_artifact(workspace: Path, custom_tools: bool) -> None:
+    """Archive large outputs only when the assembled tools include read_artifact."""
     from praxis.adapters.models.scripted import ScriptedAdapter
     from praxis.composition import build_session
+    from praxis.protocol.models import ModelResponse, Usage
 
-    session = build_session(workspace, ScriptedAdapter([]))
+    full = "x" * 10_000
+    adapter = ScriptedAdapter([
+        ModelResponse("", (ToolCall("c1", "big", {}),), Usage(0, 0), "tool_calls"),
+        ModelResponse("done", (), Usage(0, 0), "stop"),
+    ])
+    tools = (create_read_tool(workspace),) if custom_tools else None
+    session = build_session(workspace, adapter, tools=tools, extra_tools=(_text_tool(full, 4096),))
     try:
-        assert "read_artifact" in session._tools
-        assert {"read", "write", "bash"}.issubset(session._tools)
-        assert session._artifacts is not None
+        assert asyncio.run(session.submit("inspect")).output == "done"
+        result, = [i.payload for i in session.items() if i.kind == "tool_result"]
+        evidence = result["evidence"]
+        assert evidence["output_truncated"]
+        if custom_tools:
+            assert "read_artifact" not in session.tools
+            assert "artifact_digest" not in evidence
+            assert len(result["output"].encode()) <= 4096
+        else:
+            assert {"read_artifact", "read", "write", "bash"}.issubset(session.tools)
+            digest = evidence["artifact_digest"]
+            assert f"artifact://{digest}" in result["output"]
+            assert ArtifactStore(workspace / ".praxis" / "artifacts").get(digest) == full.encode()
     finally:
         session.close()
-
-    # 工具表被整体替换且没有 read_artifact → 不注入 artifacts(退回旧截断)。
-    custom = build_session(workspace, ScriptedAdapter([]), tools=(create_read_tool(workspace),))
-    try:
-        assert custom._artifacts is None
-    finally:
-        custom.close()
 
 
 def test_read_artifact_accepts_integral_float_pagination(tmp_path: Path) -> None:

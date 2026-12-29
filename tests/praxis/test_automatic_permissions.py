@@ -8,6 +8,7 @@ import pytest
 from praxis.core.permission import decide
 from praxis.protocol.permission import HookDecision, PermissionContext, SandboxAvailability
 from praxis.protocol.policy import NetworkPolicy, NetworkRule, PermissionPolicy
+from praxis.protocol.session import SessionOptions
 from praxis.tools.builtins.command import create_bash_tool
 
 
@@ -229,8 +230,13 @@ def test_automatic_reviews_do_not_have_a_count_cutoff(workspace: Path, web_budge
                      for index in range(0, len(calls), batch)]
         responses.append(ModelResponse("done", (), Usage(1, 1), "stop"))
         adapter = ScriptedAdapter(responses)
-        session = open_session(workspace, adapter, tools=(tool,), budget=Limits(web_requests=web_budget),
-                               approval_reviewer=None if legacy else Reviewer())
+        session = open_session(
+            workspace,
+            adapter,
+            tools=(tool,),
+            options=SessionOptions(budget=Limits(web_requests=web_budget)),
+            approval_reviewer=None if legacy else Reviewer(),
+        )
         try:
             result = await session.submit("Read the public sources.")
             if legacy:

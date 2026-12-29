@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterator, Mapping
+from dataclasses import replace
 from pathlib import Path
 from sqlite3 import Connection
 
@@ -16,7 +17,7 @@ from praxis.core.budget import BudgetTracker, fold_turn_facts
 from praxis.core.events import EventBus
 from praxis.core.pipeline import ExecCtx, execute
 from praxis.core.tool_discovery import tool_revision
-from praxis.interfaces.sdk import HostJobs, open_session
+from praxis.interfaces.sdk import HostJobs, bind_model, open_session
 from praxis.protocol.agents import ROOT_WORKSPACE_KEY
 from praxis.protocol.budget import Limits, allocation_payload, cancel_request_payload
 from praxis.protocol.items import ItemKind
@@ -34,6 +35,7 @@ from praxis.protocol.permission import PermissionContext, SandboxAvailability
 from praxis.protocol.policy import NetworkPolicy, PermissionPolicy
 from praxis.protocol.retry import ModelDispatchRefusedError
 from praxis.protocol.sandbox import SandboxSpec, ToolExecContext
+from praxis.protocol.session import SessionOptions
 from praxis.protocol.tools import (
     BoundCall,
     CancellationMode,
@@ -116,7 +118,7 @@ def test_web_cancel_committed_during_sandbox_compile_prevents_dispatch(store: St
             store=store, bus=EventBus(), workspace=workspace, tools={"web_fetch": tool},
             permissions=PermissionContext(workspace=str(workspace), policy=policy, mode="bypass",
                                           sandbox=SandboxAvailability(backend="seatbelt", available=True)),
-            turn_id=turn, thread_id=thread, policy_revision=policy.revision,
+            turn_id=turn, thread_id=thread,
             budget=BudgetTracker(store=store, thread_id=thread, turn_id=turn,
                                  root_limits=Limits(web_requests=1), unit_costs=None),
             compile_sandbox=cancel_while_compiling,
@@ -141,7 +143,7 @@ def test_child_allocation_recalculates_after_competing_usage(
             scripted_response_from_entry(0, {"content": "parent complete"}),
             scripted_response_from_entry(1, {"content": "maintenance complete"}),
         ])
-        parent = open_session(workspace, adapter, budget=Limits(tokens=1000), tools=())
+        parent = open_session(workspace, adapter, options=SessionOptions(budget=Limits(tokens=1000)), tools=())
         manager = SubagentManager(parent=parent, store=parent.store)
         writer = Store(parent.store.db_path)
         try:
@@ -555,7 +557,9 @@ def test_contention_pause_can_resume_with_the_same_allowance(
 ) -> None:
     async def run() -> None:
         response = scripted_response_from_entry(0, {"content": "completed once"})
-        session = open_session(workspace, ScriptedAdapter([response]), budget=Limits(tokens=100), tools=())
+        session = open_session(
+            workspace, ScriptedAdapter([response]), options=SessionOptions(budget=Limits(tokens=100)), tools=()
+        )
         writer = Store(session.store.db_path)
         read_snapshot = BudgetTracker.refresh
         try:
@@ -592,9 +596,7 @@ def test_contention_pause_can_resume_with_the_same_allowance(
     asyncio.run(run())
 
 
-def test_compaction_releases_capacity_after_confirmed_connection_failure(
-    workspace: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_compaction_releases_capacity_after_confirmed_connection_failure(workspace: Path) -> None:
     class UnavailableSummary(ScriptedAdapter):
         async def complete(self, req: WireRequest) -> ModelResponse:
             raise ConnectError("connection refused before writing request")
@@ -604,17 +606,16 @@ def test_compaction_releases_capacity_after_confirmed_connection_failure(
             0, {"content": "ordinary response", "usage": {"output_tokens": 10}},
         )
         prices = CostMicros(output_per_1m=1_000_000)
-        session = open_session(
-            workspace, UnavailableSummary([response]), budget=Limits(cost_micros=10),
-            unit_costs=prices, tools=(),
+        model = replace(
+            bind_model(UnavailableSummary([response]), unit_costs=prices),
+            compact_limit_tokens=1, measure_tokens=lambda _req: 1000,
         )
+        session = open_session(workspace, model, options=SessionOptions(budget=Limits(cost_micros=10)), tools=())
         try:
             session.store.append_items(session.thread_id, None, [
                 ItemEntry(ItemKind.USER_MESSAGE, {"text": f"historical input {index}"})
                 for index in range(10)
             ])
-            monkeypatch.setattr(session, "_compact_limit_tokens", 1)
-            monkeypatch.setattr(session, "_measure_tokens", lambda _req: 1000)
             result = await session.submit("Continue with the current request.")
             assert result.status.value == "completed" and result.output == "ordinary response"
             items = session.store.read_turn_items(result.turn_id)
@@ -660,7 +661,10 @@ def test_web_budget_counts_actual_dispatches_with_reused_provider_ids(
     ]
     responses.append(scripted_response_from_entry(3, {"content": "done"}))
     session = open_session(
-        workspace, ScriptedAdapter(responses), tools=(tool,), budget=Limits(tokens=100, web_requests=2),
+        workspace,
+        ScriptedAdapter(responses),
+        tools=(tool,),
+        options=SessionOptions(budget=Limits(tokens=100, web_requests=2)),
     )
     try:
         result = asyncio.run(session.submit("Fetch at most two times."))
@@ -706,8 +710,12 @@ def test_shared_script_rejects_a_stale_frame_before_consuming_the_next_one(works
             scripted_response_from_entry(0, {"content": "small", "usage": {"output_tokens": 1}}),
             scripted_response_from_entry(1, {"content": "expensive", "usage": {"output_tokens": 1000}}),
         ])
-        first = open_session(workspace, adapter, thread_id="one", budget=Limits(tokens=100), tools=())
-        second = open_session(workspace, adapter, thread_id="two", budget=Limits(tokens=100), tools=())
+        first = open_session(
+            workspace, adapter, thread_id="one", options=SessionOptions(budget=Limits(tokens=100)), tools=()
+        )
+        second = open_session(
+            workspace, adapter, thread_id="two", options=SessionOptions(budget=Limits(tokens=100)), tools=()
+        )
         try:
             turns = await asyncio.wait_for(asyncio.gather(first.submit("Go."), second.submit("Go.")), timeout=5)
             assert sorted(turn.status.value for turn in turns) == ["completed", "interrupted"]
@@ -719,7 +727,9 @@ def test_shared_script_rejects_a_stale_frame_before_consuming_the_next_one(works
                     (settlement,) = [item for item in items if item.kind == ItemKind.MODEL_BUDGET_SETTLED]
                     assert settlement.payload["outcome"] == "not_sent"
             assert sorted(spent) == [0, 1]
-            third = open_session(workspace, adapter, thread_id="three", budget=Limits(tokens=2000), tools=())
+            third = open_session(
+                workspace, adapter, thread_id="three", options=SessionOptions(budget=Limits(tokens=2000)), tools=()
+            )
             try:
                 result = await third.submit("Use the remaining response.")
                 assert result.status.value == "completed" and result.output == "expensive"

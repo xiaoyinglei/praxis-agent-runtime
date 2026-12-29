@@ -2,11 +2,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from functools import partial
 from hashlib import sha256
-from sqlite3 import Connection
 
 from praxis.core.compaction import maybe_compact
 from praxis.core.request import PreparedRequest, RequestBuilder
@@ -141,7 +140,7 @@ class RequestCapacity:
         if not any(tool.overflow_group for tool in request.tools.candidate_tools):
             return request
         compact = step_tools(
-            builder.deps.tools,
+            builder.deps.dispatch.tools,
             builder.permissions,
             "auto",
             builder.work.discoveries,
@@ -166,28 +165,27 @@ class RequestCapacity:
         *,
         items: Sequence[Item],
         source_window: Sequence[Item],
-        thread_id: str,
-        authorize: Callable[[Connection], None] | None,
     ) -> PreparedRequest | None:
         """Return None to take a new snapshot after compaction or a change of protected history."""
-        deps, turn_id = builder.deps, builder.work.turn_id
-        limit, window = deps.compact_limit_tokens, deps.context_window_tokens
+        deps = builder.deps
+        ctx, model = deps.dispatch, deps.model
+        thread_id, turn_id = ctx.thread_id, ctx.turn_id
+        limit, window = model.compact_limit_tokens, model.context_window_tokens
         request = builder.build(items, tools)
         if self.overflow_ceiling is not None:
             limit = min(limit or self.overflow_ceiling, self.overflow_ceiling)
             maximum = self.overflow_ceiling + request.wire.max_output_tokens
             window = min(window or maximum, maximum)
         request = self._fit_tools(builder, items, request, limit, window)
-        if limit and self._needs_summary(items, request, limit, window, deps.summary_max_output_tokens):
+        if limit and self._needs_summary(items, request, limit, window, model.summary_max_output_tokens):
             self.last_summary_input = request.input_tokens
             urgent = request.exceeds_window(window)
-            if authorize is not None:
-                deps.store.snapshot(authorize)
+            ctx.verify_authority()
             if window is not None:
                 limit = min(limit, max(0, window - request.wire.max_output_tokens))
             outcome = await maybe_compact(
-                store=deps.store,
-                adapter=builder.adapter,
+                store=ctx.store,
+                adapter=model.require_adapter(),
                 thread_id=thread_id,
                 turn_id=turn_id,
                 items=items,
@@ -197,18 +195,18 @@ class RequestCapacity:
                 context_window_tokens=window,
                 urgent=urgent,
                 rejected=self.rejected_seqs,
-                summary_max_output_tokens=deps.summary_max_output_tokens,
-                summary_prompt_max_chars=deps.summary_prompt_max_chars,
-                measure_tokens=deps.measure_tokens,
+                summary_max_output_tokens=model.summary_max_output_tokens,
+                summary_prompt_max_chars=model.summary_prompt_max_chars,
+                measure_tokens=model.measure_tokens,
                 measure_replacement=partial(builder.measure_replacement, tools=request.tools),
-                classify_failure=deps.classify_failure,
-                budget=deps.budget,
-                authorize_dispatch=authorize,
+                classify_failure=model.classify_failure,
+                budget=ctx.budget,
+                authorize_dispatch=ctx.authorize_dispatch,
                 attachment_content=deps.attachment_content,
                 model_settings=deps.model_settings,
                 source_window=source_window,
                 source_through_seq=builder.observed_seq,
-                artifacts=deps.artifacts,
+                artifacts=ctx.artifacts,
             )
             if outcome and outcome.compacted:
                 self.summary_failures = 0
@@ -222,9 +220,9 @@ class RequestCapacity:
                 return None
             if outcome is None or outcome.usage is not None:
                 self.summary_failures += 1
-                if deps.budget is not None:
+                if ctx.budget is not None:
                     self.rejected_wire_digest = _wire_digest(request)
-                    deps.store.append_items(
+                    ctx.store.append_items(
                         thread_id,
                         turn_id,
                         [
@@ -244,7 +242,7 @@ class RequestCapacity:
 
         request = builder.fit_remaining(items, request, window)
         if request.exceeds_window(window):
-            deps.store.append_items(
+            ctx.store.append_items(
                 thread_id,
                 turn_id,
                 [

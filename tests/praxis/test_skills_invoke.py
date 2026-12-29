@@ -122,7 +122,6 @@ def _exec_ctx(store: Store, workspace: Path, tool: Tool) -> ExecCtx:
         ),
         turn_id=turn.turn_id,
         thread_id="thread-skills",
-        policy_revision=policy.revision,
     )
 
 

@@ -77,7 +77,7 @@ from praxis.adapters.web.tools import create_web_fetch_tools
 from praxis.adapters.workspaces.git import GitWorktreeProvisioner
 from praxis.core import permission
 from praxis.interfaces.cli import app
-from praxis.interfaces.sdk import HostJobs, open_session, open_session_controls
+from praxis.interfaces.sdk import HostJobs, McpBundle, open_session, open_session_controls
 from praxis.protocol.floor import host_config_dir
 from praxis.protocol.items import Item, ItemKind
 from praxis.protocol.messages import ToolCall
@@ -94,6 +94,7 @@ from praxis.protocol.models import (
 )
 from praxis.protocol.permission import PermissionContext, PermissionMode, SandboxAvailability
 from praxis.protocol.policy import NetworkPolicy, PathRule, PermissionPolicy, ToolRule
+from praxis.protocol.session import SessionOptions
 from praxis.protocol.tools import Tool, ToolDefinition, ToolSource
 from praxis.store.log import Store
 from praxis.tools.builtins.child_env import child_env
@@ -381,7 +382,7 @@ def _mcp_shape_tool() -> Tool:
 # T17 carry(T21 落实):MCP 决策场景的**真 harness** 接线槽。None = 既有路径
 # 逐字不变;设置后 model/resume 入口在**同一事件循环**内 connect → open →
 # submit → aclose(CLI 入口经 _mcp_configured 自动连接,不需要槽)。
-MCP_WIRING: Callable[[Path, Scenario], Awaitable[tuple[tuple[Tool, ...], tuple[Any, ...]]]] | None = None
+MCP_WIRING: Callable[[Path, Scenario], Awaitable[McpBundle]] | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -452,7 +453,7 @@ def run_via_model(workspace: Path, call: Call, scenario: Scenario, example_root:
     adapter = ScriptedAdapter([_resp_call(call), _resp_done()])
     if MCP_WIRING is None:
         session = open_session(workspace, adapter, policy=scenario.policy, mode=scenario.mode,
-                               tool_mode="full", thread_id="model")
+                               options=SessionOptions(tool_mode="full"), thread_id="model")
         try:
             asyncio.run(session.submit("three-entry property"))
         finally:
@@ -461,11 +462,11 @@ def run_via_model(workspace: Path, call: Call, scenario: Scenario, example_root:
         wiring = MCP_WIRING
 
         async def _go() -> None:
-            extra_tools, integrations = await wiring(workspace, scenario)
+            bundle = await wiring(workspace, scenario)
             session = open_session(
                 workspace, adapter, policy=scenario.policy, mode=scenario.mode,
-                tool_mode="full", thread_id="model",
-                extra_tools=extra_tools, integrations=integrations,
+                options=SessionOptions(tool_mode="full"), thread_id="model",
+                mcp=bundle,
             )
             try:
                 await session.submit("three-entry property")
@@ -509,7 +510,7 @@ def run_via_resume(workspace: Path, call: Call, scenario: Scenario, example_root
     adapter = ScriptedAdapter([_resp_call(call), _resp_done()])
     if MCP_WIRING is None:
         session = open_session(workspace, adapter, policy=scenario.policy, mode=scenario.mode,
-                               tool_mode="full", thread_id="resume")
+                               options=SessionOptions(tool_mode="full"), thread_id="resume")
         try:
             result = asyncio.run(session.submit("three-entry property"))
             first = observe_first_decision(session.items(), CALL_ID, workspace)
@@ -522,11 +523,11 @@ def run_via_resume(workspace: Path, call: Call, scenario: Scenario, example_root
     wiring = MCP_WIRING
 
     async def _go() -> Observation:
-        extra_tools, integrations = await wiring(workspace, scenario)
+        bundle = await wiring(workspace, scenario)
         session = open_session(
             workspace, adapter, policy=scenario.policy, mode=scenario.mode,
-            tool_mode="full", thread_id="resume",
-            extra_tools=extra_tools, integrations=integrations,
+            options=SessionOptions(tool_mode="full"), thread_id="resume",
+            mcp=bundle,
         )
         try:
             result = await session.submit("three-entry property")
@@ -672,7 +673,7 @@ def run_via_child(workspace: Path, call: Call, scenario: Scenario, example_root:
         if MCP_WIRING is None:
             session = open_session(
                 workspace, adapter, policy=scenario.policy, mode=scenario.mode,
-                thread_id=_CHILD_PARENT_THREAD, enable_subagents=True, tool_mode="full",
+                thread_id=_CHILD_PARENT_THREAD, enable_subagents=True, options=SessionOptions(tool_mode="full"),
             )
             store_holder.append(session.store)
             try:
@@ -684,11 +685,11 @@ def run_via_child(workspace: Path, call: Call, scenario: Scenario, example_root:
             wiring = MCP_WIRING
 
             async def _go() -> Observation:
-                extra_tools, integrations = await wiring(workspace, scenario)
+                bundle = await wiring(workspace, scenario)
                 session = open_session(
                     workspace, adapter, policy=scenario.policy, mode=scenario.mode,
-                    thread_id=_CHILD_PARENT_THREAD, enable_subagents=True, tool_mode="full",
-                    extra_tools=extra_tools, integrations=integrations,
+                    thread_id=_CHILD_PARENT_THREAD, enable_subagents=True, options=SessionOptions(tool_mode="full"),
+                    mcp=bundle,
                 )
                 store_holder.append(session.store)
                 try:
@@ -1050,10 +1051,10 @@ def test_mcp_three_real_harness_entries(
     )
     config.chmod(0o600)
 
-    async def wiring(workspace: Path, scen: Scenario) -> tuple[tuple[Tool, ...], tuple[Any, ...]]:
+    async def wiring(workspace: Path, scen: Scenario) -> McpBundle:
         bundle = await composition.connect_mcp_servers(workspace, policy=scen.policy)
         assert [s.connected for s in bundle.statuses] == [True], bundle.statuses
-        return bundle.tools, (bundle,)
+        return bundle
 
     monkeypatch.setattr(sys.modules[__name__], "MCP_WIRING", wiring)
     example_root = tmp_path_factory.mktemp(label)

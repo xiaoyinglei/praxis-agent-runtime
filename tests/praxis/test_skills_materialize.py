@@ -131,7 +131,6 @@ def _exec_ctx(
         ),
         turn_id=turn.turn_id,
         thread_id="thread-materialize",
-        policy_revision=policy.revision,
     )
 
 

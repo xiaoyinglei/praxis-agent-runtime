@@ -25,7 +25,7 @@ parent-hold           父执行者:parent_hold.run 轮询本 turn 的 cancel_req
                       收敛 CANCELLED → Session._execute 终态挂钩 cascade_for
                       向子 thread 落 cancel_request(source=parent)。
 
-两个执行进程都 ``run_sweep=False`` + ``submit(turn_id=预创建 turn)``——与生产
+两个执行进程都 ``role="job"`` + ``submit(turn_id=预创建 turn)``——与生产
 spawn 的子 Session 装配/收养完全同形(子根 turn 先于执行者存在,sweep-on-open
 不得把预创建的 running turn 误标 interrupted)。
 
@@ -172,7 +172,7 @@ async def _amain(workspace: Path, config: Mapping[str, Any]) -> int:
         workspace,
         ScriptedAdapter([_to_response(spec) for spec in config["frames"]]),
         thread_id=str(config["thread_id"]),
-        run_sweep=False,  # 收养预创建 running turn——生产 spawn 子装配同形
+        role="job",  # 收养预创建 running turn——生产 spawn 子装配同形
         extra_tools=extra,
         policy=PermissionPolicy(network=NetworkPolicy(decision="allow")),
     )

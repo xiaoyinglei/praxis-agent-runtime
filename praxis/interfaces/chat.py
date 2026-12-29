@@ -312,6 +312,21 @@ async def _exit(_ctx: Chat, args: Sequence[str]) -> None:
     raise ExitChat
 
 
+def resolution_instructions(result: TurnResult, *, command: str) -> list[str]:
+    """A call ID can occur in multiple declaration windows. Offer the exact receipt token."""
+    lines = []
+    for item in result.pending_resolutions:
+        label = f"{item.tool_name} {item.call_id} window={item.window_seq} {item.state}"
+        if item.path:
+            label += f" {item.path}"
+        lines.append(label)
+        if not item.actions:
+            lines.append("  inspect the original workspace, no safe automatic action")
+        for action in item.actions:
+            lines.append(f"  {command} {result.turn_id} --resolve {item.resolution_id}={action}")
+    return lines
+
+
 def parse_resolutions(specs: Sequence[str]) -> dict[str, str]:
     resolutions = {}
     for spec in specs:
@@ -417,13 +432,14 @@ async def _commit(ctx: Chat, args: Sequence[str]) -> ChatOutput:
     if len(args) != 3:
         raise ValueError("/commit requires BRANCH PREVIEW_ID MESSAGE")
     branch, preview_id, message = args
-    return await ctx.session.commit(message, branch, expected_preview_id=preview_id)
+    return await ctx.session.commit(message=message, branch_name=branch, expected_preview_id=preview_id)
 
 
 async def _commit_preview(ctx: Chat, args: Sequence[str]) -> str:
     if len(args) != 3:
         raise ValueError("/commit-preview requires SOURCE_TURN BRANCH MESSAGE")
-    preview = await ctx.session.commit_preview(*args)
+    source_turn_id, branch, message = args
+    preview = await ctx.session.commit_preview(source_turn_id=source_turn_id, branch_name=branch, message=message)
     return f"Commit preview {preview.preview_id}\n{preview.diff_excerpt}"
 
 

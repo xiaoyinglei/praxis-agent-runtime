@@ -21,6 +21,7 @@ from praxis.core.events import EventBus
 from praxis.core.statemachine import TurnStatus, transition
 from praxis.protocol.items import ItemKind
 from praxis.protocol.models import ModelResponse, Usage
+from praxis.protocol.session import SessionOptions
 from praxis.store.log import ItemEntry, Store
 from praxis.store.memory import get_metadata
 from praxis.store.turns import create_turn, get_turn
@@ -69,7 +70,7 @@ async def main(workspace: Path) -> None:
         ScriptedAdapter([_resp("parent done"), _resp(answer), _resp(answer)], delay_seconds=3.0),
         thread_id=THREAD_ID,
         tools=[],
-        enable_memory=True,
+        options=SessionOptions(enable_memory=True),
     )
     try:
         await session.submit("hello")

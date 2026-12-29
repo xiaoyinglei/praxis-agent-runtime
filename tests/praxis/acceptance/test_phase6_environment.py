@@ -15,6 +15,7 @@ import httpx
 
 from praxis.adapters.models.openai_compat import OpenAICompatAdapter
 from praxis.interfaces.sdk import ItemKind, Limits, ModelSpec, open_session, open_session_controls
+from praxis.protocol.session import SessionOptions
 from tests.praxis.acceptance.test_background_host import HostCLI
 
 _NO_SPACE = """\
@@ -110,7 +111,9 @@ def test_offline_provider_rejection_is_durable_and_has_a_single_budget_settlemen
                 ModelSpec(model_id="fixture", base_url="https://offline.example.invalid/v1", max_output_tokens=32),
                 api_key="fixture-credential", http_client=client,
             )
-            session = open_session(workspace, adapter, thread_id=thread, tools=(), budget=Limits(tokens=10_000))
+            session = open_session(
+                workspace, adapter, thread_id=thread, tools=(), options=SessionOptions(budget=Limits(tokens=10_000))
+            )
             try:
                 result = await session.submit("record this provider failure")
                 assert result.status.value == "interrupted"

@@ -35,6 +35,7 @@ from praxis.interfaces.sdk import (
 from praxis.protocol.models import ModelResponse, Usage
 from praxis.protocol.permission import PermissionUpdate
 from praxis.protocol.policy import NetworkRule
+from praxis.protocol.session import SessionOptions
 from praxis.protocol.tools import ToolEffect
 from praxis.tools.builtins.filesystem import create_read_tool
 
@@ -115,7 +116,9 @@ def test_default_session_publishes_agent_tools_and_instructions(workspace: Path)
 
 def test_enable_memory_adds_read_memory_to_default_table(workspace: Path) -> None:
     """T13/T16 口径:enable_memory=True 后 14+1=15(read_memory 表尾追加)。"""
-    session = open_session(workspace, ScriptedAdapter([]), enable_memory=True, enable_subagents=False)
+    session = open_session(
+        workspace, ScriptedAdapter([]), options=SessionOptions(enable_memory=True), enable_subagents=False
+    )
     try:
         names = set(session._tools)  # noqa: SLF001 — 装配契约:集合可断言
         assert names == _EXPECTED_BUILTINS | {"read_memory"}
@@ -127,7 +130,7 @@ def test_enable_memory_adds_read_memory_to_default_table(workspace: Path) -> Non
 def test_both_switches_compose_without_collisions(workspace: Path) -> None:
     """T16 开关矩阵收口:两开关正交可叠加,14+5+1=20,无重名冲突。"""
     session = open_session(
-        workspace, ScriptedAdapter([]), enable_subagents=True, enable_memory=True
+        workspace, ScriptedAdapter([]), enable_subagents=True, options=SessionOptions(enable_memory=True)
     )
     try:
         names = set(session._tools)  # noqa: SLF001 — 装配契约:集合可断言
@@ -141,7 +144,7 @@ def test_both_switches_compose_without_collisions(workspace: Path) -> None:
 def test_scripted_turn_offers_web_tools_without_network(workspace: Path, mode: str) -> None:
     """模型无需连接网络即可直接使用或按需发现网页工具。"""
     adapter = ScriptedAdapter([_resp("done")])
-    session = open_session(workspace, adapter, tool_mode=mode)
+    session = open_session(workspace, adapter, options=SessionOptions(tool_mode=mode))
     try:
         result = asyncio.run(session.submit("hello"))
         assert result.status is TurnStatus.COMPLETED

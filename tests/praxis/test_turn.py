@@ -18,18 +18,18 @@ import pytest
 
 from praxis.adapters.models.scripted import ScriptedAdapter
 from praxis.core import permission
-from praxis.core.agents import cascade_for_tx
 from praxis.core.budget import BudgetTracker
 from praxis.core.completion import CompletionBlocker, CompletionEvidence
 from praxis.core.context import build_context, to_messages
 from praxis.core.events import Subscription
+from praxis.core.session import SessionModel
 from praxis.core.statemachine import TurnStatus, transition
-from praxis.core.turn import TurnDeps, TurnState, run_turn
+from praxis.core.turn import ModelTurn, TurnIdentity, run_turn
 from praxis.protocol.budget import Limits
 from praxis.protocol.channels import ChannelForbiddenError
 from praxis.protocol.events import Event, ModelResponseReceived, TurnStatusChanged
 from praxis.protocol.hooks import HookOutcome, HookSetup, HookSpec
-from praxis.protocol.items import ItemKind
+from praxis.protocol.items import Item, ItemKind
 from praxis.protocol.json import JsonValue
 from praxis.protocol.messages import ToolCall
 from praxis.protocol.models import (
@@ -58,7 +58,7 @@ from praxis.protocol.tools import (
 from praxis.store.log import ItemEntry, Store
 from praxis.store.turns import create_turn, get_turn
 from praxis.tools.builtins.filesystem import create_read_tool, create_write_tool
-from tests.praxis.tool_facts import allow_permission
+from tests.praxis.tool_facts import allow_permission, turn_context
 
 THREAD = "thread-1"
 TURN = "turn-1"
@@ -97,15 +97,10 @@ def _deps(
     workspace: Path,
     adapter: Any,
     tools: Mapping[str, Tool],
-) -> TurnDeps:
-    policy = PermissionPolicy()
-    return TurnDeps(
-        store=store,
-        bus=bus,
-        adapter=adapter,
-        tools=tools,
-        permissions=PermissionContext(workspace=str(workspace), policy=policy, mode="on-request"),
-        workspace=workspace,
+) -> ModelTurn:
+    return ModelTurn(
+        dispatch=turn_context(store, bus, workspace, TurnIdentity(TURN, THREAD), tools=tools),
+        model=SessionModel(adapter=adapter),
         system_prompt="test-agent system prompt",
     )
 
@@ -155,6 +150,49 @@ def _drain(sub: Subscription) -> list[Event]:
 # ---------------------------------------------------------------------------
 
 
+def test_single_answer_reads_history_once_on_entry_and_once_for_completion(
+    store: Store, bus: Any, workspace: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _turn(store)
+    store.append_items(THREAD, TURN, [ItemEntry(ItemKind.USER_MESSAGE, {"text": "hello"})])
+    snapshots: list[tuple[ItemKind, ...]] = []
+    read = store.read_turn_items
+
+    def observe(turn_id: str) -> list[Item]:
+        items = read(turn_id)
+        snapshots.append(tuple(item.kind for item in items))
+        return items
+
+    monkeypatch.setattr(store, "read_turn_items", observe)
+    deps = _deps(store, bus, workspace, ScriptedAdapter([_resp("done")]), {})
+
+    result = asyncio.run(run_turn(deps))
+
+    assert result.status is TurnStatus.COMPLETED
+    assert [snapshot.count(ItemKind.MODEL_RESPONSE) for snapshot in snapshots] == [0, 1]
+
+
+def test_completion_pause_does_not_reopen_authority_after_commit(
+    store: Store, bus: Any, workspace: Path,
+) -> None:
+    _turn(store)
+    deps = _deps(store, bus, workspace, ScriptedAdapter([_resp("done")]), {})
+    waiting = CompletionEvidence("head", "waiting", (CompletionBlocker("ci_pending", "CI", "wait"),), ())
+
+    def refresh() -> PermissionContext:
+        turn = get_turn(store, TURN)
+        if turn is not None and turn.status != TurnStatus.RUNNING:
+            raise RuntimeError("the execution lease is already released")
+        return deps.dispatch.permissions
+
+    deps = replace(
+        deps, dispatch=replace(deps.dispatch, refresh_permissions=refresh), completion_evidence=lambda: waiting
+    )
+    result = asyncio.run(run_turn(deps))
+
+    assert (result.status, result.reason) == (TurnStatus.PAUSED, "completion_waiting")
+
+
 def test_multitool_turn_completes(store: Store, bus: Any, workspace: Path) -> None:
     """resp1 调 write+read 两个工具,resp2 纯文本收尾:B12 管道写 item、循环不重复。"""
     _turn(store)
@@ -176,7 +214,7 @@ def test_multitool_turn_completes(store: Store, bus: Any, workspace: Path) -> No
         {"write": create_write_tool(workspace), "read": create_read_tool(workspace)},
     )
 
-    result = asyncio.run(run_turn(deps, TurnState(TURN, THREAD)))
+    result = asyncio.run(run_turn(deps))
 
     assert result.status is TurnStatus.COMPLETED and result.output == "完成"
     assert result.turn_id == TURN and result.reason == "model_finished"
@@ -231,7 +269,7 @@ def test_shared_calls_overlap_and_keep_exclusive_barriers(
     }
     names = tuple(tools)
     adapter = ScriptedAdapter([_resp("", tuple((name, name, {}) for name in names)), _resp("done")])
-    result = asyncio.run(run_turn(_deps(store, bus, workspace, adapter, tools), TurnState(TURN, THREAD)))
+    result = asyncio.run(run_turn(_deps(store, bus, workspace, adapter, tools)))
 
     assert result.status is TurnStatus.COMPLETED
     assert ran_after == [True]
@@ -283,7 +321,7 @@ def test_shared_batch_drains_before_pause_or_cancel(
     adapter = ScriptedAdapter([_resp("", tuple((name, name, {}) for name in tools)), _resp("unreachable")])
 
     async def run() -> None:
-        task = asyncio.create_task(run_turn(_deps(store, bus, workspace, adapter, tools), TurnState(TURN, THREAD)))
+        task = asyncio.create_task(run_turn(_deps(store, bus, workspace, adapter, tools)))
         await asyncio.wait_for(both_running.wait(), 1)
         await asyncio.sleep(0)
         turn = get_turn(store, TURN)
@@ -312,7 +350,7 @@ def test_model_response_item_keeps_reasoning_separate_from_content(
     adapter = ScriptedAdapter([_resp("answer", reasoning="chain of thought")])
     deps = _deps(store, bus, workspace, adapter, {})
 
-    result = asyncio.run(run_turn(deps, TurnState(TURN, THREAD)))
+    result = asyncio.run(run_turn(deps))
 
     assert result.status is TurnStatus.COMPLETED and result.output == "answer"
     response_item = next(
@@ -332,7 +370,7 @@ def test_task_shutdown_is_resumable(store: Store, bus: Any, workspace: Path) -> 
     deps = _deps(store, bus, workspace, adapter, {"hang": _toy_tool("hang", hang=started)})
 
     async def scenario() -> Any:
-        task = asyncio.create_task(run_turn(deps, TurnState(TURN, THREAD)))
+        task = asyncio.create_task(run_turn(deps))
         await started.wait()
         await asyncio.sleep(0.01)  # 让循环确认挂进 execute 内部
         task.cancel()
@@ -362,7 +400,7 @@ def test_untyped_executor_error_still_leaves_recoverable_turn(store: Store, bus:
     adapter = _BrokenAdapter([])
     deps = _deps(store, bus, workspace, adapter, {"noop": _toy_tool("noop")})
 
-    result = asyncio.run(run_turn(deps, TurnState(TURN, THREAD)))
+    result = asyncio.run(run_turn(deps))
 
     assert result.status is TurnStatus.INTERRUPTED
     assert result.output == ""
@@ -423,10 +461,6 @@ def test_failure_settles_all_tool_windows_and_open_model_claims(store: Store, bu
         ItemEntry(ItemKind.MODEL_BUDGET_CLAIM, {"claim_id": "dispatched", "tokens": 100}),
         ItemEntry(ItemKind.MODEL_BUDGET_DISPATCH, {"claim_id": "dispatched"}),
     ])
-    deps = replace(
-        _deps(store, bus, workspace, _ForbiddenAdapter([]), {"noop": _toy_tool("noop")}),
-        cancel_children_tx=cascade_for_tx,
-    )
     second = Store(store.db_path, read_only=True)
     seen: list[str] = []
     emit = bus.emit
@@ -440,7 +474,8 @@ def test_failure_settles_all_tool_windows_and_open_model_claims(store: Store, bu
             emit(event)
 
     try:
-        result = asyncio.run(run_turn(replace(deps, bus=ObserveTransition()), TurnState(TURN, THREAD)))
+        deps = _deps(store, ObserveTransition(), workspace, _ForbiddenAdapter([]), {"noop": _toy_tool("noop")})
+        result = asyncio.run(run_turn(deps))
     finally:
         second.close()
 
@@ -463,7 +498,7 @@ def test_ci_turns_pending_during_stop_and_pauses_without_a_further_sample(
     _turn(store)
     pending = False
 
-    def evaluate(_unknown: object) -> CompletionEvidence:
+    def evaluate() -> CompletionEvidence:
         if not pending:
             return CompletionEvidence("head", "ready", (), ())
         return CompletionEvidence("head", "waiting", (CompletionBlocker("ci_pending", "CI", "wait"),), ())
@@ -474,11 +509,9 @@ def test_ci_turns_pending_during_stop_and_pauses_without_a_further_sample(
         return HookOutcome("allowed")
 
     hooks = HookSetup((HookSpec("final-check", "1", "Stop", ("/bin/true",), str(workspace)),), allow_stop)
-    deps = replace(
-        _deps(store, bus, workspace, ScriptedAdapter([_resp("done")]), {}),
-        hooks=hooks, completion_evidence=evaluate,
-    )
-    result = asyncio.run(run_turn(deps, TurnState(TURN, THREAD)))
+    deps = _deps(store, bus, workspace, ScriptedAdapter([_resp("done")]), {})
+    deps = replace(deps, dispatch=replace(deps.dispatch, hooks=hooks), completion_evidence=evaluate)
+    result = asyncio.run(run_turn(deps))
 
     assert (result.status, result.reason) == (TurnStatus.PAUSED, "completion_waiting")
     items = store.read_turn_items(TURN)
@@ -498,9 +531,9 @@ def test_publication_requirements_can_progress_before_waiting_for_ci(
         CompletionBlocker("publication_required", "open_pr"),
         CompletionBlocker("ci_current_checks_required", "CI", "wait"),
     ), ())
-    deps = replace(_deps(store, bus, workspace, adapter, {}), completion_evidence=lambda _: evidence)
+    deps = replace(_deps(store, bus, workspace, adapter, {}), completion_evidence=lambda: evidence)
 
-    result = asyncio.run(run_turn(deps, TurnState(TURN, THREAD)))
+    result = asyncio.run(run_turn(deps))
 
     assert (result.status, result.reason) == (TurnStatus.PAUSED, "completion_blocked")
     feedback, = [item for item in store.read_turn_items(TURN) if item.kind == ItemKind.COMPLETION_FEEDBACK]
@@ -545,11 +578,9 @@ def test_stop_continuation_preserves_shared_step_budget_after_child_spends_last_
         return HookOutcome("blocked", "continue")
 
     hooks = HookSetup((HookSpec("final-check", "1", "Stop", ("/bin/true",), str(workspace)),), spend_child_step)
-    deps = replace(
-        _deps(store, bus, workspace, ScriptedAdapter([_resp("done")]), {}),
-        hooks=hooks, budget=budget,
-    )
-    result = asyncio.run(run_turn(deps, TurnState(TURN, THREAD)))
+    deps = _deps(store, bus, workspace, ScriptedAdapter([_resp("done")]), {})
+    deps = replace(deps, dispatch=replace(deps.dispatch, hooks=hooks, budget=budget))
+    result = asyncio.run(run_turn(deps))
 
     assert (result.status, result.reason, result.budget_dimension) == (TurnStatus.PAUSED, "budget_exhausted", "steps")
     assert not any(item.kind == ItemKind.COMPLETION_FEEDBACK for item in store.read_turn_items(TURN))
@@ -559,8 +590,7 @@ def test_loop_has_no_independent_round_cutoff(store: Store, bus: Any, workspace:
     _turn(store)
     script = [_resp("", ((f"c{i}", "noop", {}),)) for i in range(55)]
     adapter = ScriptedAdapter([*script, _resp("delivered")])
-    result = asyncio.run(run_turn(_deps(store, bus, workspace, adapter, {"noop": _toy_tool("noop")}),
-                                  TurnState(TURN, THREAD)))
+    result = asyncio.run(run_turn(_deps(store, bus, workspace, adapter, {"noop": _toy_tool("noop")})))
     assert result.status is TurnStatus.COMPLETED and result.output == "delivered"
     assert sum(item.kind == ItemKind.TOOL_RESULT for item in store.read_turn_items(TURN)) == 55
 
@@ -579,7 +609,7 @@ def test_steering_enters_at_step_boundary(store: Store, bus: Any, workspace: Pat
     adapter = ScriptedAdapter([_resp("", (("c1", "inject", {}),)), _resp("完成")])
     deps = _deps(store, bus, workspace, adapter, {"inject": _toy_tool("inject", on_run=inject)})
 
-    result = asyncio.run(run_turn(deps, TurnState(TURN, THREAD)))
+    result = asyncio.run(run_turn(deps))
 
     assert result.status is TurnStatus.COMPLETED
     assert adapter.last_request is not None  # 即第二次 build_request
@@ -601,7 +631,7 @@ def test_slow_subscriber_does_not_block_turn(store: Store, bus: Any, workspace: 
                 sub.queue.put_nowait(ModelResponseReceived(turn_id="filler", content_preview="x"))
             except asyncio.QueueFull:
                 break
-        return await run_turn(deps, TurnState(TURN, THREAD))
+        return await run_turn(deps)
 
     result = asyncio.run(scenario())
 
@@ -623,7 +653,7 @@ def test_ask_pauses_with_pending_approvals(
     adapter = ScriptedAdapter([_resp("", (("c1", "write", args),)), _resp("不可达")])
     deps = _deps(store, bus, workspace, adapter, {"write": create_write_tool(workspace)})
 
-    result = asyncio.run(run_turn(deps, TurnState(TURN, THREAD)))
+    result = asyncio.run(run_turn(deps))
 
     assert result.status is TurnStatus.PAUSED  # transition 由管道完成,循环不重复
     assert result.reason == "approval_required"
@@ -646,9 +676,8 @@ def test_resume_calls_execute_then_complete(
     args = {"path": "note.txt", "content": "hello resume"}
     adapter = ScriptedAdapter([_resp("", (("c1", "write", args),)), _resp("完成")])
     deps = _deps(store, bus, workspace, adapter, {"write": create_write_tool(workspace)})
-    state = TurnState(TURN, THREAD)
 
-    paused = asyncio.run(run_turn(deps, state))
+    paused = asyncio.run(run_turn(deps))
     assert paused.status is TurnStatus.PAUSED
 
     # Task 14 语义:approval_decision item + 回合回 RUNNING,然后带 resume_calls 重入
@@ -681,7 +710,7 @@ def test_resume_calls_execute_then_complete(
     )
     transition(store, bus, TURN, TurnStatus.RUNNING, reason="resumed")
 
-    resumed = asyncio.run(run_turn(deps, state, resume_calls=[BoundCall("c1", "write", args, declaration_seq)]))
+    resumed = asyncio.run(run_turn(deps, resume_calls=[BoundCall("c1", "write", args, declaration_seq)]))
 
     assert resumed.status is TurnStatus.COMPLETED and resumed.output == "完成"
     assert resumed.pending_approvals == ()  # 已有 decision 的 call 不再计入待批
@@ -699,10 +728,12 @@ def test_unknown_tool_calls_surface_in_result(store: Store, bus: Any, workspace:
     adapter = ScriptedAdapter([_resp("", (("c9", "nope", {}),)), _resp("已纠正")])
     deps = _deps(store, bus, workspace, adapter, {"noop": _toy_tool("noop")})
 
-    result = asyncio.run(run_turn(deps, TurnState(TURN, THREAD)))
+    result = asyncio.run(run_turn(deps))
 
     assert result.status is TurnStatus.COMPLETED
     assert result.unknown_calls == ("c9",)
+    assert result.unknown_tool_calls == ("c9",)
+    assert result.pending_resolutions == () and result.resume_actions == ()
     items = store.read_turn_items(TURN)
     assert [i.kind for i in items].count(ItemKind.TOOL_DISPATCH) == 0  # 未知工具不落 tool_call
     err = [i for i in items if i.kind == ItemKind.TOOL_RESULT][0]
@@ -717,7 +748,7 @@ def test_loop_keeps_the_newest_identical_read_without_skipping_dispatch(store, b
         _resp("", ((f"r{i}", "read", {"path": "example.py"}),)) for i in range(3)
     ] + [_resp("done")])
     deps = _deps(store, bus, workspace, adapter, {"read": create_read_tool(workspace)})
-    assert asyncio.run(run_turn(deps, TurnState(TURN, THREAD))).status is TurnStatus.COMPLETED
+    assert asyncio.run(run_turn(deps)).status is TurnStatus.COMPLETED
 
     items = store.read_turn_items(TURN)
     receipts = [item for item in items if item.kind == ItemKind.TOOL_RESULT]
@@ -755,9 +786,11 @@ def test_loop_preserves_distinct_observations_even_with_matching_text(store, bus
     deps = _deps(store, bus, workspace, adapter, {
         "read": create_read_tool(workspace), "intervene": _toy_tool("intervene", on_run=edit),
     })
-    assert asyncio.run(run_turn(deps, TurnState(TURN, THREAD))).status is TurnStatus.COMPLETED
+    assert asyncio.run(run_turn(deps)).status is TurnStatus.COMPLETED
     tools = {
-        m.result.call_id: m.result.output["text"] for m in adapter.last_request.messages if m.result and m.result.call_id in ("a", "c")
+        message.result.call_id: message.result.output["text"]
+        for message in adapter.last_request.messages
+        if message.result and message.result.call_id in ("a", "c")
     }
     assert tools["a"] == body and tools["c"] == (workspace / second["path"]).read_text()
 
@@ -768,7 +801,7 @@ def test_repeated_partial_reads_keep_both_pages_and_do_not_claim_files_unchanged
     args = {"path": "large", "max_bytes": 2048}
     adapter = ScriptedAdapter([_resp("", ((cid, "read", args),)) for cid in ("a", "b")] + [_resp("done")])
     deps = _deps(store, bus, workspace, adapter, {"read": create_read_tool(workspace)})
-    assert asyncio.run(run_turn(deps, TurnState(TURN, THREAD))).status is TurnStatus.COMPLETED
+    assert asyncio.run(run_turn(deps)).status is TurnStatus.COMPLETED
     tools = [m.result.output for m in adapter.last_request.messages if m.role == "tool"]
     # A repeated partial observation must still carry both the cursor and the complete page.
     assert tools == [{"truncated": True, "size_bytes": 6000, "next_offset": 2048, "text": "abcd" * 512}] * 2
@@ -782,7 +815,7 @@ def test_loop_restores_prior_observation_after_checkpoint_and_reopen(store, bus,
     args = {"path": "lib.py"}
     adapter = ScriptedAdapter([_resp("", (("old", "read", args),))])
     deps = _deps(store, bus, workspace, adapter, {"read": read})
-    assert asyncio.run(run_turn(deps, TurnState(TURN, THREAD))).status is TurnStatus.INTERRUPTED
+    assert asyncio.run(run_turn(deps)).status is TurnStatus.INTERRUPTED
     receipt = next(item for item in store.read_turn_items(TURN) if item.kind == ItemKind.TOOL_RESULT)
     store.append_items(THREAD, TURN, [
         ItemEntry(ItemKind.SUMMARY, {"text": "Previous work"}),
@@ -793,7 +826,7 @@ def test_loop_restores_prior_observation_after_checkpoint_and_reopen(store, bus,
     transition(store, bus, TURN, TurnStatus.RUNNING, reason="resume_confirmed")
     adapter = ScriptedAdapter([_resp("", (("new", "read", args),)), _resp("done")])
     resumed = _deps(store, bus, workspace, adapter, {"read": read})
-    assert asyncio.run(run_turn(resumed, TurnState(TURN, THREAD))).status is TurnStatus.COMPLETED
+    assert asyncio.run(run_turn(resumed)).status is TurnStatus.COMPLETED
     tool, = [m for m in adapter.last_request.messages if m.role == "tool"]
     assert tool.result.output["text"] == body
     latest = next(i for i in reversed(store.read_turn_items(TURN)) if i.kind == ItemKind.MODEL_RESPONSE)

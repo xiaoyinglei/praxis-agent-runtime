@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import subprocess
+import sys
 from pathlib import Path
 
 from praxis.interfaces.chat import Chat
@@ -40,3 +42,33 @@ def test_selected_skill_is_a_durable_tool_call_before_the_first_model_response(w
             await session.aclose()
 
     asyncio.run(run())
+
+
+def test_optimized_python_keeps_the_selected_skill_and_its_version(workspace: Path) -> None:
+    skill = workspace / ".agents/skills/inspect/SKILL.md"
+    skill.parent.mkdir(parents=True)
+    skill.write_text("---\nname: inspect\ndescription: Read notes\n---\n\nAnswer briefly.")
+    script = workspace / "responses.json"
+    script.write_text('[{"content":"done"}]')
+    program = """
+import asyncio
+import sys
+from pathlib import Path
+from praxis import open_session
+
+async def run():
+    async with open_session(sys.argv[1], scripted=Path(sys.argv[2])) as session:
+        draft = session.save_draft("inspect the plan", skill="inspect")
+        result = await session.submit_draft(draft.revision)
+        declaration, = (i for i in session.items() if i.kind == "operator_request")
+        receipt, = (i for i in session.items() if i.kind == "tool_result")
+        print(result.status, receipt.payload["status"], *declaration.payload["request"]["tool_versions"])
+
+asyncio.run(run())
+"""
+    run = subprocess.run(
+        [sys.executable, "-O", "-c", program, str(workspace), str(script)],
+        capture_output=True, text=True, timeout=20,
+    )
+    assert run.returncode == 0, run.stderr
+    assert run.stdout.strip() == "completed ok invoke_skill"

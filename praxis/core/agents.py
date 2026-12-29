@@ -136,10 +136,7 @@ _STATUS_TO_LABEL: Final[Mapping[str, ChildStateLabel]] = {
 
 
 class ChildSessionFactory(Protocol):
-    """composition 注入的子 Session 工厂结构签名(parent 由组合根闭包绑定)。
-
-    内部仍调 build_session——Session 构造唯一点不破(CI 规则 7)。
-    """
+    """Create a child bound to its parent's database, model and authority ceilings."""
 
     def __call__(
         self,
@@ -623,7 +620,7 @@ class SubagentManager:
             if parent_turn is None or not TRANSITIONS[TurnStatus(parent_turn.status)]:
                 raise ChildLimitError(f"parent turn {parent_turn_id!r} is terminal; cannot spawn children")
             limits = worker_limits(self._limits, parent_turn.binding)
-            for key in ("model", "model_alias", "reasoning_effort", "tool_mode"):
+            for key in ("model", "model_alias", "model_endpoint_digest", "reasoning_effort", "tool_mode"):
                 if key in parent_turn.binding:
                     inherited[key] = parent_turn.binding[key]
         if isinstance(depth, bool) or not isinstance(depth, int) or depth < 0:

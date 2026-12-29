@@ -204,7 +204,6 @@ def _exec_ctx(
         else PermissionContext(workspace=str(workspace), policy=effective, mode="on-request"),
         turn_id=turn_id,
         thread_id="thread-1",
-        policy_revision=effective.revision,
     )
 
 
@@ -241,7 +240,7 @@ def test_mcp_server_killed_mid_session_bounded_failure_and_clean_reconnect(tmp_p
             {2: lambda: os.kill(pid, signal.SIGKILL)},
         )
         session = build_session(
-            workspace, adapter, policy=PermissionPolicy(), extra_tools=bundle.tools, integrations=(bundle,)
+            workspace, adapter, policy=PermissionPolicy(), mcp=bundle
         )
         try:
             result = await session.submit("fault: mcp kill mid-session")

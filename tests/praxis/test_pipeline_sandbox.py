@@ -133,7 +133,6 @@ def _make_ctx(
         ),
         turn_id=turn.turn_id,
         thread_id="thread-1",
-        policy_revision=policy.revision,
         compile_sandbox=compiler,
         finalize_sandbox=finalizer,
     )

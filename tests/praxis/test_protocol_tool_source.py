@@ -40,7 +40,6 @@ def _ctx(store: Store, workspace: Path, tools: dict[str, Tool]) -> ExecCtx:
         ),
         turn_id=turn.turn_id,
         thread_id="thread-1",
-        policy_revision=PermissionPolicy().revision,
     )
 
 

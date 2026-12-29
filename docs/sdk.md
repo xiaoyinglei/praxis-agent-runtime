@@ -133,11 +133,16 @@ async def recover(workspace: Path, turn_id: str) -> None:
 | 等待审批 | 根据 `pending_approvals` 核对调用后传 `approval={"CALL_ID": "allow"}` 或 `"deny"` |
 | 等待对账 | 查看 `pending_resolutions` 中每项的 `resolution_id`、`path`、`state` 与 `actions`，核实后用 `resolutions` 提交对应动作 |
 | 预算耗尽 | 按 `budget_dimension` 指明的维度增加预算，例如 `await session.resume(turn_id, extend={"steps": 5})` |
+| 缺少计价信息 | 为原模型配置价格，重开会话后用 `await session.resume(turn_id)` 重试。仍然缺价时会继续暂停，不会发送模型请求 |
 | 执行争用 | 捕获 `ConversationBusy`，读取当前 Turn 状态 |
 | 中断待确认 | 捕获 `ResumeNotConfirmed`，经操作者确认后续跑 |
 | 无效 Turn、决策或模型选择 | 处理 `ValueError` 或 `KeyError` 并在应用中显示具体错误 |
 
-恢复使用原 Turn 的配置、工作区和数据库。传入 `resume_turn_id` 时省略 `options`。若创建时用了独立 `db_path`，恢复和读取时也传相同路径。票据过期时重新读取 `result` 核对当前动作。[Turn 结果定义](../praxis/core/results.py) · [对账动作](guide.md#执行查看和恢复)
+传入 `resume_turn_id` 时省略 `options`。会话会恢复原 Turn 的工具模式、程序执行等设置，并重新核对当前权限和工具版本。若创建时用了独立 `db_path`，恢复和读取时也传相同路径。
+
+省略 `model` 时优先使用原 Turn 的模型别名。旧记录没有别名时才使用当前默认模型。显式传入 `model` 也要通过身份校验。模型别名、实际模型名、服务商或服务地址与原记录不符时，恢复会在发送历史前失败。旧记录只能核对当时保存的身份字段。
+
+提交返回和 `result(turn_id)` 从同一份日志读取结果。`unknown_tool_calls` 记录工具名错误，这些调用没有派发。`unknown_calls` 表示结果待确认的调用或结束钩子。同一调用 ID 可以在不同回复中重复，对账时请用当前 `pending_resolutions` 的 `resolution_id` 和允许的动作。没有可选动作时只检查证据。票据过期时重新读取 `result`。[Turn 结果定义](../praxis/core/results.py) · [对账动作](guide.md#执行查看和恢复)
 
 ## 回放和实时事件
 
@@ -155,7 +160,9 @@ def inspect(workspace: Path, turn_id: str, after_seq: int = 0) -> None:
             print(item.seq, item.turn_id, item.kind)
 ```
 
-`open_controls` 打开时会尝试回收已中断的执行，可用于独立进程发取消请求。默认 `result` 只投影历史验收结论。传入 `compare_workspace=True` 会额外读取文件。此时 `workspace_matches_verification` 为 `True` 表示一致，`False` 表示有差异，`None` 表示尚未比较或缺少可比较的本地版本。
+`open_controls` 返回 `SessionControls`，打开时会尝试回收已中断的执行。它可以读取历史、记录审批决定、发送取消请求和执行受权限约束的人工操作。这里的 `resume` 只用于继续人工操作，例如确认一次提交。提交新输入或继续模型任务请使用 `open_session`。
+
+默认 `result` 只读取历史验收结论。传入 `compare_workspace=True` 会额外读取文件。此时 `workspace_matches_verification` 为 `True` 表示一致，`False` 表示有差异，`None` 表示尚未比较或缺少可比较的本地版本。
 
 只需查已有库时，使用 `open_reader`。它以只读方式打开现有 SQLite 库，找不到库会抛出 `FileNotFoundError`。
 

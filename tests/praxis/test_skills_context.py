@@ -23,8 +23,9 @@ from praxis.adapters.models.scripted import ScriptedAdapter
 from praxis.adapters.models.tokenization import measure_request
 from praxis.core.context import append_skill_catalog, build_context, to_messages
 from praxis.core.events import EventBus
+from praxis.core.session import SessionModel
 from praxis.core.statemachine import TurnStatus, transition
-from praxis.core.turn import TurnDeps, TurnState, run_turn
+from praxis.core.turn import ModelTurn, TurnIdentity, run_turn
 from praxis.protocol.items import ItemKind
 from praxis.protocol.models import (
     ModelMessage,
@@ -33,8 +34,6 @@ from praxis.protocol.models import (
     Usage,
     WireRequest,
 )
-from praxis.protocol.permission import PermissionContext
-from praxis.protocol.policy import PermissionPolicy
 from praxis.protocol.skills import (
     MAX_CATALOG_LISTING_CHARS,
     MAX_SKILL_DESCRIPTION_CHARS,
@@ -44,6 +43,7 @@ from praxis.protocol.skills import (
 )
 from praxis.store.log import ItemEntry, Store
 from praxis.store.turns import create_turn
+from tests.praxis.tool_facts import turn_context
 
 THREAD = "thread-1"
 TURN = "turn-1"
@@ -115,19 +115,11 @@ def _turn_deps(
     *,
     skills_catalog: SkillCatalog | None = None,
     compact_limit_tokens: int | None = None,
-) -> TurnDeps:
-    return TurnDeps(
-        store=store,
-        bus=bus,
-        adapter=adapter,
-        tools={},
-        permissions=PermissionContext(
-            workspace=str(workspace), policy=PermissionPolicy(), mode="never"
-        ),
-        workspace=workspace,
+) -> ModelTurn:
+    return ModelTurn(
+        dispatch=turn_context(store, bus, workspace, TurnIdentity(TURN, THREAD), mode="never"),
+        model=SessionModel(adapter=adapter, compact_limit_tokens=compact_limit_tokens, measure_tokens=_measure),
         system_prompt=SYSTEM_PROMPT,
-        compact_limit_tokens=compact_limit_tokens,
-        measure_tokens=_measure,
         skills_catalog=skills_catalog,
     )
 
@@ -233,7 +225,7 @@ def test_catalog_message_reaches_build_request_wire_body(
     catalog = _catalog(_manifest("alpha", "does alpha things"))
     deps = _turn_deps(store, bus, workspace, adapter, skills_catalog=catalog)
 
-    result = asyncio.run(run_turn(deps, TurnState(TURN, THREAD)))
+    result = asyncio.run(run_turn(deps))
 
     assert result.status is TurnStatus.COMPLETED and result.output == "done"
     request = adapter.last_request
@@ -281,7 +273,7 @@ def test_compaction_measure_sees_the_same_enriched_messages(
         compact_limit_tokens=baseline_tokens,
     )
 
-    result = asyncio.run(run_turn(deps, TurnState(TURN, THREAD)))
+    result = asyncio.run(run_turn(deps))
 
     assert result.status is TurnStatus.COMPLETED and result.output == "done"
     kinds = [item.kind for item in store.read_items(THREAD)]

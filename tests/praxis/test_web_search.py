@@ -678,7 +678,6 @@ def _exec_ctx(
         permissions=permissions,
         turn_id=turn.turn_id,
         thread_id="thread-1",
-        policy_revision=permissions.policy.revision,
     )
 
 

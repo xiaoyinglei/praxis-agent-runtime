@@ -615,7 +615,6 @@ def make_exec_ctx(
         ),
         turn_id=turn.turn_id,
         thread_id="thread-1",
-        policy_revision=policy.revision,
         artifacts=artifacts,
     )
 

@@ -17,6 +17,7 @@ import pytest
 
 from praxis import composition
 from praxis.interfaces import sdk
+from praxis.protocol.session import SessionOptions
 
 
 def _reply(text: str = "done") -> sdk.ModelResponse:
@@ -248,7 +249,9 @@ def _status_seq(session: sdk.Session, turn_id: str) -> int:
 
 @pytest.mark.parametrize("cut", ["before", "after"])
 def test_resume_accepts_input_and_transition_in_one_commit(workspace: Path, cut: str) -> None:
-    session = sdk.open_session(workspace, sdk.ScriptedAdapter([_reply()]), thread_id="root", budget=sdk.Limits(steps=0))
+    session = sdk.open_session(
+        workspace, sdk.ScriptedAdapter([_reply()]), thread_id="root", options=SessionOptions(budget=sdk.Limits(steps=0))
+    )
     try:
         paused = asyncio.run(session.submit("paused by budget"))
         turn_id = paused.turn_id
@@ -419,7 +422,9 @@ def test_first_start_creates_thread_only_with_durable_enqueue(workspace: Path) -
 
 
 def test_resume_unblocks_an_older_queued_start(workspace: Path) -> None:
-    original = sdk.open_session(workspace, sdk.ScriptedAdapter([]), thread_id="root", budget=sdk.Limits(steps=0))
+    original = sdk.open_session(
+        workspace, sdk.ScriptedAdapter([]), thread_id="root", options=SessionOptions(budget=sdk.Limits(steps=0))
+    )
     try:
         paused = asyncio.run(original.submit("paused by budget"))
         assert paused.status == "paused"

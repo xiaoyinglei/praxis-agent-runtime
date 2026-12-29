@@ -24,6 +24,7 @@ from praxis.interfaces.sdk import (
     open_session,
     open_session_controls,
 )
+from praxis.protocol.session import SessionOptions
 from praxis.store.artifacts import ArtifactStore
 from praxis.store.log import ItemEntry
 from tests.praxis.acceptance.test_background_host import HostCLI
@@ -213,7 +214,7 @@ def test_operator_commits_only_attributed_paths_with_explicit_approval(tmp_path:
                 ]
             ),
             thread_id="delivery",
-            enable_delivery=True,
+            options=SessionOptions(enable_delivery=True),
         )
         try:
             source = await session.submit("Edit note.txt")
@@ -404,7 +405,9 @@ def test_delivery_command_records_a_bundle_without_editing_the_workspace(tmp_pat
     )
 
     async def run() -> None:
-        session = open_session(workspace, adapter, thread_id="delivery", enable_delivery=True, mode="bypass")
+        session = open_session(
+            workspace, adapter, thread_id="delivery", options=SessionOptions(enable_delivery=True), mode="bypass"
+        )
         try:
             turn = await session.submit("Produce the two candidate files")
             if turn.status is TurnStatus.PAUSED:

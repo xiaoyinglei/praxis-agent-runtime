@@ -13,7 +13,7 @@ import logging
 import os
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
 from sqlite3 import Connection
@@ -69,10 +69,10 @@ from praxis.core.execution import (
 from praxis.core.locks import ThreadBusy, ThreadExecutionLock, WorkspaceWriteLock, thread_execution_lock
 from praxis.core.memory import MemoryDriver, MemorySnapshot, enqueue_memory_job, read_memory_snapshot
 from praxis.core.permission import apply_update, extend_policy
-from praxis.core.pipeline import Receipt, SandboxCompiler, SandboxFinalizer, tool_result_entry
+from praxis.core.pipeline import DispatchContext, Receipt, SandboxCompiler, SandboxFinalizer, tool_result_entry
 from praxis.core.recovery import mark_interrupted, sweep
-from praxis.core.resolutions import RESOLUTION_PAUSES, pending_resolutions, resolve_entries, restore_original
-from praxis.core.results import compare_verified_workspace, project_result, read_result_tx, with_verification
+from praxis.core.resolutions import pending_resolutions, resolve_entries, restore_original
+from praxis.core.results import compare_verified_workspace, project_result, read_result_tx, retry_transition
 from praxis.core.statemachine import TurnStatus, transition
 from praxis.core.tool_discovery import (
     DISCOVER,
@@ -82,13 +82,14 @@ from praxis.core.tool_discovery import (
     restore_step_tools,
 )
 from praxis.core.turn import (
+    ModelTurn,
+    OperatorTurn,
     TurnDeps,
     TurnResult,
-    TurnState,
     pending_stop_hooks,
     run_turn,
 )
-from praxis.protocol.agents import ROOT_WORKSPACE_KEY
+from praxis.protocol.agents import AGENT_TOOL_NAMES, ROOT_WORKSPACE_KEY
 from praxis.protocol.attachments import (
     ATTACHMENTS_KEY,
     DRAFT_REVISION_KEY,
@@ -101,7 +102,6 @@ from praxis.protocol.attachments import (
     validate_attachments,
 )
 from praxis.protocol.budget import (
-    BUDGET_CONTENTION_REASON,
     EXTENSION_KEYS,
     UNLIMITED,
     Limits,
@@ -116,12 +116,7 @@ from praxis.protocol.channel_delivery import (
     PublicationRequest,
 )
 from praxis.protocol.channels import CHANNEL_INPUT_KEY, ChannelForbiddenError
-from praxis.protocol.completion import (
-    COMPLETION_POLICY_KEY,
-    COMPLETION_RETRY_REASONS,
-    CompletionPolicy,
-    completion_from_binding,
-)
+from praxis.protocol.completion import CompletionPolicy
 from praxis.protocol.delivery import (
     APPLY_BUNDLE_TOOL,
     COMMIT_CHANGES_TOOL,
@@ -136,8 +131,8 @@ from praxis.protocol.delivery import (
 from praxis.protocol.hooks import HookSetup
 from praxis.protocol.items import Item, ItemKind
 from praxis.protocol.json import JsonValue, canonical_json
+from praxis.protocol.messages import ToolCall
 from praxis.protocol.models import (
-    REASONING_EFFORTS,
     CostMicros,
     ModelAdapter,
     ModelSettings,
@@ -156,6 +151,7 @@ from praxis.protocol.permission import (
 )
 from praxis.protocol.policy import PermissionPolicy
 from praxis.protocol.retry import ModelDispatchRefusedError, ModelFailure, RetryingStream
+from praxis.protocol.session import ModelIdentity, SessionOptions, TurnBinding
 from praxis.protocol.skills import MAX_SKILL_NAME_CHARS, SkillCatalog
 from praxis.protocol.tools import BoundCall, ResultStatus, Tool, ToolTarget
 from praxis.protocol.workspaces import (
@@ -185,6 +181,7 @@ from praxis.store.log import (
     read_receipt_turn_tx,
     read_thread_items_tx,
     read_turn_items_tx,
+    thread_tail_seq_tx,
     turn_tail_seq_tx,
 )
 from praxis.store.tool_records import snapshot
@@ -227,17 +224,11 @@ class ApprovalSnapshotChangedError(ValueError):
 
 
 class AsyncCloser(Protocol):
-    """composition 注入的异步收尾面(Task 15/T19;core 不 import 具体实现)。
-
-    ``CommandSessions.aclose()`` 与 T19 ``McpBundle.aclose()`` 均结构匹配。
-    Session 只经这个协议触达后台命令会话与 MCP integrations:取消在跑命令、
-    删除 marker、关闭 MCP owner task/沙箱产物——不留活口。
-    """
+    """An owned resource that closes on the execution event loop."""
 
     async def aclose(self) -> None: ...
 
 
-# Task 15 名字保留为同一协议的别名(不新增第二 closer 协议;T19 ruling)。
 CommandSessionsCloser = AsyncCloser
 
 
@@ -285,6 +276,103 @@ def _atomic_write_text(path: Path, content: str) -> None:
 # ---------------------------------------------------------------------------
 
 
+@dataclass(frozen=True, slots=True, kw_only=True)
+class SessionModel:
+    """The client and the limits, accounting and retry rules for that client."""
+
+    adapter: ModelAdapter | None = None
+    owner: AsyncCloser | None = None
+    identity: ModelIdentity | None = None
+    reasoning_effort: ReasoningEffort | None = None
+    unit_costs: CostMicros | None = None
+    measure_budget_input: BudgetInputMeasure | None = None
+    measure_tokens: Callable[[WireRequest], int] | None = None
+    context_window_tokens: int | None = None
+    max_output_tokens: int | None = None
+    compact_limit_tokens: int | None = None
+    summary_max_output_tokens: int = SUMMARY_MAX_OUTPUT_TOKENS
+    summary_prompt_max_chars: int = SUMMARY_PROMPT_MAX_CHARS
+    retry_stream: RetryingStream | None = None
+    classify_failure: Callable[[BaseException], ModelFailure] | None = None
+
+    def require_adapter(self) -> ModelAdapter:
+        if self.adapter is None:
+            raise ValueError("a control-only session cannot execute or change permissions")
+        return self.adapter
+
+    def turn_identity(self) -> ModelIdentity:
+        if self.identity is not None:
+            return self.identity
+        # Only injected adapters without a spec need a probe in the caller's execution context.
+        adapter = self.require_adapter()
+        try:
+            wire_id = adapter.build_request((), (), ModelSettings()).model
+        except Exception:  # noqa: BLE001 — an adapter may require a nonempty message list
+            return ModelIdentity()
+        return ModelIdentity(wire_id or None)
+
+
+def borrow_session_model(parent: Session) -> SessionModel:
+    """Share the parent's provider and accounting without transferring ownership."""
+    model = parent._model
+    if model.adapter is None:
+        raise ValueError("a control-only session cannot lend a model")
+    return replace(model, owner=None)
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class _ResumeRequest:
+    """Inputs from one caller. A recorded approval is valid only at its original pause."""
+
+    confirm: bool = False
+    approval: Mapping[str, Literal["allow", "deny"]] | None = None
+    reconcile: Mapping[str, Literal["ok", "failed"]] | None = None
+    resolutions: Mapping[str, str] | None = None
+    permission_updates: Sequence[PermissionUpdate] = ()
+    extend: Mapping[str, int] | None = None
+    approval_request_seq: int | None = None
+    approval_pause_seq: int | None = None
+
+    def __post_init__(self) -> None:
+        other_input = self.confirm or self.approval or self.reconcile or self.extend or self.permission_updates
+        if self.resolutions and (other_input or self.has_recorded_approval):
+            raise ValueError("resolve pending operations separately at a current pause")
+        if self.has_recorded_approval:
+            cursors = self.approval_request_seq, self.approval_pause_seq
+            if other_input or any(type(seq) is not int or seq < 1 for seq in cursors):
+                raise ValueError("durable approval resume requires only request and pause sequences")
+
+    @property
+    def has_recorded_approval(self) -> bool:
+        return self.approval_request_seq is not None or self.approval_pause_seq is not None
+
+    @property
+    def bare(self) -> bool:
+        return not any((self.confirm, self.approval, self.reconcile, self.resolutions, self.permission_updates,
+                        self.extend, self.has_recorded_approval))
+
+    def explicit_reason(self, turn: Turn) -> str | None:
+        """Validate the requested transition. A bare retry also needs current pause facts."""
+        status = TurnStatus(turn.status)
+        if status is TurnStatus.INTERRUPTED:
+            if not self.confirm:
+                raise ResumeNotConfirmed(f"turn {turn.turn_id!r} is interrupted and requires confirm=True")
+            if self.approval or self.has_recorded_approval:
+                raise ValueError("approval requires a current approval pause")
+            return "resume_confirmed"
+        if status is TurnStatus.RUNNING:
+            raise ValueError(f"turn {turn.turn_id!r} is still running; not resumable")
+        if status is not TurnStatus.PAUSED:
+            raise ValueError(f"turn {turn.turn_id!r} is {status.value}; terminal turns are not resumable")
+        if self.reconcile or self.resolutions:
+            return "reconciled"
+        if self.approval or self.has_recorded_approval:
+            return "approval_decided"
+        if self.extend:
+            return "budget_extended"
+        return None
+
+
 class Session:
     """一个 thread 的会话门面:提交/续跑/转向/查询。构造只允许 composition.py。"""
 
@@ -293,23 +381,16 @@ class Session:
         store: Store,
         bus: EventBus,
         workspace: Path,
-        adapter: ModelAdapter | None,
+        model: SessionModel,
         tools: Mapping[str, Tool],
         permissions: PermissionContext,
         thread_id: str,
-        system_prompt: str | None = None,
+        *,
+        options: SessionOptions,
         compile_sandbox: SandboxCompiler | None = None,
         finalize_sandbox: SandboxFinalizer | None = None,
-        retry_stream: RetryingStream | None = None,
         artifacts: ArtifactStore | None = None,
         input_artifacts: ArtifactStore | None = None,
-        compact_limit_tokens: int | None = None,
-        measure_tokens: Callable[[WireRequest], int] | None = None,
-        context_window_tokens: int | None = None,
-        measure_budget_input: BudgetInputMeasure | None = None,
-        classify_model_failure: Callable[[BaseException], ModelFailure] | None = None,
-        summary_max_output_tokens: int = SUMMARY_MAX_OUTPUT_TOKENS,
-        summary_prompt_max_chars: int = SUMMARY_PROMPT_MAX_CHARS,
         command_sessions: AsyncCloser | None = None,
         hooks: HookSetup | None = None,
         skills_catalog: SkillCatalog | None = None,
@@ -317,14 +398,11 @@ class Session:
         browser_tools_factory: Callable[[], tuple[tuple[Tool, ...], AsyncCloser | None]] | None = None,
         browser_tools: tuple[Tool, ...] = (),
         browser_integration: AsyncCloser | None = None,
-        budget: Limits = UNLIMITED,
-        unit_costs: CostMicros | None = None,
         child_session_factory: ChildSessionFactory | None = None,
         subagent_limits: Mapping[str, int] | None = None,
         worker_state: Callable[[Connection, Turn], tuple[int, int]] | None = None,
         persist_always: bool = True,
         memory: MemoryDriver | None = None,
-        enable_memory: bool = False,
         child_workspace_mode: WorkspaceMode | None = None,
         control_policy: Callable[[Path], PermissionPolicy] | None = None,
         reload_permissions: Callable[[], PermissionContext] | None = None,
@@ -333,21 +411,14 @@ class Session:
         checkpoints: WorkspaceCheckpoints | None = None,
         operator_tools: Mapping[str, Tool] | None = None,
         operator_hooks: Callable[[], HookSetup | None] | None = None,
-        enable_delivery: bool = False,
-        completion_policy: CompletionPolicy | None = None,
         completion_evaluator: Callable[[str, CompletionPolicy, Sequence[str]], CompletionEvidence] | None = None,
-        reasoning_effort: ReasoningEffort | None = None,
-        model_alias: str | None = None,
         approval_reviewer: ApprovalReviewer | None = None,
-        tool_mode: str = "auto",
     ) -> None:
         self._store = store
         self._input_artifacts = input_artifacts
         self._bus = bus
         self._workspace = Path(workspace)
-        self._adapter = adapter
-        self._reasoning_effort = reasoning_effort
-        self._model_alias = model_alias
+        self._model = model
         self._approval_reviewer = approval_reviewer
         self._control_policy = control_policy
         self._reload_permissions = reload_permissions
@@ -356,9 +427,7 @@ class Session:
         self._checkpoints = checkpoints
         self._operator_tools = dict(operator_tools or {})
         self._operator_hooks = operator_hooks
-        self._delivery_enabled = enable_delivery
-        self._tool_mode = tool_mode
-        self._completion_policy = completion_policy
+        self._options = options
         self._completion_evaluator = completion_evaluator
         self._tools = dict(tools)
         self._permissions = permissions
@@ -371,35 +440,28 @@ class Session:
         self._declared_revision = permissions.policy.revision
         self._thread_id = thread_id
         self._context_window = ContextWindow(thread_id)
-        self._system_prompt = system_prompt
-        self._compile_sandbox = compile_sandbox
-        self._finalize_sandbox = finalize_sandbox
-        self._retry_stream = retry_stream
-        self._artifacts = artifacts
-        self._compact_limit_tokens = compact_limit_tokens
-        self._measure_tokens = measure_tokens
-        self._context_window_tokens = context_window_tokens
-        self._measure_budget_input = measure_budget_input
-        self._classify_model_failure = classify_model_failure
-        self._summary_max_output_tokens = summary_max_output_tokens
-        self._summary_prompt_max_chars = summary_prompt_max_chars
+        # Only bind services whose lifetime is the entire session. Permissions,
+        # published tools and budget must be selected again on every resume.
+        self._new_dispatch = partial(
+            DispatchContext,
+            store=store,
+            bus=bus,
+            workspace=self._workspace,
+            thread_id=thread_id,
+            compile_sandbox=compile_sandbox,
+            finalize_sandbox=finalize_sandbox,
+            artifacts=artifacts,
+            reconcile_workspace_writers=reconcile_workspace_writers,
+            checkpoints=checkpoints,
+        )
         self._command_sessions = command_sessions
-        # T19:宿主装配的异步收尾面(MCP bundle 等);close/aclose 统一收尾。
         self._integrations = tuple(integrations)
         self._browser_tools_factory = browser_tools_factory
         self._browser_tools = browser_tools
         self._browser_integration = browser_integration
         self._hooks = hooks
-        # None = 不注入 skill 目录(既有测试/单测路径);composition 注入 loader 产出。
         self._skills_catalog = skills_catalog
-        # 阶段4 T3:root limits 进 turn binding;unit_costs 由 composition 从
-        # ModelSpec.cost 取一次注入(R-T3-4;None = 无单价,cost 限额生效时
-        # admit_dispatch fail-closed pricing_unavailable)。
-        self._budget = budget
-        self._unit_costs = unit_costs
         self._budget_binding_warned = False
-        # 阶段4 T5:子 Session 工厂(composition 注入,内部仍调 build_session——
-        # Session 构造唯一点不破)。None = 未装配(单测直构路径),spawn 明确拒绝。
         self._child_session_factory = child_session_factory
         self._subagent_limits = worker_limits(subagent_limits)
         self._worker_state = worker_state
@@ -413,7 +475,6 @@ class Session:
         self._active_task: asyncio.Task[Any] | None = None
         self._active_turn_id: str | None = None
         # Hosted turns can read memory while the detached host owns the driver.
-        self._memory_enabled = enable_memory or memory is not None
         self._memory = memory
 
     # -- 身份与生命周期 -------------------------------------------------------
@@ -432,9 +493,7 @@ class Session:
     @property
     def adapter(self) -> ModelAdapter:
         """模型适配器(子 Session 复用同一实例——生产适配器无状态可共享)。"""
-        if self._adapter is None:
-            raise ValueError("a control-only session cannot execute or change permissions")
-        return self._adapter
+        return self._model.require_adapter()
 
     @property
     def tools(self) -> Mapping[str, Tool]:
@@ -444,7 +503,7 @@ class Session:
     @property
     def model_alias(self) -> str | None:
         """The configured model name for new turns in this session."""
-        return self._model_alias
+        return self._model.identity.alias if self._model.identity is not None else None
 
     @property
     def skills(self) -> SkillCatalog:
@@ -452,7 +511,7 @@ class Session:
 
     @property
     def tool_mode(self) -> str:
-        return self._tool_mode
+        return self._options.tool_mode
 
     def replace_capability_tools(
         self, previous: Sequence[Tool], replacement: Sequence[Tool], *,
@@ -509,7 +568,7 @@ class Session:
     @property
     def unit_costs(self) -> CostMicros | None:
         """composition 注入的单价(子继承同一单价;None = 未配置计价)。"""
-        return self._unit_costs
+        return self._model.unit_costs
 
     @property
     def active_turn_id(self) -> str | None:
@@ -591,13 +650,7 @@ class Session:
                 logger.warning("session integration teardown failed", exc_info=True)
 
     def close(self) -> None:
-        """同步收尾;EventBus 无持久资源,不另设关闭。
-
-        Task 15/T19:先走后台命令会话与 integrations 收尾(取消在跑会话、删
-        marker、关闭 MCP 连接),最后关 store。同步 API 在无运行中事件循环时用
-        ``asyncio.run``;若被异步宿主调用,交给当前循环(store 仍立即关闭——
-        集成本身不依赖 store,T19 测试钉住这一顺序)。
-        """
+        """Close the store synchronously. On an active event loop use aclose to await all resources."""
         if self._memory is not None:
             self._memory.cancel()
         if self._command_sessions is None and not self._integrations:
@@ -611,8 +664,6 @@ class Session:
             else:
                 asyncio.ensure_future(self._close_runtime())
         finally:
-            # 修复轮 #5:closer 抛 BaseException(如 KeyboardInterrupt)时也绝不
-            # 让写者线程成为孤儿——store.close 必须执行。
             self._store.close()
 
     # -- 权限更新(Task 8:once/session/always;设计 §5.3/§5.12;裁决 R6)-----
@@ -637,7 +688,7 @@ class Session:
 
         NetworkRule 同时用于 Web URL 和显式声明的命令网络目的地。
         """
-        _ = self.adapter
+        self._model.require_adapter()
         self._permissions = apply_update(self._permissions, update)
         memory_only: PermissionNotice | None = None
         if update.destination == "always":
@@ -694,7 +745,7 @@ class Session:
             raise ValueError("only manual and on-request modes can change during a Turn")
         if at_next_dispatch and self._permissions.desktop_approval and self._permissions.mode == "bypass":
             raise ValueError("full access can change after the current Turn ends")
-        if self._adapter is None and not (at_next_dispatch and self._active_task is not None):
+        if self._model.adapter is None and not (at_next_dispatch and self._active_task is not None):
             raise ValueError("permission mode changes require a foreground execution session")
         if self._active_task is not None and not at_next_dispatch:
             raise ConversationBusy("permission mode cannot change during an active Turn")
@@ -796,7 +847,7 @@ class Session:
     def claim_execution(self, turn_id: str | None = None) -> ThreadExecutionLock:
         """Claim this assembled thread without waiting; the caller closes the handle."""
         if turn_id is None:
-            _ = self.adapter
+            self._model.require_adapter()
         else:
             self._turn_tools(self._execution_turn(turn_id))
         return self._claim_thread()
@@ -1003,53 +1054,78 @@ class Session:
         """Run an explicitly supported human operation through the tool pipeline."""
         if tool_name not in self._operator_tools:
             raise ValueError(f"operator operation {tool_name!r} is unavailable")
-        call_id = uuid4().hex
-        declaration = ItemEntry(
-            ItemKind.OPERATOR_REQUEST,
-            {
-                "tool_calls": ({"type": "tool_call", "call_id": call_id, "name": tool_name, "input": arguments},),
-            },
-        )
+        declaration = ToolCall(uuid4().hex, tool_name, arguments)
         binding: dict[str, JsonValue] = {ROOT_WORKSPACE_KEY: str(self._workspace), "operator_tool": tool_name}
         binding["workspace_identity"] = workspace_identity(self._workspace)
         with self._claim_thread() as ownership:
             turn_id, seq = self._store.transact(
                 lambda conn: self._create_submission(conn, declaration, binding, ownership),
             )
-            call = BoundCall(call_id, tool_name, arguments, declaration_seq=seq)
+            call = BoundCall(declaration.call_id, tool_name, declaration.input, declaration_seq=seq)
             return await self._execute(turn_id, (), ownership, initial_call=call)
 
     def _turn_tools(self, turn: Turn) -> Mapping[str, Tool]:
+        operator = self._operator_name(turn)
+        if operator is None:
+            self._model.require_adapter()
+            return self._model_tools(TurnBinding.from_mapping(turn.binding))
+        return {operator: self._operator_tools[operator]}
+
+    def _operator_name(self, turn: Turn) -> str | None:
         operator = turn.binding.get("operator_tool")
         if operator is None:
-            _ = self.adapter
-            return self._tools
+            return None
         if not isinstance(operator, str) or operator not in self._operator_tools:
             raise ValueError(f"operator operation {operator!r} is unavailable")
-        return {operator: self._operator_tools[operator]}
+        return operator
+
+    def _model_tools(self, binding: TurnBinding) -> Mapping[str, Tool]:
+        """A host may support workers even when this Turn was created without them."""
+        if binding.enable_subagents is False and self._worker_state is not None:
+            return {name: tool for name, tool in self._tools.items() if name not in AGENT_TOOL_NAMES}
+        return self._tools
 
     def resume_requires_reassembly(self, turn_id: str) -> bool:
         """Identify a persisted model Turn whose runtime differs from this client."""
-        turn = self._execution_turn(turn_id)
-        if turn.binding.get("operator_tool") is not None:
-            return False
-        requirements = completion_from_binding(turn.binding)
-        requires_children = requirements is not None and requirements.integrate_write_children
-        recorded_children = turn.binding.get("enable_subagents")
-        return (
-            (turn.binding.get("enable_delivery") is True) != self._delivery_enabled
-            or turn.binding.get("tool_mode", "full") != self._tool_mode
-            or (turn.binding.get("enable_memory") is True) != self._memory_enabled
-            or requires_children and "integrate_child_workspace" not in self._tools
-            or isinstance(recorded_children, bool) and recorded_children != ("spawn_subagent" in self._tools)
+        return self._resume_mismatch(self._execution_turn(turn_id)) is not None
+
+    def _runtime_binding(self, tools: Mapping[str, Tool], *, identify_model: bool = True) -> TurnBinding:
+        program = tools.get("code_execution")
+        return TurnBinding(
+            model=self._model.turn_identity() if identify_model else ModelIdentity(),
+            reasoning_effort=self._model.reasoning_effort,
+            tool_mode=self._options.tool_mode,
+            enable_subagents=self._worker_state is not None and "spawn_subagent" in tools,
+            enable_program=bool(program and program.program_versions),
+            enable_delivery=self._options.enable_delivery,
+            enable_memory=self._options.enable_memory,
+            completion_policy=self._options.completion_policy,
         )
+
+    def _resume_mismatch(self, turn: Turn) -> str | None:
+        if turn.binding.get("operator_tool") is not None:
+            return None
+        recorded = TurnBinding.from_mapping(turn.binding)
+        tools = self._model_tools(recorded)
+        policy = recorded.completion_policy
+        if policy and policy.integrate_write_children and "integrate_child_workspace" not in tools:
+            return "integrate_child_workspace"
+        return recorded.mismatch(self._runtime_binding(tools, identify_model=recorded.model != ModelIdentity()))
+
+    def _bound_turn(self, turn_id: str) -> Turn:
+        """Check the persisted workspace, model and tools before resuming or adopting a Turn."""
+        turn = self._execution_turn(turn_id)
+        mismatch = self._resume_mismatch(turn)
+        if mismatch is not None:
+            raise ValueError(f"session {mismatch} differs from this Turn, reopen with resume_turn_id={turn_id!r}")
+        return turn
 
     async def submit_owned(
         self, text: str, turn_id: str | None, ownership: ThreadExecutionLock,
         *, attachments: Sequence[AttachmentRef] = (),
     ) -> TurnResult:
         """Submit under the caller's claim, or adopt the turn atomically created by spawn."""
-        _ = self.adapter
+        self._model.require_adapter()
         ownership.check(self._workspace, self._thread_id)
         message = self._input_entry(text, attachments)
         if turn_id is None:
@@ -1063,14 +1139,14 @@ class Session:
         return await self._execute(turn_id, (), ownership)
 
     def _check_adoptable(self, turn_id: str) -> Turn:
-        turn = self._execution_turn(turn_id)
+        turn = self._bound_turn(turn_id)
         if turn.status != TurnStatus.RUNNING.value:
             raise ValueError(f"cannot adopt turn {turn_id!r} in status {turn.status!r}")
         return turn
 
     async def drive_owned(self, turn_id: str, ownership: ThreadExecutionLock) -> TurnResult:
         """Drive an admitted turn whose initial user input is already durable."""
-        _ = self.adapter
+        self._model.require_adapter()
         ownership.check(self._workspace, self._thread_id)
         turn = self._check_adoptable(turn_id)
         calls = (
@@ -1096,28 +1172,15 @@ class Session:
     def submission_binding(self, ownership: ThreadExecutionLock) -> dict[str, JsonValue]:
         """Prepare root metadata under the claim, in the caller's adapter context."""
         ownership.check(self._workspace, self._thread_id)
-        binding: dict[str, JsonValue] = {"model": self._model_id(), ROOT_WORKSPACE_KEY: str(self._workspace)}
+        binding = self._runtime_binding(self._tools).to_dict()
+        binding[ROOT_WORKSPACE_KEY] = str(self._workspace)
         binding["workspace_identity"] = workspace_identity(self._workspace)
         if self._permissions.desktop_approval and self._permissions.mode == "bypass":
             binding["workbench_full_access"] = True
-        if self._model_alias is not None:
-            binding["model_alias"] = self._model_alias
-        if self._reasoning_effort is not None:
-            binding["reasoning_effort"] = self._reasoning_effort
-        budget_payload = limits_payload(self._budget)
+        budget_payload = limits_payload(self._options.budget)
         if budget_payload:
             binding["budget"] = budget_payload
-        if self._memory_enabled:
-            binding["enable_memory"] = True
-        if "code_execution" in self._tools and self._tools["code_execution"].program_versions:
-            binding["enable_program"] = True
-        binding["tool_mode"] = self._tool_mode
         binding["subagent_limits"] = dict(self._subagent_limits)
-        binding["enable_subagents"] = "spawn_subagent" in self._tools
-        if self._delivery_enabled:
-            binding["enable_delivery"] = True
-        if self._completion_policy is not None:
-            binding[COMPLETION_POLICY_KEY] = self._completion_policy.model_dump(mode="python")
         return binding
 
     def create_submission_tx(
@@ -1127,7 +1190,8 @@ class Session:
         return self._create_submission(conn, message, binding, ownership)[0]
 
     def _create_submission(
-        self, conn: Connection, message: ItemEntry, binding: Mapping[str, JsonValue], ownership: ThreadExecutionLock,
+        self, conn: Connection, message: ItemEntry | ToolCall, binding: Mapping[str, JsonValue],
+        ownership: ThreadExecutionLock,
     ) -> tuple[str, int]:
         ownership.check(self._workspace, self._thread_id)
         # Custom DB callers can use different lock directories. Compare the
@@ -1135,52 +1199,57 @@ class Session:
         if self.check_root_thread_tx(conn):
             raise ConversationBusy(f"thread {self._thread_id!r} already has a running turn")
         turn_id = uuid4().hex
-        entries = [message]
-        skill = message.payload.get("selected_skill")
-        selected_tools: list[JsonValue] = []
-        if message.kind == ItemKind.USER_MESSAGE and isinstance(skill, str):
-            manifest = self.skills.get(skill)
-            if manifest is None or manifest.disable_model_invocation or "invoke_skill" not in self._tools:
-                raise ValueError(f"skill {skill!r} is unavailable for invocation")
-            selected_tools.append(
-                {"type": "tool_call", "call_id": uuid4().hex, "name": "invoke_skill", "input": {"name": skill}}
-            )
-            binding = {**binding, "selected_skill": skill}
-        if message.kind == ItemKind.USER_MESSAGE and message.payload.get("share_browser") is True:
-            if "browser_share" not in self._tools:
-                raise ValueError("enable the browser plugin before sharing a tab")
-            selected_tools.append({"type": "tool_call", "call_id": uuid4().hex, "name": "browser_share", "input": {}})
-            binding = {**binding, "share_browser": True}
-        if selected_tools:
-            source = "selected_skill" if not binding.get("share_browser") else (
-                "selected_skill_and_browser" if len(selected_tools) > 1 else "selected_browser"
-            )
-            entries.append(ItemEntry(
-                ItemKind.OPERATOR_REQUEST, {"source": source, "tool_calls": tuple(selected_tools)},
-            ))
-        if entries[-1].kind == ItemKind.OPERATOR_REQUEST:
-            registry = self._operator_tools if message.kind == ItemKind.OPERATOR_REQUEST else self._tools
-            calls = entries[-1].payload["tool_calls"]
-            assert isinstance(calls, tuple)
-            versions: dict[str, JsonValue] = {}
-            for block in calls:
-                assert isinstance(block, Mapping) and isinstance(name := block["name"], str)
-                tool = registry[name]
-                versions[name] = snapshot(conn, registration(tool))
-                if tool.config_snapshot is not None:
-                    snapshot(conn, tool.config_snapshot)
-            through = conn.execute(
-                "SELECT coalesce(max(seq),0) FROM items WHERE thread_id=?", (self._thread_id,)
-            ).fetchone()[0]
-            request: dict[str, JsonValue] = {
-                "through_seq": through + len(entries) - 1,
-                "tool_versions": versions,
-                "instruction_versions": {},
-            }
-            entries[-1] = ItemEntry(ItemKind.OPERATOR_REQUEST, {**entries[-1].payload, "request": request})
+        if isinstance(message, ToolCall):
+            entries = [self._operator_request_tx(conn, (message,), self._operator_tools)]
+        else:
+            entries = [message]
+            selected, flags = self._selected_tools(message)
+            if selected:
+                binding = {**binding, **flags}
+                source = "selected_skill" if "selected_skill" in flags else "selected_browser"
+                if len(selected) == 2:
+                    source = "selected_skill_and_browser"
+                entries.append(self._operator_request_tx(conn, selected, self._tools, source=source))
+
         entry, *_ = append_items_tx(conn, self._thread_id, turn_id, entries)
         create_turn_tx(conn, turn_id=turn_id, thread_id=self._thread_id, binding=binding)
         return turn_id, entry.seq
+
+    def _selected_tools(self, message: ItemEntry) -> tuple[list[ToolCall], dict[str, JsonValue]]:
+        calls: list[ToolCall] = []
+        flags: dict[str, JsonValue] = {}
+        skill = message.payload.get("selected_skill")
+        if isinstance(skill, str):
+            manifest = self.skills.get(skill)
+            if manifest is None or manifest.disable_model_invocation or "invoke_skill" not in self._tools:
+                raise ValueError(f"skill {skill!r} is unavailable for invocation")
+            calls.append(ToolCall(uuid4().hex, "invoke_skill", {"name": skill}))
+            flags["selected_skill"] = skill
+        if message.payload.get("share_browser") is True:
+            if "browser_share" not in self._tools:
+                raise ValueError("enable the browser plugin before sharing a tab")
+            calls.append(ToolCall(uuid4().hex, "browser_share", {}))
+            flags["share_browser"] = True
+        return calls, flags
+
+    def _operator_request_tx(
+        self, conn: Connection, calls: Sequence[ToolCall], registry: Mapping[str, Tool], *, source: str | None = None,
+    ) -> ItemEntry:
+        versions: dict[str, JsonValue] = {}
+        for call in calls:
+            tool = registry[call.name]
+            versions[call.name] = snapshot(conn, registration(tool))
+            if tool.config_snapshot is not None:
+                snapshot(conn, tool.config_snapshot)
+        # A selected skill or browser follows its user message in this same transaction.
+        through = thread_tail_seq_tx(conn, self._thread_id) + (1 if source else 0)
+        payload: dict[str, JsonValue] = {
+            "tool_calls": tuple(call.block() for call in calls),
+            "request": {"through_seq": through, "tool_versions": versions, "instruction_versions": {}},
+        }
+        if source:
+            payload["source"] = source
+        return ItemEntry(ItemKind.OPERATOR_REQUEST, payload)
 
     # -- resume ---------------------------------------------------------------
 
@@ -1195,20 +1264,11 @@ class Session:
         permission_updates: Sequence[PermissionUpdate] = (),
         extend: Mapping[str, int] | None = None,
     ) -> TurnResult:
-        """续跑 interrupted/paused turn——审批决策以 item 为事实显式落库,
-        授权建议经 ``permission_updates`` update 通道落地(两者不混写)。
+        """Resume the same Turn under a fresh execution claim.
 
-        ``permission_updates`` 是审批流里人类**显式选择**的建议落地(例如 URL
-        ask 的域级 NetworkRule):先纯代数预验(零写入),再逐条内存 apply、
-        always 批尾单次落盘(T15;落盘失败整批回滚),产生的授权范围披露收集进
-        TurnResult.notices 供 CLI 打印。审批本身仍是 once 决策——绝不因批准
-        一次调用而自动放宽权限。
-
-        ``extend``(阶段4 T3)是预算增量(Limits 维度名 → 非负 int):写一条
-        ``budget_extension`` item 折叠进本 turn limits,然后走同一续跑路径。
-        budget_exhausted 的 PAUSED 可只给 extend(无需 approval/reconcile);
-        校验(维度名/非负 int)与 approval/reconcile 同纪律——全部在 transition
-        之前,失败零写入零 transition(R-T3-3)。
+        Interrupted work needs confirmation. Approvals apply to one request, while
+        permission_updates explicitly change grants. Budget extensions are logged
+        with admission and never replace the original limits.
         """
         # Resolve persisted identity before touching a lockfile. The owner re-reads
         # state afterwards so a competitor cannot use this pre-claim snapshot.
@@ -1239,212 +1299,166 @@ class Session:
         refresh_admitted_permissions: Callable[[], None] | None = None,
     ) -> TurnResult:
         """Admit a resume under the caller's execution claim, then drive its Turn."""
-        bare = not any((
-            confirm, approval, reconcile, resolutions, permission_updates, extend,
-            approval_request_seq, approval_pause_seq,
-        ))
-        if bare and self._approval_reviewer is not None and prepare_admission is None:
-            ownership.check(self._workspace, self._thread_id)
-            self._execution_turn(turn_id)
-            if self._review_candidate(turn_id) is not None:
-                return await self._continue_reviews(self.result(turn_id), ownership)
-        with ExitStack() as claims:
-            if resolutions:
-                if confirm or reconcile or approval or extend or permission_updates or approval_request_seq is not None:
-                    raise ValueError("resolve pending operations separately at a current pause")
-                write_lock = claims.enter_context(WorkspaceWriteLock(self._workspace))
-                if not write_lock.try_acquire():
-                    raise ConversationBusy("workspace is busy, refresh pending actions")
-            calls, notices = self._prepare_resume_owned(
-                turn_id, ownership, confirm=confirm, approval=approval, reconcile=reconcile, resolutions=resolutions,
-                write_fd=write_lock.fd if resolutions else None,
-                permission_updates=permission_updates, extend=extend, approval_request_seq=approval_request_seq,
-                approval_pause_seq=approval_pause_seq, prepare_admission=prepare_admission,
-                refresh_admitted_permissions=refresh_admitted_permissions,
-            )
-        result = await self._execute(turn_id, calls, ownership)
-        return replace(result, notices=notices) if notices else result
-
-    def _prepare_resume_owned(
-        self,
-        turn_id: str,
-        ownership: ThreadExecutionLock,
-        *,
-        write_fd: int | None = None,
-        confirm: bool = False,
-        approval: Mapping[str, Literal["allow", "deny"]] | None = None,
-        reconcile: Mapping[str, Literal["ok", "failed"]] | None = None,
-        resolutions: Mapping[str, str] | None = None,
-        permission_updates: Sequence[PermissionUpdate] = (),
-        extend: Mapping[str, int] | None = None,
-        approval_request_seq: int | None = None,
-        approval_pause_seq: int | None = None,
-        prepare_admission: Callable[[Connection, Turn], None] | None = None,
-        refresh_admitted_permissions: Callable[[], None] | None = None,
-    ) -> tuple[Sequence[BoundCall], tuple[PermissionNotice, ...]]:
-        """Resume using a claim. A durable approval requires both observed cursor values.
-
-        Host admission runs inside the transition, using the locked host permission scope.
-        Permission updates are reserved for the direct resume path.
-        """
-        ownership.check(self._workspace, self._thread_id)
-        turn = self._execution_turn(turn_id)
-        # An intact manifest with damaged primary records cannot justify
-        # replaying writes or consuming a pending approval.
-        self._context_window = ContextWindow(self._thread_id)
-        self._store.snapshot(lambda conn: self._context_window.advance(conn, turn_id))
-        tools = self._turn_tools(turn)
-        status = TurnStatus(turn.status)
-        source = self._store.snapshot(
-            lambda conn: turn_source_tx(conn, turn.binding, str(self._workspace), self._thread_id)
+        request = _ResumeRequest(
+            confirm=confirm, approval=approval, reconcile=reconcile, resolutions=resolutions,
+            permission_updates=permission_updates, extend=extend,
+            approval_request_seq=approval_request_seq, approval_pause_seq=approval_pause_seq,
         )
-        durable = approval_request_seq is not None or approval_pause_seq is not None
-        if durable and (
-            type(approval_request_seq) is not int or type(approval_pause_seq) is not int
-            or approval or reconcile or resolutions or extend or permission_updates
-        ):
-            raise ValueError("durable approval resume requires only request and pause sequences")
-        retry_completion = False
-        retry_mode = False
-        retry_policy = False
-        if status is TurnStatus.INTERRUPTED:
-            if not confirm:
-                raise ResumeNotConfirmed(
-                    f"turn {turn_id!r} is interrupted; resume requires confirm=True (design §5.2)"
-                )
-            if approval or durable:
-                raise ValueError("approval requires a current approval pause")
-        elif status is TurnStatus.PAUSED:
-            if not approval and not reconcile and not resolutions and not extend and not durable:
-                reason = self._store.snapshot(lambda conn: last_status_reason_tx(conn, turn))
-                retry_completion = reason in COMPLETION_RETRY_REASONS
-                if reason == "approval_required":
-                    pause = self._store.snapshot(lambda conn: current_pause(read_approval_pause_tx(conn, turn_id)))
-                    self._refresh_permissions(preserve_ceilings=True)
-                    retry_mode = pause is not None and any(self._approval_mode_changed(item) for item in pause[1])
-                    retry_policy = pause is not None and any(
-                        item.payload.get("policy_revision") != self._permissions.policy.revision for item in pause[1]
-                    )
-                if not (retry_completion or retry_mode or retry_policy or reason == BUDGET_CONTENTION_REASON):
-                    raise ValueError("paused turn needs approval or reconcile (or extend to add budget)")
-        elif status is TurnStatus.RUNNING:
-            raise ValueError(f"turn {turn_id!r} is still running; not resumable")
-        else:
-            raise ValueError(f"turn {turn_id!r} is {status.value}; terminal turns are not resumable")
-
         if (prepare_admission is None) != (refresh_admitted_permissions is None):
             raise ValueError("host resume requires admission and a post-commit permission refresh")
         if prepare_admission is not None and permission_updates:
             raise ValueError("host resume cannot apply permission updates")
-        reconcile_entries = self._reconcile_entries(turn_id, reconcile) if reconcile else []
-        restore: tuple[str, ItemEntry] | None = None
-        if resolutions:
-            observed = self._store.read_turn_items(turn_id)
-            reconcile_entries = resolve_entries(
-                pending_resolutions(observed, pending_stop_hooks(observed), self._workspace, self._store.db_path),
-                resolutions,
+        if request.bare and self._approval_reviewer is not None and prepare_admission is None:
+            ownership.check(self._workspace, self._thread_id)
+            self._bound_turn(turn_id)
+            if self._review_candidate(turn_id) is not None:
+                return await self._continue_reviews(self.result(turn_id), ownership)
+
+        # File comparison, the transition and any restore share one writer lease.
+        with ExitStack() as claims:
+            write_fd = None
+            if resolutions:
+                lock = claims.enter_context(WorkspaceWriteLock(self._workspace))
+                if not lock.try_acquire():
+                    raise ConversationBusy("workspace is busy, refresh pending actions")
+                write_fd = lock.fd
+            calls = self._admit_resume(
+                turn_id, ownership, request, write_fd=write_fd, prepare_admission=prepare_admission,
+                refresh_admitted_permissions=refresh_admitted_permissions,
             )
-            if "restore_original" in resolutions.values():
-                if len(resolutions) != 1 or write_fd is None:
-                    raise ValueError("restore one original file at a time")
-                if self._reconcile_workspace_writers and not self._reconcile_workspace_writers(write_fd):
-                    raise ConversationBusy("workspace has an active writer")
-                receipt, = reconcile_entries
-                dispatch_id = str(receipt.payload["dispatch_id"])
-                restore = dispatch_id, receipt
-                reconcile_entries = [
-                    ItemEntry(
-                        ItemKind.WRITE_RESTORE,
-                        {
-                            "dispatch_id": dispatch_id,
-                            "resolution_id": next(iter(resolutions)),
-                        },
-                    )
-                ]
-        if extend:
-            validate_budget_extension(turn_id, extend)
-        extend_entry = self._budget_extension_entry(extend) if extend else None
+        return await self._execute(turn_id, calls, ownership)
+
+    def _admit_resume(
+        self,
+        turn_id: str,
+        ownership: ThreadExecutionLock,
+        request: _ResumeRequest,
+        *,
+        write_fd: int | None = None,
+        prepare_admission: Callable[[Connection, Turn], None] | None = None,
+        refresh_admitted_permissions: Callable[[], None] | None = None,
+    ) -> Sequence[BoundCall]:
+        """Commit admission before applying grants, restoring files or preparing tool calls."""
+        ownership.check(self._workspace, self._thread_id)
+        turn = self._bound_turn(turn_id)
+        tools = self._turn_tools(turn)
+        # Verify primary records before consuming any approval or replaying a write.
+        self._context_window = ContextWindow(self._thread_id)
+        self._store.snapshot(lambda conn: self._context_window.advance(conn, turn_id))
+        source = self._store.snapshot(
+            lambda conn: turn_source_tx(conn, turn.binding, str(self._workspace), self._thread_id)
+        )
+        reason = request.explicit_reason(turn) or self._retry_reason(turn)
+        observed: Sequence[Item] = ()
+        restore: ItemEntry | None = None
+        entries = self._reconcile_entries(turn_id, request.reconcile) if request.reconcile else []
+        if request.resolutions:
+            observed = self._store.read_turn_items(turn_id)
+            entries, restore = self._resolution_entries(observed, request.resolutions, write_fd)
+        if request.extend:
+            validate_budget_extension(turn_id, request.extend)
+            entries.append(self._budget_extension_entry(request.extend))
 
         if prepare_admission is None:
             self._refresh_permissions()
-        # Preview the explicitly selected grant batch, without applying it or touching disk.
         before_revision = self._permissions.policy.revision
-        effective_revision = self._validate_permission_updates(permission_updates).policy.revision
-        def approval_snapshot(conn: Connection) -> tuple[list[Item], int]:
-            items = read_approval_pause_tx(conn, turn_id)
+        effective_revision = self._validate_permission_updates(request.permission_updates).policy.revision
+        if turn.status == TurnStatus.PAUSED:
+            items, approval_tail = self._approval_snapshot(turn, request.approval or {})
+
+        def commit(conn: Connection, current: Turn) -> None:
+            if observed and observed[-1].seq != turn_tail_seq_tx(conn, turn_id):
+                raise ValueError("stale resolution, refresh the pending actions")
+            if source is not None:
+                check_source_revision_tx(conn, source.registration.source.source_id, source.workspace, source.revision)
+            if current.status != turn.status:
+                raise ValueError(f"turn {turn_id!r} changed status before resume")
+            if prepare_admission is not None:
+                prepare_admission(conn, current)
+            if turn.status == TurnStatus.PAUSED:
+                self._check_approval_snapshot(conn, turn_id, approval_tail)
+                self._commit_approval_resume(
+                    conn, current, items, request.approval or {}, before_revision, effective_revision,
+                    request.approval_request_seq, request.approval_pause_seq,
+                )
+            if entries:
+                append_items_tx(conn, self._thread_id, turn_id, entries)
+
+        transition(self._store, self._bus, turn_id, TurnStatus.RUNNING, reason=reason, prepare=commit)
+        try:
+            if refresh_admitted_permissions is not None:
+                refresh_admitted_permissions()
+            self._apply_resume_grants(turn_id, request.permission_updates)
+            if restore is not None and write_fd is not None:
+                permissions = self._permissions
+                if source is not None:
+                    limits = (*permissions.ceilings, source.registration.ceiling)
+                    permissions = replace(permissions, ceilings=limits)
+                dispatch_id = str(restore.payload["dispatch_id"])
+                restore_original(observed, dispatch_id, tools, self._workspace, permissions, write_fd)
+                self._store.append_items(self._thread_id, turn_id, [restore])
+            return self._classify_and_prepare(turn_id, tools, interrupted=turn.status == TurnStatus.INTERRUPTED)
+        except (Exception, asyncio.CancelledError) as exc:
+            mark_interrupted(self._store, self._bus, turn_id, f"resume_setup_error:{type(exc).__name__}")
+            raise
+
+    def _retry_reason(self, turn: Turn) -> str:
+        reason = self._store.snapshot(lambda conn: last_status_reason_tx(conn, turn))
+        if retry := retry_transition(reason):
+            return retry
+        if reason == "approval_required":
+            pause = self._store.snapshot(lambda conn: current_pause(read_approval_pause_tx(conn, turn.turn_id)))
+            self._refresh_permissions(preserve_ceilings=True)
+            if pause:
+                if any(self._approval_mode_changed(item) for item in pause[1]):
+                    return "approval_mode_changed"
+                if any(item.payload.get("policy_revision") != self._permissions.policy.revision for item in pause[1]):
+                    return "approval_policy_changed"
+        raise ValueError("paused turn needs approval or reconcile (or extend to add budget)")
+
+    def _resolution_entries(
+        self, observed: Sequence[Item], resolutions: Mapping[str, str], write_fd: int | None,
+    ) -> tuple[list[ItemEntry], ItemEntry | None]:
+        """For a restore, commit intent now and withhold the receipt until the file is restored."""
+        pending = pending_resolutions(observed, pending_stop_hooks(observed), self._workspace, self._store.db_path)
+        entries = resolve_entries(pending, resolutions)
+        if "restore_original" not in resolutions.values():
+            return entries, None
+        if len(resolutions) != 1 or write_fd is None:
+            raise ValueError("restore one original file at a time")
+        if self._reconcile_workspace_writers and not self._reconcile_workspace_writers(write_fd):
+            raise ConversationBusy("workspace has an active writer")
+        receipt, = entries
+        intent = ItemEntry(ItemKind.WRITE_RESTORE, {
+            "dispatch_id": receipt.payload["dispatch_id"], "resolution_id": next(iter(resolutions)),
+        })
+        return [intent], receipt
+
+    def _approval_snapshot(self, turn: Turn, approval: Mapping[str, str]) -> tuple[list[Item], int]:
+        def read(conn: Connection) -> tuple[list[Item], int]:
+            items = read_approval_pause_tx(conn, turn.turn_id)
             pause = current_pause(items)
             if pause is not None:
                 ready = {work.request_seq for work in ready_approvals(turn, items)}
                 for request in pause[1]:
-                    if request.seq in ready or str(request.payload.get("call_id")) in (approval or {}):
+                    if request.seq in ready or str(request.payload.get("call_id")) in approval:
                         validate_request_tx(conn, request)
-            return items, turn_tail_seq_tx(conn, turn_id)
+            return items, turn_tail_seq_tx(conn, turn.turn_id)
 
-        items, approval_tail = self._store.snapshot(approval_snapshot) if status is TurnStatus.PAUSED else ([], 0)
+        return self._store.snapshot(read)
 
-        def prepare(conn: Connection, current: Turn) -> None:
-            if resolutions and observed[-1].seq != turn_tail_seq_tx(conn, turn_id):
-                raise ValueError("stale resolution, refresh the pending actions")
-            if source is not None:
-                check_source_revision_tx(conn, source.registration.source.source_id, source.workspace, source.revision)
-            if current.status != status:
-                raise ValueError(f"turn {turn_id!r} changed status before resume")
-            if prepare_admission is not None:
-                prepare_admission(conn, current)
-            if status is TurnStatus.PAUSED:
-                self._check_approval_snapshot(conn, turn_id, approval_tail)
-                self._prepare_approval_resume(
-                    conn, current, items, approval or {}, before_revision, effective_revision,
-                    approval_request_seq, approval_pause_seq,
-                )
-            entries = [*reconcile_entries]
-            if extend_entry is not None:
-                entries.append(extend_entry)
-            if entries:
-                append_items_tx(conn, self._thread_id, turn_id, entries)
+    def _apply_resume_grants(self, turn_id: str, updates: Sequence[PermissionUpdate]) -> None:
+        # No success notice or dispatch if persisting a selected grant fails.
+        notices = self._apply_permission_updates(updates)
+        if notices:
+            self._store.append_items(self._thread_id, turn_id, [
+                ItemEntry(ItemKind.PERMISSION_NOTICE, {
+                    "kind": notice.kind, "text": notice.text, "event_id": uuid4().hex,
+                })
+                for notice in notices
+            ])
 
-        reason = (
-            "resume_confirmed" if status is TurnStatus.INTERRUPTED else
-            "reconciled" if reconcile or resolutions else
-            "approval_decided" if approval or durable else
-            "approval_mode_changed" if retry_mode else
-            "approval_policy_changed" if retry_policy else
-            "completion_recheck" if retry_completion else "budget_extended"
-        )
-        transition(self._store, self._bus, turn_id, TurnStatus.RUNNING, reason=reason, prepare=prepare)
-        try:
-            if refresh_admitted_permissions is not None:
-                refresh_admitted_permissions()
-
-            # A decision for an explicit grant batch is bound to its resulting revision.
-            # If applying the batch fails, no action is dispatched and no success notice is written.
-            notices = self._apply_permission_updates(permission_updates)
-            notices = tuple(
-                replace(notice, event_id=uuid4().hex) for notice in notices
-            )
-            if notices:
-                self._store.append_items(self._thread_id, turn_id, [
-                    ItemEntry(kind=ItemKind.PERMISSION_NOTICE, payload={
-                        "kind": notice.kind, "text": notice.text, "event_id": notice.event_id,
-                    })
-                    for notice in notices
-                ])
-            if restore is not None and write_fd is not None:
-                dispatch_id, receipt = restore
-                limits = self._permissions.ceilings
-                if source is not None:
-                    limits = (*limits, source.registration.ceiling)
-                restore_original(
-                    observed, dispatch_id, tools, self._workspace,
-                    replace(self._permissions, ceilings=limits), write_fd,
-                )
-                self._store.append_items(self._thread_id, turn_id, [receipt])
-            return self._classify_and_prepare(turn_id, tools, interrupted=status is TurnStatus.INTERRUPTED), notices
-        except Exception as exc:
-            mark_interrupted(self._store, self._bus, turn_id, f"resume_setup_error:{type(exc).__name__}")
-            raise
-
-    def _prepare_approval_resume(
+    def _commit_approval_resume(
         self,
         conn: Connection,
         turn: Turn,
@@ -2083,14 +2097,13 @@ class Session:
     # -- 内部执行入口 ----------------------------------------------------------
 
     def turn_budget_limits(self, turn_id: str) -> Limits:
-        """turn binding → root limits(R-T3-2 读端容错;公开供 T5 manager 取父限额)。
-
-        键缺失/None → UNLIMITED(历史 turn 零扰动);畸形值 → UNLIMITED 并
-        emit 一次性诊断——写方是我们自己(submit/composition/spawn),读端
-        fail-open 符合 §5.1 纪律:一条坏 binding 绝不炸既有 turn。
-        """
+        """Read the original root limits for a parent Turn, before ledger extensions."""
         turn = get_turn(self._store, turn_id)
-        raw = turn.binding.get("budget") if turn is not None else None
+        return self._budget_limits(turn) if turn is not None else UNLIMITED
+
+    def _budget_limits(self, turn: Turn) -> Limits:
+        """Legacy Turns without valid limits remain unlimited. Warn once for malformed data."""
+        raw = turn.binding.get("budget")
         if raw is None:
             return UNLIMITED
         if isinstance(raw, Mapping):
@@ -2102,10 +2115,25 @@ class Session:
             self._budget_binding_warned = True
             logger.warning(
                 "turn %s has malformed budget binding %r; treating as UNLIMITED (fail-open)",
-                turn_id,
+                turn.turn_id,
                 raw,
             )
         return UNLIMITED
+
+    def _budget_for(self, turn: Turn, *, reviewer: ApprovalReviewer | None = None) -> BudgetTracker:
+        """Use the same Turn ledger for sampling, tools and separately priced approval reviews."""
+        model = self._model
+        return BudgetTracker(
+            store=self._store,
+            thread_id=turn.thread_id,
+            turn_id=turn.turn_id,
+            root_limits=self._budget_limits(turn),
+            unit_costs=model.unit_costs,
+            measure_input=model.measure_budget_input,
+            classify_failure=model.classify_failure if reviewer is None else None,
+            approval_review=reviewer is not None,
+            review_unit_costs=reviewer.unit_costs if isinstance(reviewer, ModelApprovalReviewer) else None,
+        )
 
     def _review_candidate(self, turn_id: str) -> tuple[int, Item] | None:
         pause = self._store.snapshot(lambda conn: current_pause(read_approval_pause_tx(conn, turn_id)))
@@ -2146,10 +2174,8 @@ class Session:
                 or request.payload.get("policy_revision") != self._permissions.policy.revision
             )
             if changed:
-                calls, notices = self._prepare_resume_owned(turn_id, ownership)
+                calls = self._admit_resume(turn_id, ownership, _ResumeRequest())
                 result = await self._execute_once(turn_id, calls, ownership)
-                if notices:
-                    result = replace(result, notices=notices)
                 continue
             if not reviewed:
                 return result
@@ -2159,12 +2185,9 @@ class Session:
             ), None)
             if ready is None:
                 return self.result(turn_id)
-            calls, notices = self._prepare_resume_owned(
-                turn_id, ownership, approval_request_seq=ready.request_seq, approval_pause_seq=ready.pause_seq,
-            )
+            decision = _ResumeRequest(approval_request_seq=ready.request_seq, approval_pause_seq=ready.pause_seq)
+            calls = self._admit_resume(turn_id, ownership, decision)
             result = await self._execute_once(turn_id, calls, ownership)
-            if notices:
-                result = replace(result, notices=notices)
         return result
 
     async def _review_approval(self, turn_id: str, pause_seq: int, request: Item) -> bool:
@@ -2266,8 +2289,8 @@ class Session:
             reason=str(cast("Mapping[str,JsonValue]", request.payload["permission"])["reason"]),
         )
 
-        def start(conn: Connection) -> int | None:
-            self._control_turn(conn, turn_id)
+        def start(conn: Connection) -> tuple[Turn, int] | None:
+            turn = self._control_turn(conn, turn_id)
             current = read_approval_pause_tx(conn, turn_id)
             if current_pause(current) != (pause_seq, (request,)) or decision_for_request(current, request.seq):
                 return None
@@ -2277,7 +2300,7 @@ class Session:
             started, = append_items_tx(conn, self._thread_id, turn_id, [
                 ItemEntry(ItemKind.APPROVAL_REVIEW, {**identity, "phase": "started"})
             ])
-            return started.seq
+            return turn, started.seq
 
         def settle_cancel(*, started: bool) -> None:
             def settle(conn: Connection, _turn: Turn) -> None:
@@ -2304,20 +2327,16 @@ class Session:
                 first_approval_decision_tx(conn, turn_id, request.seq) is not None,
             )
 
-        tail = self._store.transact(start)
-        if tail is None:
+        admission = self._store.transact(start)
+        if admission is None:
             _, cancellation_pending, decided = self._store.snapshot(control_state)
             if cancellation_pending:
                 settle_cancel(started=False)
                 return False
             return decided
 
-        budget = BudgetTracker(
-            store=self._store, thread_id=self._thread_id, turn_id=turn_id,
-            root_limits=self.turn_budget_limits(turn_id), unit_costs=self._unit_costs,
-            measure_input=self._measure_budget_input, approval_review=True,
-            review_unit_costs=reviewer.unit_costs if isinstance(reviewer, ModelApprovalReviewer) else None,
-        )
+        turn, tail = admission
+        budget = self._budget_for(turn, reviewer=reviewer)
 
         def authorize_dispatch(conn: Connection) -> None:
             current = read_approval_pause_tx(conn, turn_id)
@@ -2389,142 +2408,116 @@ class Session:
         *,
         initial_call: BoundCall | None = None,
     ) -> TurnResult:
-        """Drive run_turn under the caller's existing thread lock.
-
-        BudgetTracker 恒注入(UNLIMITED 时 admit 恒放行,行为零扰动):
-        root limits 取 turn binding,unit_costs 取 composition 注入(R-T3-4);
-        child_reader 缺省 = store.read_items(build_tree 的生产默认,T5 子分配
-        经同一 reader 读子线程事实)。
-        """
+        """Execute under the caller's claim. Grants and channel ceilings last for this batch."""
         ownership.check(self._workspace, self._thread_id)
         turn = self._execution_turn(turn_id)
-        tools = self._turn_tools(turn)
-        operator = turn.binding.get("operator_tool")
-        hooks = self._operator_hooks() if operator is not None and self._operator_hooks is not None else self._hooks
-        completion_policy = completion_from_binding(turn.binding) if operator is None else None
-        evaluator = self._completion_evaluator
-
-        def completion_evidence(unknown: Sequence[str]) -> CompletionEvidence:
-            if evaluator is None or completion_policy is None:
-                raise RuntimeError("completion evidence is unavailable for this turn")
-            return evaluator(turn_id, completion_policy, unknown)
-        def memory_navigation() -> MemorySnapshot | None:
-            try:
-                return read_memory_snapshot(self._store, workspace=self._workspace)
-            except Exception:  # noqa: BLE001 — memory 是增强面,turn 可用性优先
-                logger.warning("memory navigation snapshot unavailable", exc_info=True)
-                return None
-
-        def refresh_dispatch_permissions() -> PermissionContext:
-            self._refresh_permissions(preserve_ceilings=True)
-            return self._permissions
-
-        system_prompt = self._system_prompt or ""
-        if completion_policy is not None:
-            system_prompt += "\n\n" + completion_instructions(completion_policy, turn_id)
-        effort = turn.binding.get("reasoning_effort")
-        deps = TurnDeps(
-            classify_failure=self._classify_model_failure,
-            command_status=getattr(self._command_sessions, "peek_status", None),
-            store=self._store,
-            bus=self._bus,
-            adapter=None if isinstance(operator, str) else self.adapter,
-            tools=tools,
-            permissions=self._permissions,
-            workspace=self._workspace,
-            system_prompt=system_prompt,
-            use_agent_instructions=self._system_prompt is None,
-            worker_state=self._worker_state,
-            worker_mode=self._child_workspace_mode,
-            model_settings=ModelSettings(reasoning_effort=(
-                effort if effort in REASONING_EFFORTS else None
-            )),
-            compile_sandbox=self._compile_sandbox,
-            finalize_sandbox=self._finalize_sandbox,
-            refresh_permissions=refresh_dispatch_permissions,
-            reconcile_workspace_writers=self._reconcile_workspace_writers,
-            checkpoints=self._checkpoints,
-            retry_stream=self._retry_stream,
-            artifacts=self._artifacts,
-            attachment_content=self.attachment_content,
-            compact_limit_tokens=self._compact_limit_tokens,
-            measure_tokens=self._measure_tokens,
-            context_window_tokens=self._context_window_tokens,
-            context_window=self._context_window,
-            summary_max_output_tokens=self._summary_max_output_tokens,
-            summary_prompt_max_chars=self._summary_prompt_max_chars,
-            hooks=hooks,
-            skills_catalog=self._skills_catalog if "invoke_skill" in self._tools else None,
-            memory_navigation=(
-                memory_navigation if self._memory_enabled and operator is None and "read_memory" in self._tools
-                else None
-            ),
-            operator_tool=operator if isinstance(operator, str) else None,
-            delivery_enabled=turn.binding.get("enable_delivery") is True,
-            tool_mode=str(turn.binding.get("tool_mode", "full")),
-            cancel_children_tx=cascade_for_tx,
-            completion_evidence=completion_evidence if completion_policy is not None else None,
-            budget=BudgetTracker(
-                store=self._store,
-                thread_id=self._thread_id,
-                turn_id=turn_id,
-                root_limits=self.turn_budget_limits(turn_id),
-                unit_costs=self._unit_costs,
-                measure_input=self._measure_budget_input,
-                classify_failure=self._classify_model_failure,
-            ),
-        )
-        # A direct SDK resume and the host share the persisted ceiling.
         original_ceilings = self._permissions.ceilings
         try:
-            source = self._store.snapshot(
-                lambda conn: turn_source_tx(conn, turn.binding, str(self._workspace), self._thread_id),
-            )
-        except ChannelForbiddenError:
-            # The driver records the revoked outcome before any model or tool use.
-            source = None
-        if source is not None:
-            ceiling = source.registration.ceiling
-            if ceiling not in original_ceilings:
-                self._permissions = replace(self._permissions, ceilings=(*original_ceilings, ceiling))
-                deps = replace(deps, permissions=self._permissions)
-        # request_cancel uses the active task for the current process only.
-        self._active_turn_id = turn_id
-        self._active_task = asyncio.current_task()
-        try:
+            deps = self._turn_dependencies(turn)
+            self._active_turn_id = turn_id
+            self._active_task = asyncio.current_task()
             result = await run_turn(
-                deps, TurnState(turn_id, self._thread_id), resume_calls=resume_calls, initial_call=initial_call,
+                deps, resume_calls=resume_calls, initial_call=initial_call, read_result=self.result,
             )
         finally:
             self._active_task = None
             self._active_turn_id = None
-            # R6-4:once 授权是调用域——本执行批结束即清除,绝不下渗后续批。
             if self._permissions.once_rules or self._permissions.ceilings != original_ceilings:
                 self._permissions = replace(self._permissions, once_rules=(), ceilings=original_ceilings)
-        recorded, items, children, receipts = self._store.snapshot(lambda conn: read_result_tx(conn, turn_id))
-        if children:
-            result = replace(result, children_summary=children)
-        if result.status == TurnStatus.PAUSED and result.reason in RESOLUTION_PAUSES:
-            result = replace(result, pending_resolutions=pending_resolutions(
-                items, pending_stop_hooks(items), self._workspace, self._store.db_path,
-            ))
-        result = with_verification(result, recorded, items, receipts)
-        # A hosted root can enqueue; the resident host owns its consumer.
-        if self._memory_enabled and operator is None and result.status in (
-            TurnStatus.COMPLETED,
-            TurnStatus.FAILED,
-            TurnStatus.CANCELLED,
+
+        # A hosted root can enqueue. The resident host owns its consumer.
+        if self._options.enable_memory and isinstance(deps, ModelTurn) and result.status in (
+            TurnStatus.COMPLETED, TurnStatus.FAILED, TurnStatus.CANCELLED,
         ):
             enqueue_memory_job(self._store)
             if self._memory is not None:
                 self._memory.kick()
         return result
 
-    def _model_id(self) -> str:
-        """turn binding 的 model 标识:经公开 build_request 探针取 WireRequest.model
-        (纯构建零副作用;探不到/为空 → "unknown",不触网不耗剧本)。"""
+    def _channel_authority(self, turn: Turn) -> Callable[[Connection], None] | None:
+        """Apply the source ceiling once. Its revision must still be live at each dispatch."""
         try:
-            model = self.adapter.build_request((), (), ModelSettings()).model
-        except Exception:  # noqa: BLE001 — binding 标注尽力而为,失败绝不阻断提交
-            return "unknown"
-        return model or "unknown"
+            source = self._store.snapshot(
+                lambda conn: turn_source_tx(conn, turn.binding, str(self._workspace), self._thread_id),
+            )
+        except ChannelForbiddenError:
+            # The driver settles a revoked Turn inside its usual terminal transaction.
+            def revoked(conn: Connection) -> None:
+                raise ChannelForbiddenError
+
+            return revoked
+        if source is None:
+            return None
+        ceiling = source.registration.ceiling
+        if ceiling not in self._permissions.ceilings:
+            self._permissions = replace(self._permissions, ceilings=(*self._permissions.ceilings, ceiling))
+
+        def authorize(conn: Connection) -> None:
+            check_source_revision_tx(conn, source.registration.source.source_id, source.workspace, source.revision)
+
+        return authorize
+
+    def _refresh_dispatch_permissions(self) -> PermissionContext:
+        self._refresh_permissions(preserve_ceilings=True)
+        return self._permissions
+
+    def _memory_navigation(self) -> MemorySnapshot | None:
+        try:
+            return read_memory_snapshot(self._store, workspace=self._workspace)
+        except Exception:  # noqa: BLE001 — optional navigation must not fail a Turn
+            logger.warning("memory navigation snapshot unavailable", exc_info=True)
+            return None
+
+    def _dispatch_context(
+        self, turn: Turn, tools: Mapping[str, Tool], hooks: HookSetup | None, *, delivery_enabled: bool,
+    ) -> DispatchContext:
+        """Bind the live authority and one budget ledger for both model and tool dispatch."""
+        authorize = self._channel_authority(turn)
+        return self._new_dispatch(
+            turn_id=turn.turn_id,
+            tools=tools,
+            permissions=self._permissions,
+            hooks=hooks,
+            authorize_dispatch=authorize,
+            refresh_permissions=self._refresh_dispatch_permissions,
+            delivery_enabled=delivery_enabled,
+            budget=self._budget_for(turn),
+        )
+
+    def _turn_dependencies(self, turn: Turn) -> TurnDeps:
+        """An operator can only replay its recorded action. Model Turns use the current session's client."""
+        operator = self._operator_name(turn)
+        if operator is not None:
+            selected = {operator: self._operator_tools[operator]}
+            hooks = self._operator_hooks() if self._operator_hooks is not None else self._hooks
+            return OperatorTurn(self._dispatch_context(turn, selected, hooks, delivery_enabled=False), operator)
+
+        self._model.require_adapter()
+        binding = TurnBinding.from_mapping(turn.binding)
+        tools = self._model_tools(binding)
+        policy = binding.completion_policy
+        evaluator = self._completion_evaluator
+
+        def completion_evidence() -> CompletionEvidence:
+            if evaluator is None or policy is None:
+                raise RuntimeError("completion evidence is unavailable for this turn")
+            return evaluator(turn.turn_id, policy, ())
+
+        use_memory = self._options.enable_memory and "read_memory" in tools
+        worker_state = self._worker_state if "spawn_subagent" in tools else None
+        return ModelTurn(
+            dispatch=self._dispatch_context(turn, tools, self._hooks, delivery_enabled=binding.enable_delivery),
+            model=self._model,
+            model_settings=ModelSettings(reasoning_effort=binding.reasoning_effort),
+            tool_mode=binding.tool_mode or "full",
+            context_window=self._context_window,
+            command_status=getattr(self._command_sessions, "peek_status", None),
+            attachment_content=self.attachment_content,
+            skills_catalog=self._skills_catalog if "invoke_skill" in tools else None,
+            load_memory_navigation=self._memory_navigation if use_memory else None,
+            worker_state=(lambda conn: worker_state(conn, turn)) if worker_state is not None else None,
+            worker_mode=self._child_workspace_mode,
+            completion_prompt=completion_instructions(policy, turn.turn_id) if policy else "",
+            completion_evidence=completion_evidence if policy is not None else None,
+            maintenance=turn.binding.get("memory_maintenance") is True and not tools,
+        )

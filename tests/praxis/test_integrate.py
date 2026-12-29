@@ -62,6 +62,7 @@ from praxis.protocol.models import (
 )
 from praxis.protocol.policy import NetworkPolicy, PermissionPolicy
 from praxis.protocol.sandbox import ToolExecContext
+from praxis.protocol.session import SessionOptions
 from praxis.protocol.tools import (
     CancellationMode,
     InterruptBehavior,
@@ -242,7 +243,7 @@ async def _approve(session: Any, result: Any) -> Any:
 @pytest.mark.skipif(not probe_backend().available, reason="no sandbox backend")
 def test_bundle_verification_requests_new_approval_when_parent_baseline_changes(repo: Path) -> None:
     async def run() -> None:
-        session = _open(repo, [*_spawn_wait_frames(), _resp("ready")], enable_delivery=True)
+        session = _open(repo, [*_spawn_wait_frames(), _resp("ready")], options=SessionOptions(enable_delivery=True))
         try:
             assert (await session.submit("Prepare a child workspace")).status is TurnStatus.COMPLETED
             allocation, = _allocations(session)
@@ -759,7 +760,7 @@ def test_write_child_production_tools_edit_own_worktree(repo: Path) -> None:
             ]
         )
         parent = open_session(
-            repo, adapter, thread_id="parent", enable_delivery=True,
+            repo, adapter, thread_id="parent", options=SessionOptions(enable_delivery=True),
             policy=PermissionPolicy(network=NetworkPolicy(decision="allow")),
         )
         provisioner = GitWorktreeProvisioner(child_env)

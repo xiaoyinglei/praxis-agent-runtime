@@ -932,7 +932,6 @@ def test_pipeline_update_patch_executes(store: Any, bus: Any, tmp_path: Path) ->
         permissions=permissions,
         turn_id=created.turn_id,
         thread_id=created.thread_id,
-        policy_revision=policy.revision,
     )
     result = asyncio.run(
         dispatch(
@@ -963,7 +962,6 @@ def test_pipeline_delete_patch_pauses_for_approval(
         permissions=permissions,
         turn_id=created.turn_id,
         thread_id=created.thread_id,
-        policy_revision=policy.revision,
     )
     result = asyncio.run(
         dispatch(

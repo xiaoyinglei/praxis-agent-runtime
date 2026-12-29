@@ -12,65 +12,51 @@ import asyncio
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from itertools import groupby
-from pathlib import Path
 from sqlite3 import Connection
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
-from praxis.core.agents import wait_for_child_activity
-from praxis.core.approvals import pending_approval_summaries
-from praxis.core.budget import Admission, BudgetTracker, close_model_claims
-from praxis.core.compaction import (
-    SUMMARY_MAX_OUTPUT_TOKENS,
-    SUMMARY_PROMPT_MAX_CHARS,
-)
+from praxis.core.agents import cascade_for_tx, wait_for_child_activity
+from praxis.core.budget import Admission, close_model_claims
 from praxis.core.compensation import close_unresolved, unclosed_windows, unknown_tool_results
 from praxis.core.completion import CompletionEvidence, evaluate_completion
-from praxis.core.context import (
-    operator_tool_result,
-    tool_result_text,
-)
+from praxis.core.context import operator_tool_result
 from praxis.core.context_window import ContextWindow
-from praxis.core.events import EventBus
 from praxis.core.memory import MemorySnapshot
-from praxis.core.pipeline import ExecCtx, Receipt, SandboxCompiler, SandboxFinalizer, execute_batch, settle_hook
+from praxis.core.pipeline import DispatchContext, execute_batch, settle_hook
 from praxis.core.recovery import mark_interrupted
-from praxis.core.request import RequestBuilder
+from praxis.core.request import PreparedRequest, RequestBuilder
 from praxis.core.request_capacity import ContextCapacityError, RequestCapacity
 from praxis.core.results import ResumeAction as ResumeAction
 from praxis.core.results import TurnResult as TurnResult
 from praxis.core.results import pending_stop_hooks as pending_stop_hooks
+from praxis.core.results import project_result, read_result_tx
 from praxis.core.sampling import attempt_records_from_items, sample_step
 from praxis.core.statemachine import TurnStatus, transition
-from praxis.core.tool_discovery import ToolSearchCache, restore_step_tools, step_tools
+from praxis.core.tool_discovery import StepTools, ToolSearchCache, restore_step_tools, step_tools
 from praxis.core.working_state import WorkingState
 from praxis.protocol.attachments import AttachmentRef
 from praxis.protocol.channels import ChannelForbiddenError
-from praxis.protocol.hooks import HookSetup, HookSpec, hook_invocation_id, stop_hook_request
+from praxis.protocol.hooks import HookSpec, hook_invocation_id, stop_hook_request
 from praxis.protocol.items import Item, ItemKind
 from praxis.protocol.json import JsonValue
 from praxis.protocol.messages import ToolCall, error_code
 from praxis.protocol.models import (
-    ModelAdapter,
+    ModelResponse,
     ModelSettings,
-    WireRequest,
     response_termination,
 )
-from praxis.protocol.permission import ApprovalSummary, PermissionContext
+from praxis.protocol.permission import APPROVAL_MODE_KEY, PermissionContext
 from praxis.protocol.retry import (
     ModelDispatchRefusedError,
-    ModelFailure,
     ModelUnavailableError,
-    RetryingStream,
 )
 from praxis.protocol.skills import SkillCatalog
-from praxis.protocol.tools import BoundCall, ResultStatus, Tool, args_digest
-from praxis.protocol.workspaces import WorkspaceCheckpoints, WorkspaceMode
+from praxis.protocol.tools import BoundCall, ResultStatus, args_digest
+from praxis.protocol.workspaces import WorkspaceMode
 from praxis.store.approval_state import read_approval_pause_tx
-from praxis.store.artifacts import ArtifactStore
-from praxis.store.channels import check_source_revision_tx, eligible_channel_items_tx, turn_source_tx
+from praxis.store.channels import eligible_channel_items_tx
 from praxis.store.log import (
     ItemEntry,
-    Store,
     append_items_tx,
     change_token_tx,
     latest_turn_plan_item_tx,
@@ -79,9 +65,11 @@ from praxis.store.log import (
     thread_tail_seq_tx,
     turn_has_item_tx,
 )
-from praxis.store.turns import Turn, get_turn
+from praxis.store.turns import Turn
 
-_UNKNOWN_TOOL_ERROR_CODE = "unknown_tool"
+if TYPE_CHECKING:
+    from praxis.core.session import SessionModel
+
 _CHILD_WAIT_SECONDS = 60.0
 
 
@@ -90,84 +78,50 @@ _CHILD_WAIT_SECONDS = 60.0
 # ---------------------------------------------------------------------------
 
 
-@dataclass(frozen=True)
-class TurnDeps:
-    """Session bindings and runtime services available for the duration of a Turn."""
+@dataclass(frozen=True, slots=True, kw_only=True)
+class ModelTurn:
+    """The current provider and model-facing inputs for one execution of a Turn."""
 
-    store: Store
-    bus: EventBus
-    adapter: ModelAdapter | None
-    tools: Mapping[str, Tool]
-    permissions: PermissionContext
-    workspace: Path
-    system_prompt: str
-    compile_sandbox: SandboxCompiler | None = None
-    finalize_sandbox: SandboxFinalizer | None = None
-    artifacts: ArtifactStore | None = None
-    attachment_content: Callable[[AttachmentRef], str] | None = None
-    retry_stream: RetryingStream | None = None
-    # An optional summary threshold. The hard window still includes the output reserve.
-    compact_limit_tokens: int | None = None
-    measure_tokens: Callable[[WireRequest], int] | None = None
-    context_window_tokens: int | None = None
+    dispatch: DispatchContext
+    model: SessionModel
     context_window: ContextWindow | None = None
-    classify_failure: Callable[[BaseException], ModelFailure] | None = None
+    attachment_content: Callable[[AttachmentRef], str] | None = None
     command_status: Callable[[str], str] | None = None
-    summary_max_output_tokens: int = SUMMARY_MAX_OUTPUT_TOKENS
-    summary_prompt_max_chars: int = SUMMARY_PROMPT_MAX_CHARS
-    hooks: HookSetup | None = None
     skills_catalog: SkillCatalog | None = None
-    memory_navigation: MemorySnapshot | Callable[[], MemorySnapshot | None] | None = None
-    budget: BudgetTracker | None = None
-    # Re-read authority at step boundaries and after waiting for a workspace lease.
-    refresh_permissions: Callable[[], PermissionContext] | None = None
-    reconcile_workspace_writers: Callable[[int], bool] | None = None
-    checkpoints: WorkspaceCheckpoints | None = None
-    operator_tool: str | None = None
-    delivery_enabled: bool = False
-    cancel_children_tx: Callable[[Connection, str, str], int] | None = None
-    completion_evidence: Callable[[Sequence[str]], CompletionEvidence] | None = None
+    load_memory_navigation: Callable[[], MemorySnapshot | None] | None = None
+    worker_state: Callable[[Connection], tuple[int, int]] | None = None
+    worker_mode: WorkspaceMode | None = None
     model_settings: ModelSettings = ModelSettings()
     tool_mode: str = "auto"
-    use_agent_instructions: bool = False
-    worker_state: Callable[[Connection, Turn], tuple[int, int]] | None = None
-    worker_mode: WorkspaceMode | None = None
+    system_prompt: str | None = None
+    completion_prompt: str = ""
+    completion_evidence: Callable[[], CompletionEvidence] | None = None
+    maintenance: bool = False
 
 
-@dataclass
-class TurnState:
+@dataclass(frozen=True, slots=True)
+class OperatorTurn:
+    """An explicitly requested operation can only dispatch its recorded tool."""
+
+    dispatch: DispatchContext
+    tool_name: str
+
+
+type TurnDeps = ModelTurn | OperatorTurn
+
+
+@dataclass(frozen=True, slots=True)
+class TurnIdentity:
     """Identity of the running Turn. Usage comes from the persisted budget ledger."""
 
     turn_id: str
     thread_id: str
 
 
-def _exec_ctx(
-    deps: TurnDeps, state: TurnState, *, authorize_dispatch: Callable[[Connection], None] | None = None,
-) -> ExecCtx:
-    return ExecCtx(
-        store=deps.store,
-        bus=deps.bus,
-        workspace=deps.workspace,
-        tools=deps.tools,
-        permissions=deps.permissions,
-        turn_id=state.turn_id,
-        thread_id=state.thread_id,
-        policy_revision=deps.permissions.policy.revision,
-        compile_sandbox=deps.compile_sandbox,
-        finalize_sandbox=deps.finalize_sandbox,
-        artifacts=deps.artifacts,
-        hooks=deps.hooks,
-        budget=deps.budget,
-        authorize_dispatch=authorize_dispatch,
-        refresh_permissions=deps.refresh_permissions,
-        reconcile_workspace_writers=deps.reconcile_workspace_writers,
-        checkpoints=deps.checkpoints,
-        delivery_enabled=deps.delivery_enabled,
-    )
+TurnState = TurnIdentity  # Compatibility for existing low-level callers.
 
 
-def _model_call(call: ToolCall, window_seq: int, basis: Mapping[str, JsonValue]) -> BoundCall:
+def bind_tool_call(call: ToolCall, window_seq: int, basis: Mapping[str, JsonValue]) -> BoundCall:
     """Associate each declaration with the publication and approval window that produced it."""
     return BoundCall(
         call_id=call.call_id,
@@ -175,21 +129,6 @@ def _model_call(call: ToolCall, window_seq: int, basis: Mapping[str, JsonValue])
         input=call.input,
         declaration_seq=window_seq,
         request=basis,
-    )
-
-
-def _note_unknown(result: Receipt, unknown_calls: list[str]) -> None:
-    """未知工具已由 pipeline 落 error result 并回流给模型;这里只为上层收集展示面。"""
-    if result.status is ResultStatus.ERROR and result.error and result.error.code == _UNKNOWN_TOOL_ERROR_CODE:
-        unknown_calls.append(result.call_id)
-
-
-def _collect_pending_approvals(deps: TurnDeps, turn_id: str) -> tuple[ApprovalSummary, ...]:
-    """Project the currently paused request and its exact decision facts."""
-    permissions = deps.refresh_permissions() if deps.refresh_permissions is not None else deps.permissions
-    return pending_approval_summaries(
-        deps.store.snapshot(lambda conn: read_approval_pause_tx(conn, turn_id)),
-        policy_revision=permissions.policy.revision,
     )
 
 
@@ -210,31 +149,30 @@ class _CompletionEvidenceChangedError(RuntimeError):
     """The ledger changed while completion proofs were being evaluated."""
 
 
-def _new_input_tx(conn: Connection, deps: TurnDeps, state: TurnState, after_seq: int) -> str | None:
+def _new_input_tx(conn: Connection, ctx: DispatchContext, after_seq: int) -> str | None:
     incoming = read_thread_items_tx(
-        conn, state.thread_id, after_seq=after_seq, kinds=(ItemKind.STEERING, ItemKind.CHILD_RESULT),
+        conn, ctx.thread_id, after_seq=after_seq, kinds=(ItemKind.STEERING, ItemKind.CHILD_RESULT),
     )
     for item in eligible_channel_items_tx(
-        conn, incoming, str(deps.workspace), state.thread_id, active_turn_id=state.turn_id,
+        conn, incoming, str(ctx.workspace), ctx.thread_id, active_turn_id=ctx.turn_id,
     ):
-        if item.turn_id in (None, state.turn_id):
+        if item.turn_id in (None, ctx.turn_id):
             return item.kind
     return None
 
 
 def _finish_turn(
-    deps: TurnDeps, state: TurnState, status: TurnStatus, reason: str,
-    output: str, unknown_calls: Sequence[str], *, input_after: int | None = None,
+    ctx: DispatchContext, status: TurnStatus, reason: str,
+    *, input_after: int | None = None,
     evidence_token: tuple[int, int] | None = None,
-) -> TurnResult:
+) -> TurnStatus:
     """Close tool and model windows in the same transaction as the terminal status."""
-    closed_unknown: list[str] = []
 
     def settle(conn: Connection, turn: Turn) -> None:
         items = read_turn_items_tx(conn, turn.turn_id)
         if status is not TurnStatus.CANCELLED and _cancel_requested(items, turn.turn_id):
             raise _TerminalCancelledError
-        if input_after is not None and (incoming := _new_input_tx(conn, deps, state, input_after)):
+        if input_after is not None and (incoming := _new_input_tx(conn, ctx, input_after)):
             raise _NewInputError(incoming)
         if evidence_token is not None and change_token_tx(conn) != evidence_token:
             raise _CompletionEvidenceChangedError
@@ -242,91 +180,44 @@ def _finish_turn(
             "cancelled" if status is TurnStatus.CANCELLED
             else "failed" if status is TurnStatus.FAILED else "interrupted"
         )
-        entries, unknown = close_unresolved(items, deps.tools, text_for=text_for)
+        entries, _ = close_unresolved(items, ctx.tools, text_for=text_for)
         entries.extend(close_model_claims(items))
         if entries:
             append_items_tx(conn, turn.thread_id, turn.turn_id, entries)
-        if deps.cancel_children_tx is not None and status in (TurnStatus.FAILED, TurnStatus.CANCELLED):
-            deps.cancel_children_tx(conn, turn.thread_id, turn.turn_id)
-        closed_unknown.extend((*unknown, *unknown_tool_results(items), *pending_stop_hooks(items)))
+        if status in (TurnStatus.FAILED, TurnStatus.CANCELLED):
+            cascade_for_tx(conn, turn.thread_id, turn.turn_id)
 
     try:
-        transition(deps.store, deps.bus, state.turn_id, status, reason=reason, prepare=settle)
+        transition(ctx.store, ctx.bus, ctx.turn_id, status, reason=reason, prepare=settle)
     except _TerminalCancelledError:
-        return _converge_cancelled(deps, state, output, unknown_calls)
-    return TurnResult(
-        state.turn_id, status, output, reason,
-        unknown_calls=tuple(dict.fromkeys((*unknown_calls, *closed_unknown))),
-    )
+        return _finish_cancelled(ctx)
+    return status
 
 
-def _converge_cancelled(
-    deps: TurnDeps, state: TurnState, output: str, unknown_calls: Sequence[str],
-) -> TurnResult:
-    return _finish_turn(deps, state, TurnStatus.CANCELLED, "cancelled_by_user", output, unknown_calls)
+def _finish_cancelled(ctx: DispatchContext) -> TurnStatus:
+    return _finish_turn(ctx, TurnStatus.CANCELLED, "cancelled_by_user")
 
 
-def _interrupt_turn(
-    deps: TurnDeps, state: TurnState, reason: str, output: str, unknown_calls: Sequence[str],
-) -> TurnResult:
+def _interrupt_turn(ctx: DispatchContext, reason: str) -> TurnStatus:
     def check_cancellation(conn: Connection, turn: Turn) -> None:
         if turn_has_item_tx(conn, turn.turn_id, ItemKind.CANCEL_REQUEST):
             raise _TerminalCancelledError
 
     try:
-        mark_interrupted(deps.store, deps.bus, state.turn_id, reason, prepare=check_cancellation)
+        mark_interrupted(ctx.store, ctx.bus, ctx.turn_id, reason, prepare=check_cancellation)
     except _TerminalCancelledError:
-        return _converge_cancelled(deps, state, output, unknown_calls)
-    return TurnResult(state.turn_id, TurnStatus.INTERRUPTED, output, reason, unknown_calls=tuple(unknown_calls))
+        return _finish_cancelled(ctx)
+    return TurnStatus.INTERRUPTED
 
 
-def _reconciliation_pause(
-    deps: TurnDeps, state: TurnState, output: str, items: Sequence[Item],
-) -> TurnResult | None:
-    unknown = unknown_tool_results(items)
-    if not unknown:
-        return None
-    transition(deps.store, deps.bus, state.turn_id, TurnStatus.PAUSED, reason="outcome_unknown")
-    return TurnResult(state.turn_id, TurnStatus.PAUSED, output, "outcome_unknown", unknown_calls=tuple(unknown))
-
-
-def _budget_paused(
-    deps: TurnDeps,
-    state: TurnState,
-    admission: Admission,
-    output: str,
-    unknown_calls: Sequence[str],
-) -> TurnResult:
+def _pause_for_budget(deps: TurnDeps, admission: Admission) -> TurnStatus:
     """A pre-wire refusal pauses a resumable turn and ends a bounded maintenance attempt."""
-    turn = get_turn(deps.store, state.turn_id)
-    maintenance = turn is not None and turn.binding.get("memory_maintenance") is True and not deps.tools
-    status = TurnStatus.FAILED if maintenance else TurnStatus.PAUSED
-    if status is TurnStatus.FAILED:
-        return _finish_turn(deps, state, status, admission.reason, output, unknown_calls)
+    ctx = deps.dispatch
+    if isinstance(deps, ModelTurn) and deps.maintenance:
+        return _finish_turn(ctx, TurnStatus.FAILED, admission.reason)
     dimension = admission.dimension if admission.reason == "budget_exhausted" else None
-    transition(deps.store, deps.bus, state.turn_id, status, reason=admission.reason, budget_dimension=dimension)
-    return TurnResult(
-        turn_id=state.turn_id,
-        status=status,
-        output=output,
-        reason=admission.reason,
-        pending_approvals=(),
-        unknown_calls=tuple(unknown_calls),
-        budget_dimension=dimension,
-    )
-
-
-def _paused_result(
-    deps: TurnDeps, state: TurnState, output: str, unknown_calls: Sequence[str]
-) -> TurnResult:
-    return TurnResult(
-        turn_id=state.turn_id,
-        status=TurnStatus.PAUSED,
-        output=output,
-        reason="approval_required",
-        pending_approvals=_collect_pending_approvals(deps, state.turn_id),
-        unknown_calls=tuple(unknown_calls),
-    )
+    transition(ctx.store, ctx.bus, ctx.turn_id, TurnStatus.PAUSED, reason=admission.reason, budget_dimension=dimension)
+    return TurnStatus.PAUSED
 
 
 def _pending_response(items: Sequence[Item]) -> tuple[int, int, str] | None:
@@ -350,117 +241,111 @@ def _pending_response(items: Sequence[Item]) -> tuple[int, int, str] | None:
     return None
 
 
-def _completion_pause(
-    deps: TurnDeps, state: TurnState, reason: str, answer: str, unknown: Sequence[str] = (),
-) -> TurnResult:
+def _pause_completion(ctx: DispatchContext, reason: str) -> TurnStatus:
     def prepare(conn: Connection, turn: Turn) -> None:
         items = read_turn_items_tx(conn, turn.turn_id)
-        if _cancel_requested(items, state.turn_id):
+        if _cancel_requested(items, ctx.turn_id):
             raise _TerminalCancelledError
         if reason == "outcome_unknown":
-            entries, _ = close_unresolved(items, deps.tools, text_for="interrupted")
+            entries, _ = close_unresolved(items, ctx.tools, text_for="interrupted")
             if entries:
                 append_items_tx(conn, turn.thread_id, turn.turn_id, entries)
 
     try:
-        transition(deps.store, deps.bus, state.turn_id, TurnStatus.PAUSED, reason=reason, prepare=prepare)
+        transition(ctx.store, ctx.bus, ctx.turn_id, TurnStatus.PAUSED, reason=reason, prepare=prepare)
     except _TerminalCancelledError:
-        return _converge_cancelled(deps, state, answer, unknown)
-    return TurnResult(state.turn_id, TurnStatus.PAUSED, answer, reason, unknown_calls=tuple(unknown))
+        return _finish_cancelled(ctx)
+    return TurnStatus.PAUSED
 
 
 def _continue_candidate(
-    deps: TurnDeps, state: TurnState, items: Sequence[Item], response_seq: int,
-    answer: str, *, reason: str, digest: str, text: str | None = None,
-) -> TurnResult | None:
+    deps: ModelTurn, items: Sequence[Item], response_seq: int,
+    *, reason: str, digest: str, text: str | None = None,
+) -> TurnStatus | None:
+    ctx = deps.dispatch
     if reason not in (ItemKind.STEERING, ItemKind.CHILD_RESULT) and any(
         item.kind == ItemKind.COMPLETION_FEEDBACK and item.payload.get("digest") == digest
         for item in items
     ):
-        return _completion_pause(deps, state, "completion_blocked", answer)
+        return _pause_completion(ctx, "completion_blocked")
     payload: dict[str, JsonValue] = {"response_seq": response_seq, "reason": reason, "digest": digest}
     if text is not None:
         payload["text"] = text
     feedback = ItemEntry(ItemKind.COMPLETION_FEEDBACK, payload)
-    if deps.budget is not None:
-        admission = deps.budget.commit_completion_step(feedback)
+    if ctx.budget is not None:
+        admission = ctx.budget.commit_completion_step(feedback)
         if admission.reason == "cancel_requested":
-            return _converge_cancelled(deps, state, answer, ())
+            return _finish_cancelled(ctx)
         if not admission.allowed:
-            return _budget_paused(deps, state, admission, answer, ())
+            return _pause_for_budget(deps, admission)
     else:
-        deps.store.append_items(state.thread_id, state.turn_id, [feedback])
+        ctx.store.append_items(ctx.thread_id, ctx.turn_id, [feedback])
     return None
 
 
 def _stop_invocations(
-    specs: Sequence[HookSpec], state: TurnState, response_seq: int, evidence: CompletionEvidence,
+    specs: Sequence[HookSpec], turn_id: str, response_seq: int, evidence: CompletionEvidence,
 ) -> tuple[tuple[HookSpec, str], ...]:
     return tuple((
         spec,
-        hook_invocation_id(state.turn_id, "Stop", spec.name, args_digest({
+        hook_invocation_id(turn_id, "Stop", spec.name, args_digest({
             "response_seq": response_seq, "hook_revision": spec.revision, "evidence": evidence.digest,
         })),
     ) for spec in specs)
 
 
 async def _complete_candidate(
-    deps: TurnDeps, state: TurnState, ctx: ExecCtx, *, response_seq: int, seen_input: int, answer: str,
-    reported_unknown: Sequence[str],
-) -> TurnResult | None:
-    items = deps.store.read_turn_items(state.turn_id)
-    if _cancel_requested(items, state.turn_id):
-        return _converge_cancelled(deps, state, answer, ())
-    unresolved = pending_stop_hooks(items)
-    if unresolved:
-        return _completion_pause(deps, state, "stop_hook_unresolved", answer, tuple(unresolved))
+    deps: ModelTurn, *, response_seq: int, seen_input: int, answer: str,
+) -> TurnStatus | None:
+    ctx = deps.dispatch
+    items = ctx.store.read_turn_items(ctx.turn_id)
+    if _cancel_requested(items, ctx.turn_id):
+        return _finish_cancelled(ctx)
+    if pending_stop_hooks(items):
+        return _pause_completion(ctx, "stop_hook_unresolved")
     def new_input() -> str | None:
-        return deps.store.snapshot(lambda conn: _new_input_tx(conn, deps, state, seen_input))
+        return ctx.store.snapshot(lambda conn: _new_input_tx(conn, ctx, seen_input))
 
     if incoming := new_input():
-        return _continue_candidate(deps, state, items, response_seq, answer, reason=incoming, digest="")
-    unknown = tuple(dict.fromkeys((
-        *unknown_tool_results(items),
-        *(entry.call.call_id for entry in unclosed_windows(items, deps.tools) if entry.started),
-    )))
-    if unknown:
-        return _completion_pause(deps, state, "outcome_unknown", answer, unknown)
+        return _continue_candidate(deps, items, response_seq, reason=incoming, digest="")
+    if unknown_tool_results(items) or any(entry.started for entry in unclosed_windows(items, ctx.tools)):
+        return _pause_completion(ctx, "outcome_unknown")
 
     # A foreground CLI closes its session after this answer. Hold the answer
     # while workers are producing results, then let the parent consume them.
-    if "spawn_subagent" in deps.tools and any(i.kind == ItemKind.CHILD_ALLOCATION for i in items):
+    if "spawn_subagent" in ctx.tools and any(i.kind == ItemKind.CHILD_ALLOCATION for i in items):
         deadline = asyncio.get_running_loop().time() + _CHILD_WAIT_SECONDS
         cursor = response_seq
         while True:
             children = await wait_for_child_activity(
-                deps.store, state.thread_id, state.turn_id,
+                ctx.store, ctx.thread_id, ctx.turn_id,
                 timeout=deadline - asyncio.get_running_loop().time(), after=cursor,
             )
-            cursor, cancelled, incoming = deps.store.snapshot(lambda conn: (
-                thread_tail_seq_tx(conn, state.thread_id),
-                turn_has_item_tx(conn, state.turn_id, ItemKind.CANCEL_REQUEST),
-                _new_input_tx(conn, deps, state, seen_input),
+            cursor, cancelled, incoming = ctx.store.snapshot(lambda conn: (
+                thread_tail_seq_tx(conn, ctx.thread_id),
+                turn_has_item_tx(conn, ctx.turn_id, ItemKind.CANCEL_REQUEST),
+                _new_input_tx(conn, ctx, seen_input),
             ))
             if cancelled:
-                return _converge_cancelled(deps, state, answer, ())
+                return _finish_cancelled(ctx)
             if incoming:
-                return _continue_candidate(deps, state, items, response_seq, answer, reason=incoming, digest="")
+                return _continue_candidate(deps, items, response_seq, reason=incoming, digest="")
             if not any(child.state == "running" for child in children):
                 break
             if asyncio.get_running_loop().time() >= deadline:
-                return _completion_pause(deps, state, "completion_waiting", answer)
+                return _pause_completion(ctx, "completion_waiting")
 
     def evaluate() -> CompletionEvidence:
         if deps.completion_evidence is not None:
-            return deps.completion_evidence(())
+            return deps.completion_evidence()
         return evaluate_completion(
-            deps.store, turn_id=state.turn_id, thread_id=state.thread_id, workspace=deps.workspace, policy=None,
+            ctx.store, turn_id=ctx.turn_id, thread_id=ctx.thread_id, workspace=ctx.workspace, policy=None,
         )
 
-    hooks = deps.hooks
+    hooks = ctx.hooks
     specs = tuple(spec for spec in hooks.specs if spec.event == "Stop") if hooks is not None else ()
     evidence = evaluate()
-    invocations = _stop_invocations(specs, state, response_seq, evidence)
+    invocations = _stop_invocations(specs, ctx.turn_id, response_seq, evidence)
     candidates = [
         item for item in reversed(items)
         if item.kind == ItemKind.COMPLETION_CANDIDATE and item.payload.get("response_seq") == response_seq
@@ -478,22 +363,22 @@ async def _complete_candidate(
             "version": candidate_version(observed),
         }
         if recorded != payload:
-            deps.store.append_items(state.thread_id, state.turn_id, [ItemEntry(ItemKind.COMPLETION_CANDIDATE, payload)])
+            ctx.store.append_items(ctx.thread_id, ctx.turn_id, [ItemEntry(ItemKind.COMPLETION_CANDIDATE, payload)])
             recorded = payload
 
-    def handle_blockers(observed: CompletionEvidence) -> TurnResult | None:
+    def handle_blockers(observed: CompletionEvidence) -> TurnStatus | None:
         record(observed, ())
         dispositions = {blocker.disposition for blocker in observed.blockers}
         if "fail" in dispositions:
-            return _finish_turn(deps, state, TurnStatus.FAILED, "completion_requirements_failed", answer, ())
+            return _finish_turn(ctx, TurnStatus.FAILED, "completion_requirements_failed")
         if "reconcile" in dispositions or "continue" not in dispositions:
-            return _completion_pause(deps, state, "completion_waiting", answer)
+            return _pause_completion(ctx, "completion_waiting")
         detail = "\n".join(
             f"- {blocker.code} ({blocker.subject})" for blocker in observed.blockers
             if blocker.disposition == "continue"
         )
         return _continue_candidate(
-            deps, state, items, response_seq, answer, reason="completion_requirements", digest=observed.digest,
+            deps, items, response_seq, reason="completion_requirements", digest=observed.digest,
             text=f"Completion requirements still need evidence.\n{detail}",
         )
 
@@ -505,7 +390,7 @@ async def _complete_candidate(
         prior_plan.payload.get("digest"), prior_plan.payload.get("hooks")
     ) != (evidence.digest, planned):
         return _continue_candidate(
-            deps, state, items, response_seq, answer, reason="completion_changed", digest=evidence.digest,
+            deps, items, response_seq, reason="completion_changed", digest=evidence.digest,
             text="Completion evidence or the Stop hook changed. Review the current candidate before finishing.",
         )
     if specs or deps.completion_evidence is not None:
@@ -513,9 +398,9 @@ async def _complete_candidate(
 
     if hooks is not None:
         def prepare_stop(conn: Connection) -> None:
-            if _cancel_requested(read_turn_items_tx(conn, state.turn_id), state.turn_id):
+            if _cancel_requested(read_turn_items_tx(conn, ctx.turn_id), ctx.turn_id):
                 raise _TerminalCancelledError
-            if incoming := _new_input_tx(conn, deps, state, seen_input):
+            if incoming := _new_input_tx(conn, ctx, seen_input):
                 raise _NewInputError(incoming)
             if ctx.authorize_dispatch is not None:
                 ctx.authorize_dispatch(conn)
@@ -525,343 +410,299 @@ async def _complete_candidate(
             and item.payload.get("status") == "blocked" for item in items
         )
         request = stop_hook_request(
-            state.turn_id, answer, candidate_version(evidence), stop_hook_active=active,
+            ctx.turn_id, answer, candidate_version(evidence), stop_hook_active=active,
         )
         for spec, invocation in invocations:
-            latest = deps.store.read_turn_items(state.turn_id)
-            if _cancel_requested(latest, state.turn_id):
-                return _converge_cancelled(deps, state, answer, ())
+            latest = ctx.store.read_turn_items(ctx.turn_id)
+            if _cancel_requested(latest, ctx.turn_id):
+                return _finish_cancelled(ctx)
             if incoming := new_input():
-                return _continue_candidate(deps, state, latest, response_seq, answer, reason=incoming, digest="")
+                return _continue_candidate(deps, latest, response_seq, reason=incoming, digest="")
             try:
                 outcome = await settle_hook(ctx, hooks, spec, request, invocation, latest, prepare_start=prepare_stop)
             except _TerminalCancelledError:
-                return _converge_cancelled(deps, state, answer, ())
+                return _finish_cancelled(ctx)
             except _NewInputError as exc:
-                return _continue_candidate(deps, state, latest, response_seq, answer, reason=str(exc), digest="")
+                return _continue_candidate(deps, latest, response_seq, reason=str(exc), digest="")
             if outcome.status == "blocked":
                 digest = args_digest({
                     "evidence": evidence.digest, "hook": spec.name, "revision": spec.revision,
                     "feedback": " ".join(outcome.feedback.split()),
                 })
                 return _continue_candidate(
-                    deps, state, items, response_seq, answer, reason="stop_hook_blocked", digest=digest,
+                    deps, items, response_seq, reason="stop_hook_blocked", digest=digest,
                     text=f"Stop hook {spec.name} requested another step.\n{outcome.feedback}".rstrip(),
                 )
             if outcome.status != "allowed":
-                return _completion_pause(deps, state, "stop_hook_unresolved", answer, (invocation,))
+                return _pause_completion(ctx, "stop_hook_unresolved")
     # Live checks can inspect Git and the filesystem outside SQLite. Capture the
     # ledger generation before those reads and seal it under the terminal writer lock.
     for _ in range(3):
-        token = deps.store.snapshot(change_token_tx) if deps.completion_evidence is not None else None
+        token = ctx.store.snapshot(change_token_tx) if deps.completion_evidence is not None else None
         current = evaluate()
         if current.blockers:
             return handle_blockers(current)
         if current.digest != evidence.digest:
             return _continue_candidate(
-                deps, state, items, response_seq, answer, reason="completion_changed", digest=current.digest,
+                deps, items, response_seq, reason="completion_changed", digest=current.digest,
                 text="Completion evidence changed during final checks. Recheck the current version.",
             )
         try:
             return _finish_turn(
-                deps, state, TurnStatus.COMPLETED, "model_finished", answer, reported_unknown,
+                ctx, TurnStatus.COMPLETED, "model_finished",
                 input_after=seen_input, evidence_token=token,
             )
         except _NewInputError as exc:
-            return _continue_candidate(deps, state, items, response_seq, answer, reason=str(exc), digest="")
+            return _continue_candidate(deps, items, response_seq, reason=str(exc), digest="")
         except _CompletionEvidenceChangedError:
             continue
-    return _completion_pause(deps, state, "completion_waiting", answer)
+    return _pause_completion(ctx, "completion_waiting")
 
 
-async def _resume_tools(
-    deps: TurnDeps,
-    ctx: ExecCtx,
-    calls: Sequence[BoundCall],
-    *,
-    verify_authority: Callable[[], None],
-    reconciliation_pending: bool,
-) -> list[Receipt]:
-    """Each open declaration may have used a different catalog and approval basis."""
-    results: list[Receipt] = []
-    for _, group in groupby(calls, key=lambda call: call.declaration_seq):
-        batch = tuple(group)
-        step = restore_step_tools(deps.tools, ctx.permissions, deps.tool_mode, batch[0].request)
-        resumed = replace(ctx, tools=step.tools_by_name, discoverable_names=step.discoverable_names)
-        receipts = await execute_batch(
-            batch,
-            resumed,
-            verify_authority=verify_authority,
-            reconciliation_pending=reconciliation_pending,
-        )
-        results.extend(receipts)
-        if any(result.status is ResultStatus.PAUSED for result in receipts):
-            break
-        reconciliation_pending |= any(result.status is ResultStatus.OUTCOME_UNKNOWN for result in receipts)
-    return results
-
-
-def _finish_operator(
-    deps: TurnDeps,
-    state: TurnState,
-    operator: str,
-    last_content: str,
-    unknown_calls: list[str],
-) -> TurnResult:
+def _finish_operator(ctx: DispatchContext, operator: str, items: Sequence[Item]) -> TurnStatus:
     """An operator Turn ends at its single receipt and never requests a model continuation."""
-    items = deps.store.read_turn_items(state.turn_id)
-    if _cancel_requested(items, state.turn_id):
-        return _converge_cancelled(deps, state, last_content, unknown_calls)
+    if _cancel_requested(items, ctx.turn_id):
+        return _finish_cancelled(ctx)
     receipt = operator_tool_result(items, operator)
     payload = receipt.payload if receipt is not None else {}
-    tool_status = payload.get("status")
-    status = TurnStatus.COMPLETED if tool_status == ResultStatus.OK else TurnStatus.FAILED
+    status = payload.get("status")
+    if status == ResultStatus.OK:
+        return _finish_turn(ctx, TurnStatus.COMPLETED, "operation_finished")
+    if status == ResultStatus.OUTCOME_UNKNOWN:
+        return _pause_for_reconciliation(ctx)
     error = error_code(payload)
-    reason = (
-        "operation_finished"
-        if status == TurnStatus.COMPLETED
-        else (error if isinstance(error, str) else "operation_incomplete")
+    reason = error if isinstance(error, str) else "operation_incomplete"
+    return _finish_turn(ctx, TurnStatus.FAILED, reason)
+
+
+def _pause_for_reconciliation(ctx: DispatchContext) -> TurnStatus:
+    # Leave undispatched siblings open until the outstanding receipt is resolved.
+    transition(ctx.store, ctx.bus, ctx.turn_id, TurnStatus.PAUSED, reason="outcome_unknown")
+    return TurnStatus.PAUSED
+
+
+async def _settle_open_calls(
+    deps: TurnDeps,
+    initial_call: BoundCall | None,
+    resume_calls: Sequence[BoundCall],
+    *,
+    reconciliation_pending: bool,
+) -> TurnStatus | None:
+    """Settle each declaration window against its own published catalog and approval basis."""
+    ctx = deps.dispatch
+    if initial_call is not None:
+        receipts = await execute_batch((initial_call,), ctx)
+        if any(receipt.status is ResultStatus.PAUSED for receipt in receipts):
+            return TurnStatus.PAUSED
+        reconciliation_pending |= any(receipt.status is ResultStatus.OUTCOME_UNKNOWN for receipt in receipts)
+
+    for _, group in groupby(resume_calls, key=lambda call: call.declaration_seq):
+        batch = tuple(group)
+        mode = deps.tool_mode if isinstance(deps, ModelTurn) else "full"
+        step = restore_step_tools(ctx.tools, ctx.permissions, mode, batch[0].request)
+        resumed = replace(ctx, tools=step.tools_by_name, discoverable_names=step.discoverable_names)
+        receipts = await execute_batch(batch, resumed, reconciliation_pending=reconciliation_pending)
+        if any(receipt.status is ResultStatus.PAUSED for receipt in receipts):
+            return TurnStatus.PAUSED
+        reconciliation_pending |= any(receipt.status is ResultStatus.OUTCOME_UNKNOWN for receipt in receipts)
+    return None
+
+
+@dataclass(frozen=True, slots=True)
+class _StepInput:
+    source_window: list[Item]
+    items: list[Item]
+    observed_seq: int
+    cancelled: bool
+    plan: Item | None
+
+
+def _read_step_tx(
+    conn: Connection, ctx: DispatchContext, window: ContextWindow, work: WorkingState,
+) -> _StepInput:
+    """Take the visible input, cancellation and plan from one authorized snapshot."""
+    if ctx.authorize_dispatch is not None:
+        ctx.authorize_dispatch(conn)
+    source, through = window.advance(conn, ctx.turn_id)
+    visible = eligible_channel_items_tx(
+        conn, source, str(ctx.workspace), ctx.thread_id, active_turn_id=ctx.turn_id, is_context_window=True,
     )
-    if tool_status == ResultStatus.OUTCOME_UNKNOWN:
-        status = TurnStatus.PAUSED
-        reason = "outcome_unknown"
-        call_id = payload.get("call_id")
-        if isinstance(call_id, str):
-            unknown_calls.append(call_id)
-    if status is not TurnStatus.PAUSED:
-        return _finish_turn(deps, state, status, reason, tool_result_text(payload), unknown_calls)
-    transition(deps.store, deps.bus, state.turn_id, status, reason=reason)
-    return TurnResult(
-        state.turn_id,
-        status,
-        tool_result_text(payload),
-        reason,
-        unknown_calls=tuple(unknown_calls),
+    work.observe_window(conn, visible)
+    return _StepInput(
+        source_window=source,
+        items=visible,
+        observed_seq=through,
+        cancelled=turn_has_item_tx(conn, ctx.turn_id, ItemKind.CANCEL_REQUEST),
+        plan=latest_turn_plan_item_tx(conn, ctx.turn_id),
     )
+
+
+def _tools_for_step(
+    deps: ModelTurn, permissions: PermissionContext, work: WorkingState, cache: ToolSearchCache,
+) -> StepTools:
+    ctx = deps.dispatch
+    tools = step_tools(ctx.tools, permissions, deps.tool_mode, work.discoveries, cache=cache)
+    query_workers = deps.worker_state
+    if (
+        query_workers is not None
+        and deps.system_prompt is None
+        and any(tool.definition.name == "spawn_subagent" for tool in tools.candidate_tools)
+    ):
+        work.worker_slots, work.assigned = ctx.store.snapshot(query_workers)
+    return tools
+
+
+async def _execute_declared_tools(
+    ctx: DispatchContext,
+    request: PreparedRequest,
+    permissions: PermissionContext,
+    response: ModelResponse,
+    window_seq: int,
+) -> TurnStatus | None:
+    """Use the actual request catalog, including any capacity adjustments."""
+    calls = (bind_tool_call(call, window_seq, request.basis) for call in response.tool_calls)
+    step_ctx = replace(
+        ctx,
+        permissions=permissions,
+        tools=request.tools.tools_by_name,
+        discoverable_names=request.tools.discoverable_names,
+    )
+    receipts = await execute_batch(calls, step_ctx)
+    if any(receipt.status is ResultStatus.PAUSED for receipt in receipts):
+        return TurnStatus.PAUSED
+    if any(receipt.status is ResultStatus.OUTCOME_UNKNOWN for receipt in receipts):
+        if unknown_tool_results(ctx.store.read_turn_items(ctx.turn_id)):
+            return _pause_for_reconciliation(ctx)
+    return None
+
+
+async def _advance_turn(
+    deps: TurnDeps, resume_calls: Sequence[BoundCall], initial_call: BoundCall | None,
+) -> TurnStatus:
+    """Settle the prior window, then sample until a durable transition stops the loop."""
+    ctx = deps.dispatch
+    ctx.verify_authority()
+    items = ctx.store.read_turn_items(ctx.turn_id)
+    if _cancel_requested(items, ctx.turn_id):
+        return _finish_cancelled(ctx)
+    if initial_call is not None or resume_calls:
+        paused = await _settle_open_calls(
+            deps, initial_call, resume_calls, reconciliation_pending=bool(unknown_tool_results(items)),
+        )
+        if paused is not None:
+            return paused
+        items = ctx.store.read_turn_items(ctx.turn_id)
+    if isinstance(deps, OperatorTurn):
+        return _finish_operator(ctx, deps.tool_name, items)
+    if unknown_tool_results(items):
+        return _pause_for_reconciliation(ctx)
+
+    if pending := _pending_response(items):
+        response_seq, seen_input, answer = pending
+        status = await _complete_candidate(
+            deps, response_seq=response_seq, seen_input=seen_input, answer=answer,
+        )
+        if status is not None:
+            return status
+
+    attempts = attempt_records_from_items(items)
+    work = WorkingState(ctx.turn_id, items)
+    window = deps.context_window if deps.context_window is not None else ContextWindow(ctx.thread_id)
+    search_cache = ToolSearchCache()
+    capacity = RequestCapacity.restore(items)
+    while True:
+        step = ctx.store.snapshot(lambda conn: _read_step_tx(conn, ctx, window, work))
+        if step.cancelled:
+            return _finish_cancelled(ctx)
+        work.reads.retain(step.items)
+        permissions = ctx.refresh_permissions() if ctx.refresh_permissions else ctx.permissions
+        tools = _tools_for_step(deps, permissions, work, search_cache)
+        use_tail = capacity.take_continuation()
+        request = await capacity.prepare(
+            RequestBuilder(deps, work, permissions, step.plan, step.observed_seq),
+            tools,
+            items=step.items,
+            source_window=step.source_window,
+        )
+        if request is None:
+            continue
+        try:
+            response, window_seq = await sample_step(
+                ctx, deps.model, request, observed_seq=step.observed_seq, attempts=attempts, use_tail=use_tail,
+            )
+        except ModelUnavailableError as exc:
+            if capacity.retry_smaller(exc.failure, request):
+                continue
+            raise
+        capacity.sampled()
+
+        termination = response.termination
+        if termination == "tools":
+            status = await _execute_declared_tools(ctx, request, permissions, response, window_seq)
+        elif termination == "answer":
+            status = await _complete_candidate(
+                deps, response_seq=window_seq, seen_input=step.observed_seq, answer=response.content,
+            )
+        elif termination in ("model_output_truncated", "model_stream_incomplete"):
+            return _interrupt_turn(ctx, termination)
+        else:
+            return _finish_turn(ctx, TurnStatus.FAILED, termination)
+        if status is not None:
+            return status
+
+
+def _standalone_result(ctx: DispatchContext, permissions: PermissionContext) -> TurnResult:
+    """Low-level callers predate Session.result and expect missing tools in unknown_calls too."""
+    turn, items, children, proofs = ctx.store.snapshot(lambda conn: read_result_tx(conn, ctx.turn_id))
+    result = project_result(
+        turn, items, ctx.workspace, ctx.store.db_path, policy_revision=permissions.policy.revision,
+        approval_mode_changed=lambda item: item.payload.get(APPROVAL_MODE_KEY, permissions.mode) != permissions.mode,
+        children=children, receipts=proofs,
+    )
+    if result.unknown_tool_calls:
+        legacy = tuple(dict.fromkeys((*result.unknown_tool_calls, *result.unknown_calls)))
+        return replace(result, unknown_calls=legacy)
+    return result
 
 
 async def run_turn(
     deps: TurnDeps,
-    state: TurnState,
     *,
     resume_calls: Sequence[BoundCall] = (),
     initial_call: BoundCall | None = None,
+    read_result: Callable[[str], TurnResult] | None = None,
 ) -> TurnResult:
-    """Advance a running Turn until it completes, pauses, fails or is interrupted.
-
-    Settle resumed calls in their original windows before asking the model for
-    another response. Only committed tool results update the next request.
-    """
-    unknown_calls: list[str] = []
-    last_content = ""
-    turn = get_turn(deps.store, state.turn_id)
-    query_workers = deps.worker_state
-    window = deps.context_window if deps.context_window is not None else ContextWindow(state.thread_id)
-
-    def live_context(conn: Connection) -> tuple[list[Item], list[Item], int, bool, Item | None]:
-        authorize_channel(conn)
-        raw, through = window.advance(conn, state.turn_id)
-        eligible = eligible_channel_items_tx(
-            conn,
-            raw,
-            str(deps.workspace),
-            state.thread_id,
-            active_turn_id=state.turn_id,
-            is_context_window=True,
-        )
-        work.observe_window(conn, eligible)
-        return (
-            raw,
-            eligible,
-            through,
-            turn_has_item_tx(conn, state.turn_id, ItemKind.CANCEL_REQUEST),
-            latest_turn_plan_item_tx(conn, state.turn_id),
-        )
-
+    """Commit one outcome under the caller's execution lock, then read it from the ledger."""
+    ctx = deps.dispatch
+    permissions = ctx.permissions
     try:
-        source = (
-            deps.store.snapshot(lambda conn: turn_source_tx(conn, turn.binding, str(deps.workspace), state.thread_id))
-            if turn is not None
-            else None
-        )
-        channel_bound = source is not None
-
-        def authorize_channel(conn: Connection) -> None:
-            if source is not None:
-                check_source_revision_tx(conn, source.registration.source.source_id, source.workspace, source.revision)
-
-        ctx = _exec_ctx(deps, state, authorize_dispatch=authorize_channel if channel_bound else None)
-
-        def verify_channel() -> None:
-            if channel_bound:
-                deps.store.snapshot(authorize_channel)
-
-        turn_items = deps.store.read_turn_items(state.turn_id)
-        if _cancel_requested(turn_items, state.turn_id):
-            return _converge_cancelled(deps, state, "", unknown_calls)
-        for prior in reversed(turn_items):
-            if prior.kind == ItemKind.MODEL_RESPONSE and isinstance(text := prior.payload.get("content"), str):
-                last_content = text
-                break
-        # Resume the original window through the same permission and dispatch path.
-        waiting_for_receipts = bool(unknown_tool_results(turn_items))
-        if initial_call is not None:
-            (result,) = await execute_batch((initial_call,), ctx, verify_authority=verify_channel)
-            if result.status is ResultStatus.PAUSED:
-                return _paused_result(deps, state, last_content, unknown_calls)
-            _note_unknown(result, unknown_calls)
-        if resume_calls:
-            resumed_results = await _resume_tools(
-                deps,
-                ctx,
-                resume_calls,
-                verify_authority=verify_channel,
-                reconciliation_pending=waiting_for_receipts,
-            )
-            for result in resumed_results:
-                if result.status is ResultStatus.PAUSED:
-                    return _paused_result(deps, state, last_content, unknown_calls)
-                _note_unknown(result, unknown_calls)
-        if deps.operator_tool is not None:
-            return _finish_operator(deps, state, deps.operator_tool, last_content, unknown_calls)
-        if waiting_for_receipts or resume_calls:
-            turn_items = deps.store.read_turn_items(state.turn_id)
-            if paused := _reconciliation_pause(deps, state, last_content, turn_items):
-                return paused
-        adapter = deps.adapter
-        if adapter is None:
-            raise RuntimeError("model is unavailable for this turn")
-        pending = _pending_response(deps.store.read_turn_items(state.turn_id))
-        if pending is not None:
-            response_seq, seen_input, last_content = pending
-            resumed = await _complete_candidate(
-                deps,
-                state,
-                ctx,
-                response_seq=response_seq,
-                seen_input=seen_input,
-                answer=last_content,
-                reported_unknown=unknown_calls,
-            )
-            if resumed is not None:
-                return resumed
-        attempts = attempt_records_from_items(turn_items)
-        work = WorkingState(state.turn_id, turn_items)
-        search_cache = ToolSearchCache()
-        capacity = RequestCapacity.restore(turn_items)
-        while True:
-            raw_window, items, observed_seq, cancelled, plan_item = deps.store.snapshot(live_context)
-            # Cross-process cancellation must stop the next model request.
-            if cancelled:
-                return _converge_cancelled(deps, state, last_content, unknown_calls)
-            work.reads.retain(items)
-            permissions = deps.refresh_permissions() if deps.refresh_permissions else deps.permissions
-            step = step_tools(deps.tools, permissions, deps.tool_mode, work.discoveries, cache=search_cache)
-            if (
-                query_workers is not None
-                and turn is not None
-                and deps.use_agent_instructions
-                and any(t.definition.name == "spawn_subagent" for t in step.candidate_tools)
-            ):
-                work.worker_slots, work.assigned = deps.store.snapshot(lambda conn: query_workers(conn, turn))
-            use_tail = capacity.take_continuation()
-            request = await capacity.prepare(
-                RequestBuilder(deps, adapter, work, permissions, plan_item, observed_seq),
-                step,
-                items=items,
-                source_window=raw_window,
-                thread_id=state.thread_id,
-                authorize=ctx.authorize_dispatch,
-            )
-            if request is None:
-                continue
-            try:
-                response, window_seq = await sample_step(
-                    deps,
-                    state,
-                    adapter,
-                    request,
-                    observed_seq=observed_seq,
-                    attempts=attempts,
-                    use_tail=use_tail,
-                    authorize_dispatch=ctx.authorize_dispatch,
-                )
-            except ModelUnavailableError as exc:
-                if capacity.retry_smaller(exc.failure, request):
-                    continue
-                raise
-            capacity.sampled()
-            last_content = response.content
-            termination = response.termination
-            if termination != "tools":
-                turn_items = deps.store.read_turn_items(state.turn_id)
-                if _cancel_requested(turn_items, state.turn_id):
-                    return _converge_cancelled(deps, state, response.content, unknown_calls)
-                if termination in ("model_output_truncated", "model_stream_incomplete"):
-                    return _interrupt_turn(deps, state, termination, response.content, unknown_calls)
-                if termination != "answer":
-                    return _finish_turn(deps, state, TurnStatus.FAILED, termination, response.content, unknown_calls)
-                completion = await _complete_candidate(
-                    deps,
-                    state,
-                    ctx,
-                    response_seq=window_seq,
-                    seen_input=observed_seq,
-                    answer=response.content,
-                    reported_unknown=unknown_calls,
-                )
-                if completion is not None:
-                    return completion
-                continue
-            calls = (_model_call(call, window_seq, request.basis) for call in response.tool_calls)
-            step_ctx = replace(
-                ctx,
-                permissions=permissions,
-                tools=request.tools.tools_by_name,
-                discoverable_names=request.tools.discoverable_names,
-            )
-            results = await execute_batch(calls, step_ctx, verify_authority=verify_channel)
-            for result in results:
-                if result.status is ResultStatus.PAUSED:
-                    return _paused_result(deps, state, last_content, unknown_calls)
-                _note_unknown(result, unknown_calls)
-            if any(result.status is ResultStatus.OUTCOME_UNKNOWN for result in results):
-                if paused := _reconciliation_pause(
-                    deps,
-                    state,
-                    last_content,
-                    deps.store.read_turn_items(state.turn_id),
-                ):
-                    return paused
+        status = await _advance_turn(deps, resume_calls, initial_call)
+        if (
+            status is TurnStatus.PAUSED
+            and ctx.refresh_permissions is not None
+            and ctx.store.snapshot(lambda conn: read_approval_pause_tx(conn, ctx.turn_id))
+        ):
+            permissions = ctx.refresh_permissions()
     except ContextCapacityError as exc:
-        return _interrupt_turn(deps, state, str(exc), last_content, unknown_calls)
+        _interrupt_turn(ctx, str(exc))
     except ModelDispatchRefusedError as exc:
         if exc.reason == "cancel_requested":
-            return _converge_cancelled(deps, state, last_content, unknown_calls)
-        return _budget_paused(
-            deps,
-            state,
-            Admission(False, exc.reason, exc.dimension),
-            last_content,
-            unknown_calls,
-        )
+            _finish_cancelled(ctx)
+        else:
+            _pause_for_budget(deps, Admission(False, exc.reason, exc.dimension))
     except asyncio.CancelledError:
-        # A durable cancellation request can arrive from any client. Task shutdown alone
-        # can also mean the caller, terminal, or background host is closing.
-        return _interrupt_turn(deps, state, "executor_stopped", last_content, unknown_calls)
+        # A durable cancel request takes precedence over the executor shutting down.
+        _interrupt_turn(ctx, "executor_stopped")
     except ModelUnavailableError as exc:
         reason = f"model_unavailable:{exc.failure.kind}: {exc}"
         if exc.reason_code is not None:
             reason = f"{reason} [{exc.reason_code}]"
-        return _interrupt_turn(deps, state, reason, last_content, unknown_calls)
+        _interrupt_turn(ctx, reason)
     except ChannelForbiddenError as exc:
-        return _finish_turn(
-            deps,
-            state,
-            TurnStatus.FAILED,
-            f"{type(exc).__name__}: {exc}",
-            last_content,
-            unknown_calls,
-        )
-    except Exception as exc:  # noqa: BLE001 — stop ownership while leaving the original Turn recoverable
-        return _interrupt_turn(deps, state, f"executor_error:{type(exc).__name__}", last_content, unknown_calls)
+        _finish_turn(ctx, TurnStatus.FAILED, f"{type(exc).__name__}: {exc}")
+    except Exception as exc:  # noqa: BLE001 — release ownership while leaving the Turn recoverable
+        _interrupt_turn(ctx, f"executor_error:{type(exc).__name__}")
+
+    if read_result is not None:
+        return read_result(ctx.turn_id)
+    return _standalone_result(ctx, permissions)

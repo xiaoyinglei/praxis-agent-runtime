@@ -446,7 +446,10 @@ class WireRequest:
 
 @runtime_checkable
 class ModelAdapter(Protocol):
-    """模型适配边界:先构建请求,再流式补全;``complete`` 是流式装配的薄门面。"""
+    """构建请求并流式补全。注入的适配器可通过 ModelSpec 类型的 spec 属性声明身份、单价和上下文限制。
+
+    未声明时，提交会尝试从空请求读取模型名，无法确定时记为 unknown。
+    """
 
     def build_request(
         self,

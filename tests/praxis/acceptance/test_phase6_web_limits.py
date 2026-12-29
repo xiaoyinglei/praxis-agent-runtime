@@ -22,6 +22,7 @@ from praxis.interfaces.sdk import (
     open_session,
     open_session_controls,
 )
+from praxis.protocol.session import SessionOptions
 from tests.praxis.acceptance.test_background_host import HostCLI, _wait_for
 
 _THREAD = "web-limits"
@@ -95,7 +96,10 @@ def test_explicit_sdk_budget_precedes_loaded_limits(tmp_path: Path, monkeypatch:
     assert load_web_limits(explicit_file).turn_requests == 1
     adapter = ScriptedAdapter([ModelResponse("done", (), Usage(1, 1), "stop")])
     session = open_session(
-        cli.workspace, adapter, thread_id=_THREAD, budget=Limits(web_requests=2, browser_requests=4),
+        cli.workspace,
+        adapter,
+        thread_id=_THREAD,
+        options=SessionOptions(budget=Limits(web_requests=2, browser_requests=4)),
     )
     try:
         result = asyncio.run(session.submit("Use the explicit budget."))
@@ -106,7 +110,7 @@ def test_explicit_sdk_budget_precedes_loaded_limits(tmp_path: Path, monkeypatch:
     _write_json(env_file, {"turn_requests": 0})
     unused = ScriptedAdapter([])
     with pytest.raises(ValueError, match="env.json.*turn_requests"):
-        open_session(cli.workspace, unused, budget=Limits(web_requests=2))
+        open_session(cli.workspace, unused, options=SessionOptions(budget=Limits(web_requests=2)))
     assert unused.last_request is None
 
 

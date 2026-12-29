@@ -2,13 +2,35 @@
 
 from __future__ import annotations
 
-from praxis.core.pipeline import ExecCtx, Receipt, execute
+from collections.abc import Mapping
+from pathlib import Path
+
+from praxis.core.budget import BudgetTracker
+from praxis.core.events import EventBus
+from praxis.core.pipeline import DispatchContext, ExecCtx, Receipt, execute
 from praxis.core.tool_discovery import tool_revision
+from praxis.core.turn import TurnIdentity
 from praxis.protocol.items import Item, ItemKind
 from praxis.protocol.messages import ToolCall
-from praxis.protocol.tools import BoundCall
-from praxis.store.log import ItemEntry
+from praxis.protocol.permission import PermissionContext, PermissionMode
+from praxis.protocol.policy import PermissionPolicy
+from praxis.protocol.tools import BoundCall, Tool
+from praxis.store.log import ItemEntry, Store
 from praxis.store.tool_records import snapshot
+
+
+def turn_context(
+    store: Store, bus: EventBus, workspace: Path, identity: TurnIdentity, *,
+    tools: Mapping[str, Tool] | None = None, mode: PermissionMode = "on-request", budget: BudgetTracker | None = None,
+) -> DispatchContext:
+    """A dispatch context for a Turn already created by the test."""
+    policy = PermissionPolicy()
+    return DispatchContext(
+        store=store, bus=bus, workspace=workspace, tools=tools or {},
+        thread_id=identity.thread_id, turn_id=identity.turn_id,
+        permissions=PermissionContext(workspace=str(workspace), policy=policy, mode=mode),
+        budget=budget,
+    )
 
 
 def allow_permission():

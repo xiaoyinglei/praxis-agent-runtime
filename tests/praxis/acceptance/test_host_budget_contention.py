@@ -11,6 +11,7 @@ import threading
 import time
 from collections.abc import AsyncIterator, Callable, Iterator, Sequence
 from contextlib import contextmanager
+from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from sqlite3 import Connection
@@ -23,7 +24,7 @@ from praxis.adapters.models.openai_compat import OpenAICompatAdapter
 from praxis.core.budget import BudgetNode, BudgetTracker, build_tree, exposure
 from praxis.core.events import EventBus
 from praxis.core.locks import thread_execution_lock
-from praxis.interfaces.sdk import open_session, open_session_controls
+from praxis.interfaces.sdk import bind_model, open_session, open_session_controls
 from praxis.protocol.agents import CHILD_ASSEMBLY_KEY, ROOT_WORKSPACE_KEY, child_assembly_payload
 from praxis.protocol.budget import Limits, allocation_payload
 from praxis.protocol.events import Event, ModelResponseReceived
@@ -39,6 +40,7 @@ from praxis.protocol.models import (
     WireRequest,
     usage_payload,
 )
+from praxis.protocol.session import SessionOptions
 from praxis.protocol.tools import ToolDefinition
 from praxis.store.log import ItemEntry, Store, append_items_tx
 from praxis.store.turns import create_turn_tx, list_turns
@@ -161,7 +163,9 @@ def test_real_retry_cannot_spend_unknown_first_attempt_capacity(tmp_path: Path) 
         spec = ModelSpec(model_id="budget-local", base_url=url, max_output_tokens=60, cost=_PRICES)
         async with httpx.AsyncClient(trust_env=False) as client:
             adapter = OpenAICompatAdapter(spec, api_key="offline-fixture", http_client=client)
-            session = open_session(tmp_path, adapter, budget=budget, unit_costs=_PRICES, tools=())
+            session = open_session(
+                tmp_path, adapter, options=SessionOptions(budget=budget), tools=()
+            )
             try:
                 result = await session.submit("A provider error may already have incurred a charge.")
                 return result.status.value, result.reason, build_tree(
@@ -186,7 +190,9 @@ def test_default_openai_model_keeps_redirected_post_charge_without_following(tmp
     async def run(url: str) -> None:
         spec = ModelSpec(model_id="budget-local", base_url=url, max_output_tokens=60, cost=_PRICES)
         adapter = OpenAICompatAdapter(spec, api_key="offline-fixture")
-        session = open_session(tmp_path, adapter, budget=budget, unit_costs=_PRICES, tools=())
+        session = open_session(
+            tmp_path, adapter, options=SessionOptions(budget=budget), tools=()
+        )
         try:
             result = await session.submit("A redirect cannot repeat this paid request.")
             assert result.status.value == "interrupted"
@@ -210,7 +216,13 @@ def test_compaction_and_continuation_share_actual_cost_allowance(tmp_path: Path)
         spec = ModelSpec(model_id="budget-local", base_url=url, max_output_tokens=60, cost=_PRICES)
         async with httpx.AsyncClient(trust_env=False) as client:
             adapter = OpenAICompatAdapter(spec, api_key="offline-fixture", http_client=client)
-            session = open_session(tmp_path, adapter, budget=limit, unit_costs=_PRICES, tools=())
+            model = replace(
+                bind_model(adapter),
+                compact_limit_tokens=1,
+                measure_tokens=lambda req: sum(len(m.content or "") for m in req.messages),
+            )
+            assert model.summary_max_output_tokens == 60
+            session = open_session(tmp_path, model, options=SessionOptions(budget=limit), tools=())
             try:
                 entries = []
                 for _ in range(10):
@@ -221,11 +233,7 @@ def test_compaction_and_continuation_share_actual_cost_allowance(tmp_path: Path)
                         }),
                     ))
                 session.store.append_items(session.thread_id, None, entries)
-                with pytest.MonkeyPatch.context() as patch:
-                    patch.setattr(session, "_compact_limit_tokens", 1)
-                    patch.setattr(session, "_measure_tokens", lambda req: sum(len(m.content or "") for m in req.messages))
-                    patch.setattr(session, "_summary_max_output_tokens", 60)
-                    result = await session.submit("Carry on with the prior work.")
+                result = await session.submit("Carry on with the prior work.")
                 items = session.store.read_turn_items(result.turn_id)
                 persisted = (sum(item.kind == ItemKind.SUMMARY for item in items),
                              sum(item.kind == ItemKind.MODEL_RESPONSE for item in items))
@@ -336,8 +344,10 @@ def test_family_snapshot_rejects_stale_admission_after_other_writer_appends(tmp_
         spec = ModelSpec(model_id="budget-local", base_url=url, max_output_tokens=40, cost=_PRICES)
         async with httpx.AsyncClient(trust_env=False) as client:
             adapter = OpenAICompatAdapter(spec, api_key="offline-fixture", http_client=client)
-            session = open_session(workspace, adapter, thread_id="root", budget=_FAMILY_LIMIT,
-                                   unit_costs=_PRICES, tools=(), run_sweep=False)
+            session = open_session(
+                workspace, adapter, thread_id="root",
+                options=SessionOptions(budget=_FAMILY_LIMIT), tools=(), role="job",
+            )
             try:
                 with pytest.MonkeyPatch.context() as patch:
                     patch.setattr(BudgetTracker, "refresh", refresh_then_concurrent_writer)
@@ -390,8 +400,8 @@ async def _drive_sibling(workspace: Path, barrier: Path, thread: str, url: str, 
     turn = f"{thread}-turn"
     async with httpx.AsyncClient(trust_env=False) as client:
         session = open_session(
-            workspace, _BarrierAdapter(url, client, barrier, thread, phase), thread_id=thread,
-            resume_turn_id=turn, run_sweep=False, unit_costs=_PRICES, tools=(),
+            workspace, _BarrierAdapter(url, client, barrier, thread, phase),
+            thread_id=thread, resume_turn_id=turn, role="job", tools=(),
         )
         try:
             original_emit = EventBus.emit

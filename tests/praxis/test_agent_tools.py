@@ -38,10 +38,11 @@ from uuid import uuid4
 import pytest
 
 from praxis import composition
-from praxis.composition import build_child_session, build_session
+from praxis.composition import bind_model, build_child_session, build_session
 from praxis.core import turn as turn_runtime
 from praxis.core.agents import SubagentManager
 from praxis.core.permission import decide, network_verdict
+from praxis.core.session import borrow_session_model
 from praxis.core.statemachine import TurnStatus
 from praxis.interfaces.cli import main as cli_main
 from praxis.interfaces.sdk import ScriptedAdapter, open_session
@@ -83,6 +84,7 @@ from praxis.protocol.policy import (
     tool_decision,
 )
 from praxis.protocol.sandbox import ToolExecContext
+from praxis.protocol.session import SessionOptions
 from praxis.protocol.tools import (
     CancellationMode,
     InterruptBehavior,
@@ -396,11 +398,41 @@ def test_explicit_opt_out_no_agent_tools_and_no_session_rules(workspace: Path) -
     asyncio.run(scenario())
 
 
+def test_custom_tool_name_cannot_enable_workers_on_resume(workspace: Path) -> None:
+    async def run(arguments, context):
+        return ToolReturn(output="custom result")
+
+    async def scenario() -> None:
+        tool = _toy_tool("spawn_subagent", run)
+        async with aclosing(build_session(
+            workspace, ScriptedAdapter([]), tools=(tool,), options=SessionOptions(budget=Limits(steps=0)),
+        )) as first:
+            paused = await first.submit("inspect")
+            assert paused.status is TurnStatus.PAUSED
+            assert first.permissions.session_rules == ()
+            assert first.status(paused.turn_id).binding["enable_subagents"] is False
+
+        async with aclosing(build_session(
+            workspace, ScriptedAdapter([]), resume_turn_id=paused.turn_id,
+        )) as restored:
+            assert AGENT_TOOL_NAMES.isdisjoint(restored.tools)
+
+        script = ScriptedAdapter([_resp("", (("custom", "spawn_subagent", {}),)), _resp("done")])
+        async with aclosing(build_session(
+            workspace, script, tools=(tool,), resume_turn_id=paused.turn_id,
+        )) as restored:
+            result = await restored.resume(paused.turn_id, extend={"steps": 2})
+            receipt, = _result_items(restored.store, result.turn_id, "spawn_subagent")
+            assert receipt["status"] == "ok" and receipt["output"] == "custom result"
+
+    asyncio.run(scenario())
+
+
 @pytest.mark.parametrize("cost", [None, CostMicros(), CostMicros(output_per_1m=1)])
 def test_spawn_offers_only_enforceable_cost_limit(workspace: Path, cost: CostMicros | None) -> None:
     async def scenario() -> None:
         session = build_session(
-            workspace, ScriptedAdapter([]), tools=[], unit_costs=cost, enable_subagents=True,
+            workspace, bind_model(ScriptedAdapter([]), unit_costs=cost), tools=[], enable_subagents=True,
         )
         try:
             spawn = session.tools["spawn_subagent"]
@@ -486,7 +518,7 @@ def test_spawn_wait_end_to_end_via_pipeline(workspace: Path, monkeypatch: pytest
         store_holder: list[Store] = []
         parent = open_session(
             workspace, _ChildIdRewritingAdapter(inner, lambda: store_holder[0], "parent"),
-            thread_id="parent", enable_subagents=True, budget=Limits(tokens=1000),
+            thread_id="parent", enable_subagents=True, options=SessionOptions(budget=Limits(tokens=1000)),
         )
         store_holder.append(parent.store)
         try:
@@ -544,8 +576,8 @@ def test_default_roster_wait_and_child_input_boundary(workspace: Path) -> None:
             _resp("worker result"), _resp("parent result"),
         ])
         async with aclosing(open_session(
-            workspace, script, thread_id="parent", extra_tools=(_hang_tool("child_hang", release),),
-            reasoning_effort="high", subagent_limits={"max_concurrent": 1},
+            workspace, bind_model(script, reasoning_effort="high"), thread_id="parent",
+            extra_tools=(_hang_tool("child_hang", release),), subagent_limits={"max_concurrent": 1},
         )) as parent:
             async with asyncio.timeout(10), asyncio.TaskGroup() as group:
                 task = group.create_task(parent.submit("private parent text"))
@@ -658,13 +690,25 @@ def test_child_borrows_provider_connection_and_context_limits(
     async def scenario() -> None:
         async with aclosing(open_session(workspace, model="cloud")) as parent:
             assert parent.child_session_factory is not None
+            borrowed = borrow_session_model(parent)
+            assert borrowed.owner is None
+            assert borrowed.context_window_tokens == spec.context_window_tokens
+            assert borrowed.compact_limit_tokens is not None
+            async with aclosing(build_child_session(
+                parent=parent, workspace=workspace, thread_id="direct-child", limits=UNLIMITED, tool_subset=(),
+            )) as direct:
+                assert direct.adapter is parent.adapter
+                assert direct.store.db_path == parent.store.db_path
+                assert direct.permissions.ceilings[-1].profile == "read-only"
+                assert direct.model_alias == parent.model_alias == "cloud"
+                assert borrow_session_model(direct) == borrowed
+            assert not closed
             async with aclosing(parent.child_session_factory(
                 workspace=workspace, thread_id="child", limits=UNLIMITED, tool_subset=(), workspace_mode="read_only",
             )) as child:
                 assert child.adapter is parent.adapter is adapter
                 assert child.model_alias == parent.model_alias == "cloud"
-                assert child._compact_limit_tokens == parent._compact_limit_tokens
-                assert child._compact_limit_tokens is not None
+                assert borrow_session_model(child) == borrowed
             assert not closed
         assert closed == [adapter]
 
@@ -817,7 +861,11 @@ def test_grant_exhausted_via_real_pipeline(workspace: Path) -> None:
             [_resp("", (("s1", "spawn_subagent", {"task": "t"}),)), _resp("parent done")]
         )
         parent = open_session(
-            workspace, adapter, thread_id="parent", enable_subagents=True, budget=Limits(tokens=1)
+            workspace,
+            adapter,
+            thread_id="parent",
+            enable_subagents=True,
+            options=SessionOptions(budget=Limits(tokens=1)),
         )
         try:
             result = await parent.submit("go")
@@ -1315,7 +1363,7 @@ def test_spawn_subagent_preserves_integral_float_budget_limits() -> None:
 def test_worker_ceiling_survives_resume(workspace: Path, original: int, host: int | None, reassemble: bool) -> None:
     async def scenario() -> None:
         async with aclosing(open_session(
-            workspace, ScriptedAdapter([]), thread_id="parent", budget=Limits(steps=0),
+            workspace, ScriptedAdapter([]), thread_id="parent", options=SessionOptions(budget=Limits(steps=0)),
             subagent_limits={"max_concurrent": original},
         )) as first:
             paused = await first.submit("go")

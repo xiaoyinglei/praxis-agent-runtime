@@ -19,7 +19,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from sqlite3 import Connection
 from types import ModuleType
-from typing import Any, NoReturn, cast
+from typing import Any, Literal, NoReturn, cast
 from urllib.parse import urlsplit
 
 import httpx
@@ -48,6 +48,7 @@ from praxis.adapters.models.base import to_openai_tools
 from praxis.adapters.models.ollama import OllamaAdapter
 from praxis.adapters.models.openai_compat import OpenAICompatAdapter
 from praxis.adapters.models.retry import classify_failure, make_retry_stream
+from praxis.adapters.models.scripted import ScriptedAdapter
 from praxis.adapters.models.tokenization import measure_request
 from praxis.adapters.sandbox.base import probe_backend
 from praxis.adapters.sandbox.compile import compile_sandbox, finalize_sandbox
@@ -91,16 +92,15 @@ from praxis.core.locks import WorkspaceWriteLock, validate_thread_id
 from praxis.core.memory import MemoryDriver, memory_scope_matches, read_memory_state
 from praxis.core.permission import network_verdict, web_execution_verdict
 from praxis.core.recovery import sweep, sweep_orphan_command_jobs
-from praxis.core.session import AsyncCloser, Session
+from praxis.core.session import AsyncCloser, Session, SessionModel, borrow_session_model
 from praxis.core.tool_discovery import index_tools, step_tools, tool_revision, validate_discovery_input
 from praxis.core.verification import verification_check, verification_checks
 from praxis.process_identity import may_own_process, probe_process_group
 from praxis.protocol.agents import (
     AGENT_ORCHESTRATION_NAMES,
     AGENT_TOOL_NAMES,
-    ChildAssembly,
 )
-from praxis.protocol.budget import UNLIMITED, Limits
+from praxis.protocol.budget import Limits
 from praxis.protocol.budget_facts import BROWSER_TOOL_NAMES
 from praxis.protocol.channel_delivery import (
     OPEN_PULL_REQUEST_TOOL,
@@ -112,7 +112,7 @@ from praxis.protocol.channel_delivery import (
     PublicationRequest,
 )
 from praxis.protocol.channels import OutboxProvider
-from praxis.protocol.completion import CompletionPolicy, completion_from_binding
+from praxis.protocol.completion import CompletionPolicy
 from praxis.protocol.delivery import (
     APPLY_BUNDLE_TOOL,
     COMMIT_CHANGES_TOOL,
@@ -149,7 +149,7 @@ from praxis.protocol.policy import (
 )
 from praxis.protocol.retry import RetryPolicy
 from praxis.protocol.sandbox import ProcessSignaler, ToolExecContext
-from praxis.protocol.session import SessionOptions
+from praxis.protocol.session import ModelIdentity, SessionOptions, TurnBinding
 from praxis.protocol.skills import SkillCatalog
 from praxis.protocol.tool_preview import ToolPreview
 from praxis.protocol.tools import Tool, ToolEffect, ToolReturn, ToolSource
@@ -229,7 +229,7 @@ def _adapter_for(
     api_key: str | None = None,
     *,
     http_client: httpx.AsyncClient | None = None,
-) -> ModelAdapter:
+) -> OpenAICompatAdapter | OllamaAdapter:
     """按 provider 的唯一分派点:openai-compatible 与 ollama 在此装配。
 
     ``scripted`` 永远由 CLI/测试显式注入(它没有远端配置可解析),这里明确拒绝;
@@ -278,47 +278,124 @@ def validate_model_spec(spec: ModelSpec, api_key: str | None = None) -> None:
     )
 
 
-def _temporary_spec_from_env(base_url: str | None) -> ModelSpec | None:
-    """未注册临时模型逃生门(仅构造一个 ModelSpec,不是第二装配入口)。
-
-    ``PRAXIS_MODEL_ID`` 是开关,``PRAXIS_BASE_URL`` 提供端点;凭据值由
-    ``PRAXIS_API_KEY`` 在调用方直接交给 ``_adapter_for``。只要注册库里有模型,
-    就不会走到这里——逃生门只服务"零注册"的临时运行。
-    """
+def _temporary_spec_from_env() -> ModelSpec | None:
+    """Read a temporary model only when the registry is empty."""
     model_id = os.environ.get("PRAXIS_MODEL_ID")
     if not model_id:
         return None
     return ModelSpec(
         model_id=model_id,
         provider="openai-compatible",
-        base_url=base_url or os.environ.get("PRAXIS_BASE_URL") or None,
+        base_url=os.environ.get("PRAXIS_BASE_URL") or None,
     )
 
 
 def _adapter_and_spec_from_registry(
     model: str | None,
-    config_store: ModelConfigStore | None,
     *,
-    api_key_override: str | None = None,
+    config_store: ModelConfigStore | None = None,
+    expected: ModelIdentity | None = None,
 ) -> tuple[ModelAdapter, ModelSpec]:
     """Resolve the selected model, its endpoint-bound credential and context settings together."""
     owned = config_store is None
     store = config_store if config_store is not None else ModelConfigStore()
+    api_key = None
     try:
         spec = store.resolve_spec(model)
     except KeyError:
-        temporary = _temporary_spec_from_env(None) if not store.list_models() else None
+        temporary = _temporary_spec_from_env() if not store.list_models() else None
         if temporary is None or (model is not None and temporary.model_id != model):
             raise
-        api_key = api_key_override or os.environ.get("PRAXIS_API_KEY") or None
-        return _adapter_for(temporary, api_key), temporary
+        spec = temporary
+        api_key = os.environ.get("PRAXIS_API_KEY") or None
     finally:
         if owned:
             store.close()
-    api_key = api_key_override
+    if expected is not None and not expected.matches(ModelIdentity.from_spec(spec)):
+        raise ValueError("resume model or endpoint changed, restore the original model configuration")
     if api_key is None and spec.api_key_env is not None:
         api_key = resolve_model_credential(spec.api_key_env, spec.base_url or "")
     return _adapter_for(spec, api_key), spec
+
+
+def bind_model(
+    adapter: ModelAdapter,
+    *,
+    reasoning_effort: ReasoningEffort | None = None,
+    unit_costs: CostMicros | None = None,
+) -> SessionModel:
+    """Borrow an injected adapter. Its declared spec supplies both identity and limits."""
+    declared = getattr(adapter, "spec", None)
+    spec = declared if isinstance(declared, ModelSpec) else None
+    return _bind_model(adapter, spec, reasoning_effort=reasoning_effort, unit_costs=unit_costs)
+
+
+def _bind_model(
+    adapter: ModelAdapter,
+    spec: ModelSpec | None,
+    *,
+    reasoning_effort: ReasoningEffort | None = None,
+    unit_costs: CostMicros | None = None,
+    owned: bool = False,
+) -> SessionModel:
+    if reasoning_effort is not None and reasoning_effort not in REASONING_EFFORTS:
+        raise ValueError(f"unknown reasoning effort: {reasoning_effort!r}")
+    identity = ModelIdentity.from_spec(spec) if spec else None
+    # Scripted subclasses can choose a different model when building the request.
+    if spec is None and type(adapter) is ScriptedAdapter:
+        identity = ModelIdentity(adapter.wire_model_id)
+    compact_limit = default_compact_limit(spec) if spec else None
+    # A derived zero means only compact at capacity. An explicit zero disables automatic compaction.
+    if spec and spec.auto_compact_token_limit is None and compact_limit == 0:
+        compact_limit = max(1, spec.context_window_tokens - spec.max_output_tokens)
+    return SessionModel(
+        adapter=adapter,
+        owner=adapter if owned and isinstance(adapter, (OpenAICompatAdapter, OllamaAdapter)) else None,
+        identity=identity,
+        reasoning_effort=reasoning_effort,
+        unit_costs=unit_costs if unit_costs is not None else (spec.cost if spec else None),
+        retry_stream=make_retry_stream(policy=RetryPolicy(), clock=time.time, sleep=asyncio.sleep),
+        classify_failure=classify_failure,
+        measure_tokens=_measure_request_tokens,
+        measure_budget_input=_measure_budget_input,
+        compact_limit_tokens=compact_limit,
+        context_window_tokens=spec.context_window_tokens if spec else None,
+        max_output_tokens=spec.max_output_tokens if spec else None,
+        summary_max_output_tokens=default_summary_max_output_tokens(spec) if spec else SUMMARY_MAX_OUTPUT_TOKENS,
+        summary_prompt_max_chars=(
+            default_summary_prompt_max_chars(spec, measured=True) if spec else SUMMARY_PROMPT_MAX_CHARS
+        ),
+    )
+
+
+def model_from_spec(
+    spec: ModelSpec, api_key: str | None, *, reasoning_effort: ReasoningEffort | None = None,
+) -> SessionModel:
+    """Open a provider selected by an application that has already resolved its credentials."""
+    adapter = _adapter_for(spec, api_key)
+    return _bind_model(adapter, spec, reasoning_effort=reasoning_effort, owned=True)
+
+
+def _resolve_session_model(
+    model: str | ModelAdapter | SessionModel | None,
+    default_model: str | None,
+    recorded: TurnBinding | None,
+) -> SessionModel:
+    """An explicit choice must match the Turn. Only an unbound alias uses the client's default."""
+    expected = recorded.model if recorded else None
+    if isinstance(model, str) or model is None:
+        alias = model
+        if alias is None:
+            alias = expected.alias if expected and expected.alias else default_model
+        adapter, spec = _adapter_and_spec_from_registry(alias, expected=expected)
+        client = _bind_model(adapter, spec, owned=True)
+    else:
+        client = model if isinstance(model, SessionModel) else bind_model(model)
+        if client.adapter is None:
+            raise ValueError("an execution session requires a model adapter")
+        if expected and not expected.matches(client.turn_identity()):
+            raise ValueError("the injected adapter does not match the original model")
+    return replace(client, reasoning_effort=recorded.reasoning_effort) if recorded else client
 
 
 def configured_approval_reviewer(
@@ -331,7 +408,7 @@ def configured_approval_reviewer(
     if not model:
         return None
     try:
-        adapter, spec = _adapter_and_spec_from_registry(model, config_store)
+        adapter, spec = _adapter_and_spec_from_registry(model, config_store=config_store)
     except (KeyError, OSError, ValueError):
         # A missing review model must not disable ordinary local execution.
         return None
@@ -420,6 +497,36 @@ _ROOT_DELIVERY_TOOLS = frozenset(
 )
 
 
+@dataclass(frozen=True, slots=True)
+class WorkspaceAccess:
+    """Effective grants bound to filesystem tools and their permission checks."""
+
+    external_read_dirs: tuple[str, ...] = ()
+    desktop_approval: bool = False
+    persist_grants: bool = True
+
+    @classmethod
+    def for_desktop(
+        cls, mode: PermissionMode, selected: Sequence[str], *, approval: bool,
+    ) -> WorkspaceAccess:
+        # A mode change that changes these roots also requires new tool handles.
+        roots = ("/",) if approval and mode == "bypass" else tuple(selected)
+        return cls(roots, approval)
+
+
+_WORKSPACE_ONLY = WorkspaceAccess()
+
+
+@dataclass(frozen=True, slots=True)
+class _RegisteredTools:
+    """Only built-in registrations can supply grants or a worker callback."""
+
+    tools: Mapping[str, Tool]
+    rules: tuple[ToolRule, ...] = ()
+    builtins: bool = False
+    worker_state: Callable[[Connection, Turn], tuple[int, int]] | None = None
+
+
 @dataclass(slots=True)
 class _WorkspaceTools:
     """Construct tools bound to one workspace. Bind the live session only after creation."""
@@ -429,11 +536,11 @@ class _WorkspaceTools:
     artifacts: ArtifactStore
     skills: SkillCatalog
     checkpoints: WorkspaceCheckpoints
-    external_read_dirs: tuple[str, ...] = ()
-    desktop_approval: bool = False
-    isolated_commands: bool = False
+    options: SessionOptions
+    access: WorkspaceAccess = _WORKSPACE_ONLY
     session: Session = field(init=False, repr=False)
     manager: SubagentManager = field(init=False, repr=False)
+    mcp: McpBundle | None = field(default=None, init=False)
     web_limits: WebLimits | None = field(default=None, init=False)
     web_client: PublicHttpClient | None = field(default=None, init=False)
     browser_group: tuple[Tool, ...] = field(default=(), init=False)
@@ -510,17 +617,29 @@ class _WorkspaceTools:
         tools, owner = self._browser_tools()
         return (self.web_fetch(), *tools), owner
 
-    def _child_tools(self, parent: Mapping[str, Tool]) -> tuple[Tool, ...]:
+    def worker_state(self, conn: Connection, turn: Turn) -> tuple[int, int]:
+        return self.manager.worker_state(conn, turn)
+
+    def spawn_child(
+        self, *, workspace: Path, thread_id: str, limits: Limits,
+        tool_subset: Sequence[Tool], workspace_mode: WorkspaceMode,
+    ) -> Session:
+        return build_child_session(
+            parent=self.session, workspace=workspace, thread_id=thread_id, limits=limits,
+            tool_subset=tool_subset, workspace_mode=workspace_mode,
+        )
+
+    def child_tools(self, subset: Sequence[Tool]) -> _RegisteredTools:
         """Rebind just the inherited built-ins. Extensions keep their original identity and order."""
         root_only = AGENT_TOOL_NAMES | _ROOT_DELIVERY_TOOLS | BROWSER_TOOL_NAMES
         selected = []
-        for name, tool in parent.items():
+        for name, tool in index_tools(subset).items():
             if name in root_only:
                 continue
             if tool.source == ToolSource.BUILTIN and name in _BUILTIN_FACTORIES:
                 tool = _BUILTIN_FACTORIES[name](self)
             selected.append(tool)
-        return tuple(selected)
+        return _RegisteredTools(index_tools(selected))
 
     def _record_child_bundle(self, inspection: WorkspaceInspection, context: ToolExecContext) -> None:
         if context.turn_id is None or inspection.bundle_id is None:
@@ -534,21 +653,18 @@ class _WorkspaceTools:
         journal = BundleJournal(self.session.store, self.session.thread_id, self.root, self.artifacts)
         journal.record(context.turn_id, checkpoint.checkpoint_id, inspection, source_bundle=inspection.bundle_id)
 
-    def assemble(
+    def base_registry(
         self,
         *,
         tools: Sequence[Tool] | None,
-        parent_tools: Mapping[str, Tool] | None,
         extra_tools: Sequence[Tool],
         enable_subagents: bool,
-        enable_memory: bool,
         child: bool,
         unit_costs: CostMicros | None,
-    ) -> tuple[dict[str, Tool], tuple[ToolRule, ...]]:
+        mcp: McpBundle | None = None,
+    ) -> _RegisteredTools:
         if tools is not None:
             selected = tuple(tools)
-        elif parent_tools is not None:
-            selected = self._child_tools(parent_tools)
         else:
             selected = tuple(create(self) for create in _BUILTIN_FACTORIES.values())
             if not child:
@@ -558,7 +674,11 @@ class _WorkspaceTools:
                 selected = (*selected, *browser)
 
         registry = [*selected, *extra_tools]
+        if mcp is not None:
+            registry.extend(mcp.tools)
+            self.mcp = mcp
         grants: list[str] = []
+        worker_state = None
         if enable_subagents:
             registry.extend(
                 create_agent_tools(
@@ -568,10 +688,39 @@ class _WorkspaceTools:
                 )
             )
             grants.extend(sorted(AGENT_ORCHESTRATION_NAMES))
-        if enable_memory:
+            worker_state = self.worker_state
+        if self.options.enable_memory:
             registry.append(create_read_memory_tool(lambda: read_memory_state(self.session.store, workspace=self.root)))
             grants.append("read_memory")
-        return index_tools(registry), tuple(ToolRule(pattern=name, decision="allow") for name in grants)
+        return _RegisteredTools(
+            index_tools(registry),
+            rules=tuple(ToolRule(pattern=name, decision="allow") for name in grants),
+            builtins=tools is None,
+            worker_state=worker_state,
+        )
+
+    def model_registry(
+        self, base: _RegisteredTools, operators: Mapping[str, Tool],
+    ) -> dict[str, Tool]:
+        """Keep the exact same publication order in the offline preview and the first live request."""
+        delivery = _model_delivery_tools(
+            self.root, operators, enable_delivery=self.options.enable_delivery,
+            enable_verification=base.builtins and base.worker_state is not None,
+        )
+        tools = [*base.tools.values(), *delivery]
+        if self.options.enable_program:
+            tools.append(program_tool(tool_revision(base.tools["inspect_data_file"])))
+        return index_tools(tools)
+
+    def bind_delivery_commands(
+        self, registry: dict[str, Tool], store: Store, thread_id: str, provisioner: GitWorktreeProvisioner,
+    ) -> None:
+        """Attach the live bundle journal without changing the command definitions."""
+        bundles = BundleJournal(store, thread_id, self.root, self.artifacts)
+        for name in ("bash", "manage_command"):
+            registry[name] = _command_bundle_tool(
+                registry[name], self.root, self.checkpoints, provisioner, self.sessions, bundles, launch=name == "bash",
+            )
 
     def effective_budget(self, budget: Limits, registry: Mapping[str, Tool]) -> Limits:
         """Explicit limits win. Web tools share the same settings as the budget ledger."""
@@ -589,15 +738,17 @@ class _WorkspaceTools:
 
 # Preserve the public definition order. A child constructs only its inherited subset.
 _BUILTIN_FACTORIES: Mapping[str, Callable[[_WorkspaceTools], Tool]] = {
-    "read": lambda scope: create_read_tool(scope.root, external_read_dirs=scope.external_read_dirs),
-    "write": lambda scope: create_write_tool(scope.root, allow_external=scope.desktop_approval),
-    "bash": lambda scope: create_bash_tool(scope.root, sessions=scope.sessions, isolated=scope.isolated_commands),
+    "read": lambda scope: create_read_tool(scope.root, external_read_dirs=scope.access.external_read_dirs),
+    "write": lambda scope: create_write_tool(scope.root, allow_external=scope.access.desktop_approval),
+    "bash": lambda scope: create_bash_tool(
+        scope.root, sessions=scope.sessions, isolated=scope.options.enable_delivery,
+    ),
     "manage_command": lambda scope: create_manage_command_tool(scope.sessions),
-    "list_files": lambda scope: create_list_files_tool(scope.root, external_read_dirs=scope.external_read_dirs),
+    "list_files": lambda scope: create_list_files_tool(scope.root, external_read_dirs=scope.access.external_read_dirs),
     "search_text": lambda scope: create_search_text_tool(scope.root),
     "inspect_data_file": lambda scope: create_inspect_data_file_tool(
         scope.root,
-        external_read_dirs=scope.external_read_dirs,
+        external_read_dirs=scope.access.external_read_dirs,
     ),
     "apply_patch": lambda scope: create_apply_patch_tool(scope.root),
     "update_plan": lambda scope: create_update_plan_tool(),
@@ -1074,9 +1225,10 @@ def open_session_controls(
             )
 
         return Session(
-            store, EventBus(), root, None, {},
+            store, EventBus(), root, SessionModel(), {},
             PermissionContext(workspace=str(root), policy=declared, mode=mode or declared.approval, sandbox=sandbox),
-            thread_id, control_policy=lambda location: resolve_declared_policy(location, policy),
+            thread_id, options=SessionOptions(),
+            control_policy=lambda location: resolve_declared_policy(location, policy),
             checkpoints=checkpoints,
             operator_tools={} if delivery is None else _operator_tools(
                 root, store, thread_id, checkpoints, delivery, artifacts, GitWorktreeProvisioner(child_env),
@@ -1131,7 +1283,7 @@ def _session_origin(
     database: Path, turn_id: str | None, thread_id: str | None, *, read_only: bool = False,
 ) -> tuple[Turn, ExecutionLocation] | None:
     """Read binding and execution identity together. Only child threads inherit a location on a new Turn."""
-    if not database.is_file():
+    if (turn_id is None and thread_id is None) or not database.is_file():
         return None
 
     def read(conn: Connection) -> tuple[Turn, ExecutionLocation] | None:
@@ -1172,14 +1324,6 @@ def resolve_resume_location(
     if origin is None:
         raise ValueError(f"unknown turn_id: {turn_id!r}")
     return origin[1]
-
-
-@dataclass(frozen=True, slots=True)
-class _ChildSpawn:
-    """Assembly input for a child whose allocation has yet to be committed."""
-
-    workspace_mode: WorkspaceMode
-    model_spec: ModelSpec | None = None
 
 
 def _child_writers_inactive(workspace: Path, descriptor: int) -> bool:
@@ -1369,34 +1513,25 @@ async def preview_tools(
         ArtifactStore(root / ".praxis" / "artifacts"),
         load_skill_catalog(root),
         ShadowCheckpoints(root),
-        isolated_commands=settings.enable_delivery,
+        options=settings,
     )
     try:
-        registry, rules = assembly.assemble(
+        base = assembly.base_registry(
             tools=None,
-            parent_tools=None,
             extra_tools=(),
             enable_subagents=True,
-            enable_memory=settings.enable_memory,
             child=False,
             unit_costs=None,
         )
         operators = _offline_delivery_tools(root, enable_delivery=settings.enable_delivery)
-        delivery = _model_delivery_tools(
-            root,
-            operators,
-            enable_delivery=settings.enable_delivery,
-            enable_verification=True,
-        )
+        registry = assembly.model_registry(base, operators)
         permissions = PermissionContext(
             workspace=str(root),
             policy=declared,
             mode=mode or declared.approval,
-            session_rules=rules,
+            session_rules=base.rules,
         )
-        if settings.enable_program:
-            registry = {**registry, "code_execution": program_tool(tool_revision(registry["inspect_data_file"]))}
-        tools = step_tools(index_tools((*registry.values(), *delivery)), permissions, settings.tool_mode)
+        tools = step_tools(registry, permissions, settings.tool_mode)
         definitions = [tool.definition for tool in tools.candidate_tools]
         encoded = json.dumps(to_openai_tools(definitions), ensure_ascii=False, separators=(",", ":")).encode()
         search = tools.search.page(query, offset=offset, limit=limit) if query is not None and tools.search else None
@@ -1418,347 +1553,266 @@ async def preview_tools(
                 resources.push_async_callback(assembly.browser_owner.aclose)
 
 
-def build_session(
-    workspace: Path,
-    adapter: ModelAdapter | None = None,
-    *,
-    model: str | None = None,
-    config_store: ModelConfigStore | None = None,
-    policy: PermissionPolicy | None = None,
-    mode: PermissionMode | None = None,
-    thread_id: str | None = None,
-    tools: Sequence[Tool] | None = None,
-    max_steps: int | None = None,
-    budget: Limits = UNLIMITED,
-    hooks: HookSetup | None = None,
-    skills_catalog: SkillCatalog | None = None,
-    extra_tools: Sequence[Tool] = (),
-    tool_mode: str = "auto",
-    enable_program: bool = False,
-    integrations: Sequence[AsyncCloser] = (),
-    db_path: Path | None = None,
-    unit_costs: CostMicros | None = None,
-    ceilings: Sequence[PermissionPolicy] = (),
-    run_sweep: bool = True,
-    enable_subagents: bool | None = None,
-    subagent_limits: Mapping[str, int] | None = None,
-    persist_always: bool = True,
-    parent_tools: Mapping[str, Tool] | None = None,
-    enable_memory: bool = False,
-    enable_delivery: bool = False,
-    completion_policy: CompletionPolicy | Mapping[str, object] | None = None,
-    consume_memory: bool = True,
-    resume_turn_id: str | None = None,
-    reasoning_effort: ReasoningEffort | None = None,
-    approval_reviewer: ApprovalReviewer | None = None,
-    approval_review_model: str | None = None,
-    model_api_key: str | None = None,
-    external_read_dirs: tuple[str, ...] = (),
-    desktop_approval: bool = False,
-    _child_spawn: _ChildSpawn | None = None,
-) -> Session:
-    """Open a workspace session or restore a recorded Turn and its execution location.
+@dataclass(frozen=True, slots=True)
+class _SessionPermissions:
+    current: PermissionContext
+    reload: Callable[[], PermissionContext] | None
+    reload_host: Callable[[], PermissionContext]
+    child_mode: WorkspaceMode | None
 
-    An explicit adapter bypasses model lookup. Explicit tools replace defaults,
-    extra tools extend that set, and all names must be unique. Only the session
-    that constructed an adapter owns it. Children share the database and model
-    while workspace-bound tools and permission ceilings belong to the child.
-    """
-    selected_completion = (
-        CompletionPolicy.model_validate(dict(completion_policy))
-        if isinstance(completion_policy, Mapping)
-        else completion_policy
-    )
-    # The SDK spelling and the CLI flag both configure the persisted step budget.
-    if max_steps is not None:
-        if budget.steps is not None and budget.steps != max_steps:
-            raise ValueError("max_steps conflicts with budget.steps")
-        budget = replace(budget, steps=max_steps)
-    options = SessionOptions(budget, enable_memory, enable_delivery, selected_completion, tool_mode, enable_program)
-    enable_delivery = options.enable_delivery
-    if enable_subagents is None:
-        enable_subagents = tools is None and parent_tools is None
-    enable_subagents = enable_subagents or (
-        selected_completion is not None and selected_completion.integrate_write_children
-    )
-    if thread_id is not None:
-        validate_thread_id(thread_id)
-    if reasoning_effort is not None and reasoning_effort not in REASONING_EFFORTS:
-        raise ValueError(f"unknown reasoning effort: {reasoning_effort!r}")
-    if mode is not None and mode not in PERMISSION_MODES:
-        raise ValueError(f"unknown permission mode: {mode!r} (expected {'/'.join(PERMISSION_MODES)})")
-    if approval_reviewer is None:
-        approval_reviewer = configured_approval_reviewer(config_store, model=approval_review_model)
-    root = Path(workspace).resolve()
-    if desktop_approval and mode == "bypass":
-        external_read_dirs = ("/",)
-    child_assembly: ChildAssembly | None = None
-    resume_maintenance = False
-    if resume_turn_id is not None or (thread_id is not None and _child_spawn is None):
-        restored = _session_origin(db_path or root / ".praxis" / "praxis.sqlite", resume_turn_id, thread_id)
-        if restored is not None:
-            resume_turn, location = restored
-            binding = resume_turn.binding
-            root, db_path, thread_id = location.workspace, location.db_path, location.thread_id
-            child_assembly = location.child_assembly
-            alias = binding.get("model_alias")
-            if resume_turn_id is not None and model is None and isinstance(alias, str):
-                model = alias
-            if resume_turn_id is not None:
-                enable_program = binding.get("enable_program") is True
-            tool_mode = str(binding.get("tool_mode", "full"))
-            resume_maintenance = binding.get("memory_maintenance") is True
-            enable_delivery = enable_delivery or binding.get("enable_delivery") is True
-            subagent_limits = worker_limits(subagent_limits, binding)
-            stored_completion = completion_from_binding(binding)
-            enable_subagents = binding.get("enable_subagents", enable_subagents) is True or (
-                stored_completion is not None and stored_completion.integrate_write_children
-            )
-            if consume_memory and child_assembly is None and binding.get("enable_memory") is True:
-                enable_memory = True
-    owns_adapter = adapter is None
-    resolved_spec: ModelSpec | None
-    if adapter is None:
-        adapter, resolved_spec = _adapter_and_spec_from_registry(
-            model,
-            config_store,
-            api_key_override=model_api_key,
-        )
-    else:
-        # A child borrows the parent's client and inherits its context limits.
-        # Only the session that constructed the adapter may close it.
-        resolved_spec = _child_spawn.model_spec if _child_spawn is not None else None
-    compact_limit_tokens = default_compact_limit(resolved_spec) if resolved_spec is not None else None
-    # A derived zero means there is no room for the normal reserve. Trigger
-    # only at hard capacity. An explicit zero still disables automatic work.
-    if resolved_spec and resolved_spec.auto_compact_token_limit is None and compact_limit_tokens == 0:
-        compact_limit_tokens = max(1, resolved_spec.context_window_tokens - resolved_spec.max_output_tokens)
-    spec_unit_costs = resolved_spec.cost if resolved_spec is not None else None
-    effective_unit_costs = unit_costs if unit_costs is not None else spec_unit_costs
-    summary_max_output_tokens = (
-        default_summary_max_output_tokens(resolved_spec) if resolved_spec is not None else SUMMARY_MAX_OUTPUT_TOKENS
-    )
-    summary_prompt_max_chars = (
-        default_summary_prompt_max_chars(resolved_spec, measured=True)
-        if resolved_spec is not None
-        else SUMMARY_PROMPT_MAX_CHARS
-    )
-    child_workspace_mode = _child_spawn.workspace_mode if _child_spawn is not None else None
-    if child_assembly is not None:
-        child_workspace_mode = child_assembly.workspace_mode
-        enable_memory = False
-    if child_workspace_mode is not None:
-        enable_subagents = False
-        enable_delivery = False
-    hook_setup = hooks if hooks is not None else _host_hook_setup(root)
-    resolved_skills = skills_catalog if skills_catalog is not None else load_skill_catalog(root)
-    praxis_dir = root / ".praxis"
-    praxis_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-    store = Store(db_path if db_path is not None else praxis_dir / "praxis.sqlite")
-    try:
-        enable_memory = enable_memory and memory_scope_matches(store, root)
-        owns_memory_driver = enable_memory and consume_memory
-        bus = EventBus()
-        if run_sweep:
-            sweep(store, bus, root)
-        sessions = CommandSessions(
-            root,
-            dispatch_db_path=store.db_path,
-            dispatch_result=read_committed_command_result,
-        )
-        provisioner = GitWorktreeProvisioner(child_env)
-        checkpoints = ShadowCheckpoints(root)
-        _recover_workspaces(root, store, provisioner, run_sweep=run_sweep)
 
-        artifact_store = ArtifactStore(praxis_dir / "artifacts")
-        assembly = _WorkspaceTools(
-            root,
-            sessions,
-            artifact_store,
-            resolved_skills,
-            checkpoints,
-            external_read_dirs=external_read_dirs,
-            desktop_approval=desktop_approval,
-            isolated_commands=enable_delivery,
-        )
-        if tools is None and child_assembly is not None and resume_maintenance:
-            tools = ()
-        tool_map, session_rules = assembly.assemble(
-            tools=tools,
-            parent_tools=parent_tools,
-            extra_tools=extra_tools,
-            enable_subagents=enable_subagents,
-            enable_memory=enable_memory,
-            child=child_workspace_mode is not None,
-            unit_costs=effective_unit_costs,
-        )
-        effective_budget = assembly.effective_budget(budget, tool_map)
-        effective_artifacts = artifact_store if "read_artifact" in tool_map else None
+@dataclass(slots=True)
+class _SessionWorkspace:
+    """Live workspace resources. Until a Session takes them, assembly owns the store."""
+
+    store: Store
+    bus: EventBus
+    provisioner: GitWorktreeProvisioner
+    tools: _WorkspaceTools
+    hooks: HookSetup
+    memory: MemoryDriver | None
+
+    def permissions(
+        self,
+        policy: PermissionPolicy | None,
+        mode: PermissionMode | None,
+        registry: _RegisteredTools,
+        *,
+        child_mode: WorkspaceMode | None = None,
+        inherited: tuple[PermissionPolicy, ...] = (),
+    ) -> _SessionPermissions:
+        root = self.tools.root
         sandbox = probe_backend()
-        effective_persist_always = (
-            persist_always if child_workspace_mode is None else child_workspace_mode != "read_only"
-        )
 
-        def session_permissions(declared: PermissionPolicy, *, host: bool = False) -> PermissionContext:
-            current_ceilings = tuple(ceilings)
-            if host and policy is not None:
-                current_ceilings = (*current_ceilings, policy)
-            if child_workspace_mode is not None:
-                current_ceilings = _child_ceilings(
+        def load(*, host: bool = False) -> PermissionContext:
+            # A host must re-read workspace policy even when the caller supplied a ceiling.
+            declared = resolve_declared_policy(root, None if host else policy)
+            ceilings = (*inherited, policy) if host and policy is not None else inherited
+            if child_mode is not None:
+                ceilings = _child_ceilings(
                     parent_policy=declared,
-                    parent_ceilings=current_ceilings,
-                    tool_subset=tuple(tool_map.values()),
-                    workspace_mode=child_workspace_mode,
+                    parent_ceilings=ceilings,
+                    tool_subset=tuple(registry.tools.values()),
+                    workspace_mode=child_mode,
                 )
             return PermissionContext(
                 workspace=str(root),
                 policy=declared,
                 mode=mode if mode is not None else declared.approval,
                 sandbox=sandbox,
-                ceilings=current_ceilings,
-                session_rules=session_rules,
-                external_read_dirs=external_read_dirs,
-                desktop_approval=desktop_approval,
+                ceilings=ceilings,
+                session_rules=registry.rules,
+                external_read_dirs=self.tools.access.external_read_dirs,
+                desktop_approval=self.tools.access.desktop_approval,
             )
 
-        permissions = session_permissions(resolve_declared_policy(root, policy))
+        return _SessionPermissions(load(), load if policy is None else None, lambda: load(host=True), child_mode)
 
-        def reload_permissions(*, host: bool = False) -> PermissionContext:
-            return session_permissions(resolve_declared_policy(root, None), host=host)
-
-        resolved_thread = thread_id if thread_id is not None else store.create_thread()
-        store.ensure_thread(resolved_thread)
-        # Stop child drivers before closing shared capabilities and the owned model adapter.
-        effective_integrations: tuple[AsyncCloser, ...] = (
-            ((assembly,) if (enable_subagents or owns_memory_driver) else ())
-            + tuple(integrations)
-            + ((assembly.browser_owner,) if assembly.browser_owner is not None else ())
-            + ((assembly.web_client,) if assembly.web_client is not None else ())
-            + ((adapter,) if owns_adapter and isinstance(adapter, (OpenAICompatAdapter, OllamaAdapter)) else ())
+    def start(
+        self,
+        thread_id: str | None,
+        client: SessionModel,
+        base: _RegisteredTools,
+        permissions: _SessionPermissions,
+        *,
+        reviewer: ApprovalReviewer | None,
+        subagent_limits: Mapping[str, int] | None = None,
+    ) -> Session:
+        store, assembly = self.store, self.tools
+        root = assembly.root
+        thread = thread_id if thread_id is not None else store.create_thread()
+        store.ensure_thread(thread)
+        options = assembly.options
+        options = replace(options, budget=assembly.effective_budget(options.budget, base.tools))
+        artifacts = assembly.artifacts if "read_artifact" in base.tools else None
+        delivery = DeliveryJournal(store, thread, root, GitDelivery(root))
+        operators = _operator_tools(
+            root, store, thread, assembly.checkpoints, delivery, assembly.artifacts, self.provisioner,
         )
-        memory_driver = (
-            MemoryDriver(store=store, manager_provider=lambda: assembly.manager) if owns_memory_driver else None
+        registry = assembly.model_registry(base, operators)
+        if options.enable_delivery and base.builtins:
+            assembly.bind_delivery_commands(registry, store, thread, self.provisioner)
+
+        needs_manager = base.worker_state is not None or self.memory is not None
+        # Child drivers must stop before any borrowed integrations or provider are released.
+        owners = (
+            assembly if needs_manager else None,
+            assembly.mcp, assembly.browser_owner, assembly.web_client, client.owner,
         )
-
-        def child_session_factory(
-            *,
-            workspace: Path,
-            thread_id: str,
-            limits: Limits,
-            tool_subset: Sequence[Tool],
-            workspace_mode: WorkspaceMode,
-        ) -> Session:
-            return build_child_session(
-                parent=assembly.session,
-                workspace=workspace,
-                thread_id=thread_id,
-                limits=limits,
-                tool_subset=tool_subset,
-                workspace_mode=workspace_mode,
-                model_spec=resolved_spec,
-            )
-
-        delivery = DeliveryJournal(store, resolved_thread, root, GitDelivery(root))
-
-        operator_tools = _operator_tools(
-            root,
-            store,
-            resolved_thread,
-            checkpoints,
-            delivery,
-            artifact_store,
-            provisioner,
-        )
-        delivery_tools = _model_delivery_tools(
-            root,
-            operator_tools,
-            enable_delivery=enable_delivery,
-            enable_verification=enable_subagents and tools is None,
-        )
-        if delivery_tools:
-            tool_map = index_tools((*tool_map.values(), *delivery_tools))
-        if enable_delivery and tools is None and parent_tools is None:
-            bundles = BundleJournal(store, resolved_thread, root, artifact_store)
-            for name in ("bash", "manage_command"):
-                tool_map[name] = _command_bundle_tool(
-                    tool_map[name],
-                    root,
-                    checkpoints,
-                    provisioner,
-                    sessions,
-                    bundles,
-                    launch=name == "bash",
-                )
-
-        if enable_program:
-            if tools is not None or parent_tools is not None or child_assembly or resume_maintenance:
-                raise ValueError("program execution requires a host built-in registry")
-            program = program_tool(tool_revision(tool_map["inspect_data_file"]))
-            tool_map = index_tools((*tool_map.values(), program))
         session = Session(
-            store,
-            bus,
-            root,
-            adapter,
-            tool_map,
-            permissions,
-            resolved_thread,
-            reasoning_effort=reasoning_effort,
-            model_alias=resolved_spec.model_id if resolved_spec is not None else None,
-            approval_reviewer=approval_reviewer,
+            store, self.bus, root, client, registry, permissions.current, thread,
+            options=options,
+            approval_reviewer=reviewer,
             compile_sandbox=compile_sandbox,
             finalize_sandbox=finalize_sandbox,
-            retry_stream=make_retry_stream(policy=RetryPolicy(), clock=time.time, sleep=asyncio.sleep),
-            artifacts=effective_artifacts,
-            input_artifacts=artifact_store,
-            compact_limit_tokens=compact_limit_tokens,
-            measure_tokens=_measure_request_tokens,
-            context_window_tokens=resolved_spec.context_window_tokens if resolved_spec is not None else None,
-            measure_budget_input=_measure_budget_input,
-            classify_model_failure=classify_failure,
-            summary_max_output_tokens=summary_max_output_tokens,
-            summary_prompt_max_chars=summary_prompt_max_chars,
-            command_sessions=sessions,
-            hooks=hook_setup,
-            skills_catalog=resolved_skills,
-            integrations=effective_integrations,
+            artifacts=artifacts,
+            input_artifacts=assembly.artifacts,
+            command_sessions=assembly.sessions,
+            hooks=self.hooks,
+            skills_catalog=assembly.skills,
+            integrations=tuple(owner for owner in owners if owner is not None),
             browser_tools_factory=assembly.refresh_browser if assembly.browser_group else None,
             browser_tools=assembly.browser_group,
             browser_integration=assembly.browser_owner,
-            budget=effective_budget,
-            unit_costs=effective_unit_costs,
-            child_session_factory=child_session_factory,
+            child_session_factory=assembly.spawn_child,
             subagent_limits=subagent_limits,
-            worker_state=((lambda conn, turn: assembly.manager.worker_state(conn, turn)) if enable_subagents else None),
-            persist_always=effective_persist_always,
-            child_workspace_mode=child_workspace_mode,
-            memory=memory_driver,
-            enable_memory=enable_memory,
-            reload_permissions=reload_permissions if policy is None else None,
-            reload_host_permissions=lambda: reload_permissions(host=True),
-            reconcile_workspace_writers=lambda fd: _sweep_workspace_writers(sessions, fd),
-            checkpoints=checkpoints,
-            operator_tools=operator_tools,
-            enable_delivery=enable_delivery,
-            tool_mode=tool_mode,
-            completion_policy=selected_completion,
-            completion_evaluator=_completion_evaluator(root, store, resolved_thread, checkpoints, delivery),
+            worker_state=base.worker_state,
+            persist_always=assembly.access.persist_grants and permissions.child_mode != "read_only",
+            child_workspace_mode=permissions.child_mode,
+            memory=self.memory,
+            reload_permissions=permissions.reload,
+            reload_host_permissions=permissions.reload_host,
+            reconcile_workspace_writers=lambda fd: _sweep_workspace_writers(assembly.sessions, fd),
+            checkpoints=assembly.checkpoints,
+            operator_tools=operators,
+            completion_evaluator=_completion_evaluator(root, store, thread, assembly.checkpoints, delivery),
         )
         assembly.session = session
-        if enable_subagents or owns_memory_driver:
+        if needs_manager:
             assembly.manager = SubagentManager(
                 parent=session,
                 store=store,
-                provisioner=provisioner,
+                provisioner=self.provisioner,
                 limits_cfg=subagent_limits if subagent_limits is not None else {},
-                output_reserve=resolved_spec.max_output_tokens if resolved_spec is not None else None,
+                output_reserve=client.max_output_tokens,
                 reconcile_workspace_writers=_child_writers_inactive,
-                save_bundle=effective_artifacts.put if effective_artifacts is not None else None,
+                save_bundle=artifacts.put if artifacts is not None else None,
             )
         return session
+
+
+@contextlib.contextmanager
+def _open_workspace(
+    root: Path,
+    db_path: Path | None,
+    options: SessionOptions,
+    *,
+    role: Literal["standalone", "host", "job", "child"],
+    hooks: HookSetup | None = None,
+    skills: SkillCatalog | None = None,
+    access: WorkspaceAccess = _WORKSPACE_ONLY,
+) -> Iterator[_SessionWorkspace]:
+    # Reject invalid host configuration before recovery can alter durable state.
+    hook_setup = hooks if hooks is not None else _host_hook_setup(root)
+    catalog = skills if skills is not None else load_skill_catalog(root)
+    praxis_dir = root / ".praxis"
+    praxis_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    store = Store(db_path if db_path is not None else praxis_dir / "praxis.sqlite")
+    try:
+        if options.enable_memory and not memory_scope_matches(store, root):
+            options = replace(options, enable_memory=False)
+        bus = EventBus()
+        if role == "standalone":
+            sweep(store, bus, root)
+        provisioner = GitWorktreeProvisioner(child_env)
+        _recover_workspaces(root, store, provisioner, run_sweep=role == "standalone")
+        sessions = CommandSessions(
+            root, dispatch_db_path=store.db_path, dispatch_result=read_committed_command_result,
+        )
+        assembly = _WorkspaceTools(
+            root, sessions, ArtifactStore(praxis_dir / "artifacts"), catalog,
+            ShadowCheckpoints(root), options=options,
+            access=access,
+        )
+        memory = None
+        if options.enable_memory and role in ("standalone", "host"):
+            memory = MemoryDriver(store=store, manager_provider=lambda: assembly.manager)
+        yield _SessionWorkspace(store, bus, provisioner, assembly, hook_setup, memory)
     except BaseException:
         store.close()
         raise
+
+
+def build_session(
+    workspace: Path,
+    model: str | ModelAdapter | SessionModel | None = None,
+    *,
+    thread_id: str | None = None,
+    db_path: Path | None = None,
+    resume_turn_id: str | None = None,
+    options: SessionOptions | None = None,
+    default_model: str | None = None,
+    policy: PermissionPolicy | None = None,
+    mode: PermissionMode | None = None,
+    approval_reviewer: ApprovalReviewer | Literal["configured"] | None = "configured",
+    tools: Sequence[Tool] | None = None,
+    extra_tools: Sequence[Tool] = (),
+    mcp: McpBundle | None = None,
+    enable_subagents: bool | None = None,
+    subagent_limits: Mapping[str, int] | None = None,
+    hooks: HookSetup | None = None,
+    skills_catalog: SkillCatalog | None = None,
+    access: WorkspaceAccess = _WORKSPACE_ONLY,
+    role: Literal["standalone", "host", "job"] = "standalone",
+) -> Session:
+    """Build a foreground session, a host's memory session or one of its jobs.
+
+    An alias opens a provider owned by the session. An injected adapter is
+    borrowed. A pre-bound model carries its own limits and ownership.
+    SessionOptions supplies the budget and execution settings. Explicit tools
+    replace the defaults. Extra tools are borrowed, an MCP bundle is owned.
+
+    Standalone sessions own recovery. The host has already recovered the database
+    and runs the only memory consumer. A job may read memory without driving it.
+    Only persisted execution facts can turn a reopened thread into a child.
+    """
+    if options is None:
+        options = SessionOptions()
+    elif not isinstance(options, SessionOptions):
+        raise TypeError("options must be SessionOptions")
+    if role not in ("standalone", "host", "job"):
+        raise ValueError(f"unknown session role: {role!r}")
+    if thread_id is not None:
+        validate_thread_id(thread_id)
+    if mode is not None and mode not in PERMISSION_MODES:
+        raise ValueError(f"unknown permission mode: {mode!r} (expected {'/'.join(PERMISSION_MODES)})")
+    root = Path(workspace).resolve()
+    database = db_path or root / ".praxis" / "praxis.sqlite"
+    child_mode = None
+    model_binding = None
+    maintenance = False
+    origin = _session_origin(database, resume_turn_id, thread_id)
+    if origin is not None:
+        turn, location = origin
+        root, database, thread_id = location.workspace, location.db_path, location.thread_id
+        child_mode = location.child_assembly.workspace_mode if location.child_assembly else None
+        recorded = TurnBinding.from_mapping(turn.binding)
+        if resume_turn_id is not None and "operator_tool" not in turn.binding:
+            model_binding = recorded
+            options = recorded.restore_options(options, memory_available=role != "job" or options.enable_memory)
+        else:
+            options = replace(options, tool_mode=recorded.tool_mode or "full")
+        maintenance = turn.binding.get("memory_maintenance") is True
+        subagent_limits = worker_limits(subagent_limits, turn.binding)
+        if recorded.enable_subagents is not None:
+            enable_subagents = recorded.enable_subagents
+
+    if options.enable_program and (tools is not None or child_mode is not None or maintenance):
+        raise ValueError("program execution requires a host built-in registry")
+    if child_mode is not None:
+        enable_subagents = False
+        options = replace(options, enable_memory=False, enable_delivery=False, completion_policy=None)
+        if maintenance and tools is None:
+            tools = ()
+    elif options.completion_policy and options.completion_policy.integrate_write_children:
+        enable_subagents = True
+    elif enable_subagents is None:
+        enable_subagents = tools is None
+
+    client = _resolve_session_model(model, default_model, model_binding)
+    reviewer = configured_approval_reviewer() if approval_reviewer == "configured" else approval_reviewer
+    with _open_workspace(
+        root, database, options, role=role, hooks=hooks, skills=skills_catalog, access=access,
+    ) as runtime:
+        base = runtime.tools.base_registry(
+            tools=tools, extra_tools=extra_tools, enable_subagents=enable_subagents,
+            child=child_mode is not None, unit_costs=client.unit_costs, mcp=mcp,
+        )
+        permissions = runtime.permissions(policy, mode, base, child_mode=child_mode)
+        return runtime.start(
+            thread_id, client, base, permissions, reviewer=reviewer,
+            subagent_limits=subagent_limits,
+        )
 
 
 _READ_ONLY_DENIED_EFFECTS: frozenset[ToolEffect] = frozenset({ToolEffect.WRITE_WORKSPACE, ToolEffect.DESTRUCTIVE})
@@ -1804,25 +1858,22 @@ def build_child_session(
     limits: Limits,
     tool_subset: Sequence[Tool],
     workspace_mode: WorkspaceMode = "read_only",
-    model_spec: ModelSpec | None = None,
 ) -> Session:
     """Rebind workspace tools and share the parent model and store.
 
     A read-only child shares the parent workspace, so its persistent grants
     stay in memory. A write child has its own isolated worktree.
     """
-    return build_session(
-        workspace,
-        parent.adapter,
-        tool_mode=parent.tool_mode,
-        thread_id=thread_id,
-        parent_tools=index_tools(tool_subset),
-        policy=parent.permissions.policy,
-        mode=parent.permissions.mode,
-        budget=limits,
-        unit_costs=parent.unit_costs,
-        ceilings=parent.permissions.ceilings,
-        db_path=parent.store.db_path,
-        run_sweep=False,
-        _child_spawn=_ChildSpawn(workspace_mode, model_spec),
-    )
+    validate_thread_id(thread_id)
+    options = SessionOptions(tool_mode=parent.tool_mode, budget=limits)
+    client = borrow_session_model(parent)
+    inherited = parent.permissions
+    with _open_workspace(workspace.resolve(), parent.store.db_path, options, role="child") as runtime:
+        registry = runtime.tools.child_tools(tool_subset)
+        permissions = runtime.permissions(
+            inherited.policy, inherited.mode, registry,
+            child_mode=workspace_mode, inherited=inherited.ceilings,
+        )
+        return runtime.start(
+            thread_id, client, registry, permissions, reviewer=configured_approval_reviewer(),
+        )

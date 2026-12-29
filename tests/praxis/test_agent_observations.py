@@ -8,7 +8,7 @@ import pytest
 from praxis.adapters.models.base import to_openai_messages
 from praxis.adapters.models.ollama import to_ollama_messages
 from praxis.core.context import elide_old_tool_outputs, to_messages
-from praxis.interfaces.sdk import ScriptedAdapter, open_session
+from praxis.interfaces.sdk import ScriptedAdapter, WorkspaceAccess, open_session
 from praxis.protocol.messages import ToolCall
 from praxis.protocol.models import ModelResponse, Usage
 from praxis.protocol.sandbox import ToolExecContext
@@ -110,8 +110,9 @@ def test_read_scope_uses_session_grants_and_published_tools(tmp_path, selected):
     other.mkdir()
     roots = (str(other),) if selected else ()
     adapter = ScriptedAdapter([ModelResponse("done", (), Usage(1, 1), "stop")])
-    session = open_session(project, adapter, tools=(create_read_tool(project, external_read_dirs=roots),),
-                           external_read_dirs=roots)
+    session = open_session(
+        project, adapter, tools=(create_read_tool(project, external_read_dirs=roots),), access=WorkspaceAccess(roots),
+    )
     try:
         asyncio.run(session.submit("inspect"))
         system = adapter.last_request.messages[0].content

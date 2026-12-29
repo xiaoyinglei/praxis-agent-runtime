@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import shlex
 import sys
 import threading
 import time
@@ -23,7 +24,7 @@ import click
 import typer
 from typer.core import TyperGroup
 
-from praxis.interfaces.chat import Chat, ExitChat, parse_resolutions
+from praxis.interfaces.chat import Chat, ExitChat, parse_resolutions, resolution_instructions
 from praxis.interfaces.cli.agent_cli import app as agent_app
 from praxis.interfaces.cli.channels_cli import app as channels_app
 from praxis.interfaces.cli.delivery_cli import checkpoint_app, delivery_app, echo_verification
@@ -49,16 +50,17 @@ from praxis.interfaces.sdk import (
     PermissionMode,
     PermissionNotice,
     PermissionPolicy,
+    ResumeAction,
     ResumeNotConfirmed,
     ScriptedAdapter,
     Session,
     SessionOptions,
     TurnResult,
     TurnStatus,
+    build_session,
     load_scripted_responses,
     open_connected_session,
     open_reader,
-    open_session,
     open_session_controls,
     preview_tools,
     resolve_resume_location,
@@ -89,7 +91,7 @@ _CONFIRM_OPT = typer.Option(False, "--confirm", help="Resume an interrupted turn
 _ALLOW_OPT = typer.Option([], "--allow", help="Approve this pending approval call id (repeatable).")
 _DENY_OPT = typer.Option([], "--deny", help="Deny this pending approval call id (repeatable).")
 _RESOLVE_OPT = typer.Option([], "--resolve", help="Use ID=ACTION shown by status TURN_ID.")
-_RECONCILE_OPT = typer.Option([], "--reconcile", help="Reconcile outcome-unknown call: CALL_ID=ok|failed.")
+_RECONCILE_OPT = typer.Option([], "--reconcile", help="Legacy unambiguous calls only. Prefer --resolve ID=ACTION.")
 _AFTER_SEQ_OPT = typer.Option(0, "--after-seq", help="Only render items with seq greater than this.")
 _TURN_ARG = typer.Argument(None, help="Turn id (omit: list the thread's turns).")
 # Task 8 策略入口(R6-6):--policy 覆盖 .praxis/permissions.json 声明;
@@ -384,16 +386,28 @@ def _echo_notices(notices: tuple[PermissionNotice, ...]) -> None:
         typer.echo(f"notice: {notice.text}")
 
 
-def _echo_budget_hint(result: TurnResult) -> None:
-    """budget_exhausted 暂停的一行文案(T3/R-T3-6):按耗尽维点名对应出路旗标。
-
-    现场结果和重开后的 status 都按耗尽维度展示对应旗标。旧记录缺少维度时列全五项。
-    其余暂停原因(approval_required/outcome_unknown)沿用既有渲染,零变化。
-    """
-    if result.reason == "budget_contention":
-        typer.echo(f"  Shared budget changed. Retry with agent resume {result.turn_id}.")
+def _echo_resume_hint(result: TurnResult, *, err: bool = False) -> None:
+    """Use the same actionable pause details for execution and status."""
+    actions = result.resume_actions
+    if ResumeAction.CONFIRM in actions:
+        typer.echo(f"  resume: agent resume {result.turn_id} --confirm", err=err)
         return
-    if result.reason != "budget_exhausted":
+    if ResumeAction.APPROVE in actions:
+        for request in result.pending_approvals:
+            call_id = shlex.quote(request.call_id)
+            typer.echo(f"  resume: agent resume {result.turn_id} --allow {call_id}  (or --deny)")
+        return
+    for line in resolution_instructions(result, command="agent resume"):
+        typer.echo(f"  {line}")
+    if ResumeAction.RETRY in actions:
+        hints = {
+            "pricing_unavailable": "Configure model pricing before retrying.",
+            "budget_contention": "Shared budget changed.",
+        }
+        hint = hints.get(result.reason or "", "Recheck completion after resolving the outstanding requirements.")
+        typer.echo(f"  {hint} Retry with agent resume {result.turn_id}.")
+        return
+    if ResumeAction.EXTEND_BUDGET not in actions:
         return
     flag = _BUDGET_EXTEND_FLAGS.get(result.budget_dimension or "")
     if flag is not None:
@@ -404,18 +418,6 @@ def _echo_budget_hint(result: TurnResult) -> None:
             "--extend-tokens N / --extend-cost-micros N / --extend-steps N / "
             "--extend-web-requests N / --extend-browser-requests N"
         )
-
-
-def _echo_resolutions(result: TurnResult) -> None:
-    typer.echo(f"  outcome unknown calls: {', '.join(result.unknown_calls)}")
-    if not result.pending_resolutions:
-        typer.echo("  resume with --reconcile CALL_ID=ok|failed (side effects are never auto-replayed)")
-    for item in result.pending_resolutions:
-        typer.echo(f"  {item.tool_name} {item.call_id} window={item.window_seq} {item.state} {item.path or ''}")
-        if not item.actions:
-            typer.echo("    inspect the original workspace, no safe automatic action")
-        for action in item.actions:
-            typer.echo(f"    --resolve {item.resolution_id}={action}")
 
 
 def _echo_children(result: TurnResult) -> None:
@@ -456,7 +458,7 @@ def _report_turn(result: TurnResult) -> int:
         return EXIT_FAILED
     if status is TurnStatus.INTERRUPTED:
         typer.echo(f"turn {result.turn_id} interrupted ({result.reason or 'executor stopped'})", err=True)
-        typer.echo(f"  resume: agent resume {result.turn_id} --confirm", err=True)
+        _echo_resume_hint(result, err=True)
         return EXIT_PAUSED
     if status is TurnStatus.PAUSED:
         typer.echo(f"turn {result.turn_id} paused ({result.reason or 'needs input'})")
@@ -466,11 +468,7 @@ def _report_turn(result: TurnResult) -> int:
                 f"  approval request: call {approval.call_id} tool={approval.tool_name} "
                 f"request_seq={approval.request_seq} digest={approval.args_digest[:12]} effects={effects}"
             )
-            typer.echo(f"  resume: agent resume {result.turn_id} --allow {approval.call_id}  (or --deny)")
-        if result.unknown_calls:
-            _echo_resolutions(result)
-
-        _echo_budget_hint(result)
+        _echo_resume_hint(result)
         return EXIT_PAUSED
     typer.echo(f"unexpected turn status: {status.value}", err=True)
     return EXIT_FAILED
@@ -738,18 +736,14 @@ def resume(
     db_path: Path | None = _DB_PATH_OPT,
     background: bool = _BACKGROUND_OPT,
 ) -> None:
-    """续跑 paused/interrupted turn:--confirm 人工确认,--allow/--deny 审批,--reconcile 对账。
+    """继续原 Turn。先用 agent status TURN_ID 核对待处理的动作。
 
-    --extend-tokens/--extend-cost-micros/--extend-steps/--extend-web-requests/
-    --extend-browser-requests 补预算(budget_extension item)后走同一续跑路径:
-    budget_exhausted 的 PAUSED 无需审批即可续跑(T3;耗尽维与出路旗标由文案
-    点名,R-T3-6;web/browser 旗标 T15 补齐)。
+    中断后用 --confirm 确认。审批使用 --allow 或 --deny。
+    对账时使用当前回执对应的 --resolve ID=ACTION，一次只恢复一个原文件。
+    预算耗尽时按提示用 --extend-* 追加相应额度。缺价时先配置原模型的价格，再重试。
 
-    子 turn 直面续跑(R-FINAL-C1):子装配身份(read_only 写否决/always 隔离/
-    worktree 工具根/父库路由)从 turn binding 经 resume_turn_id 自动重建——
-    read_only 子批准后续跑写仍被拒。write 子从自身工作区 resume 须 --db-path
-    指向父库(同库纪律);从父工作区 resume 则缺省推导即可。--enable-memory
-    与 run 同口径(root turn 的启用态亦从 binding 持久重建,R-FINAL-I2)。
+    恢复会按记录装配模型、工具模式和工作区，并重新检查当前权限。
+    从子工作树恢复时，用 --db-path 指向父库。从父工作区恢复可自动定位子工作树。
     """
     if last == (turn_id is not None):
         raise typer.BadParameter("choose a Turn ID or --last")
@@ -881,7 +875,6 @@ def _parse_verdict(answer: str, choices: Mapping[str, str]) -> str | None:
 
 
 _VERDICTS_YES_NO: Mapping[str, str] = {"y": "allow", "yes": "allow", "n": "deny", "no": "deny"}
-_VERDICTS_OUTCOME: Mapping[str, str] = {"ok": "ok", "failed": "failed"}
 
 
 def _resolve_future(future: asyncio.Future[str | None], value: str | None) -> None:
@@ -958,31 +951,18 @@ async def _chat_result_async(session: Session, result: TurnResult, chat: Chat | 
             new_result = await conversation.respond_to_approval(
                 turn_id, summary.request_seq, cast("Literal['allow', 'deny']", verdict),
             )
-        elif result.pending_resolutions:
-            choices = {}
-            for item in result.pending_resolutions:
-                if not item.actions:
-                    _echo_resolutions(result)
-                    return
-                choice = await _ask_verdict_async(
-                    f"{item.tool_name} {item.call_id} window={item.window_seq} {item.path or ''} "
-                    f"[{'/'.join(item.actions)}] ", {action: action for action in item.actions},
-                )
-                if choice is None:
-                    return
-                choices[item.resolution_id] = choice
-            new_result = await conversation.perform(partial(conversation.resume, turn_id, resolutions=choices))
-        elif result.unknown_calls:
-            reconcile: dict[str, Literal["ok", "failed"]] = {}
-            for call_id in result.unknown_calls:
-                outcome = await _ask_verdict_async(
-                    f"call {call_id} side effect already happened? [ok/failed] ", _VERDICTS_OUTCOME,
-                )
-                if outcome is None:
-                    typer.echo("cancelled")
-                    return
-                reconcile[call_id] = cast("Literal['ok', 'failed']", outcome)
-            new_result = await conversation.perform(partial(conversation.resume, turn_id, reconcile=reconcile))
+        elif ResumeAction.RECONCILE in result.resume_actions:
+            # Resolving one receipt may invalidate every other token at this pause.
+            item = next(item for item in result.pending_resolutions if item.actions)
+            choice = await _ask_verdict_async(
+                f"{item.tool_name} {item.call_id} window={item.window_seq} {item.path or ''} "
+                f"[{'/'.join(item.actions)}] ", {action: action for action in item.actions},
+            )
+            if choice is None:
+                return
+            new_result = await conversation.perform(
+                partial(conversation.resume, turn_id, resolutions={item.resolution_id: choice})
+            )
         else:
             return
         if not isinstance(new_result, TurnResult):
@@ -995,13 +975,14 @@ async def _chat_result_async(session: Session, result: TurnResult, chat: Chat | 
 async def _serve_chat(
     session: Session, *, background: bool = False, db_path: Path | None = None,
     policy: PermissionPolicy | None = None, mcp_bundle: McpBundle | None = None,
-    model: str | None = None, ui: str = "classic",
+    ui: str = "classic",
 ) -> None:
     def open_resume(turn_id: str) -> Session:
         adapter = session.adapter
         bundle = conversation.capabilities.bundle
-        return open_session(
-            session.workspace, adapter if isinstance(adapter, ScriptedAdapter) else None, model=model,
+        return build_session(
+            session.workspace, adapter if isinstance(adapter, ScriptedAdapter) else None,
+            default_model=session.model_alias,
             policy=policy, mode=session.permissions.mode, thread_id=session.thread_id,
             extra_tools=bundle.tools if bundle is not None else (), db_path=db_path, resume_turn_id=turn_id,
         )
@@ -1062,7 +1043,7 @@ async def _chat_foreground_command(
         ),
     )
     await _close_after(session, _serve_chat(
-        session, db_path=db_path, policy=explicit, mcp_bundle=bundle, model=model, ui=ui,
+        session, db_path=db_path, policy=explicit, mcp_bundle=bundle, ui=ui,
     ))
     return EXIT_COMPLETED
 
@@ -1195,11 +1176,8 @@ def status(
                 f"  pending approval: call {approval.call_id} tool={approval.tool_name} "
                 f"request_seq={approval.request_seq}"
             )
-        if result.unknown_calls:
-            _echo_resolutions(result)
         _echo_notices(result.notices)
-        if turn.status == TurnStatus.PAUSED:
-            _echo_budget_hint(result)
+        _echo_resume_hint(result)
     finally:
         session.close()
 

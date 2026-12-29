@@ -1354,7 +1354,6 @@ def _sandbox_ctx(store: Store, workspace: Path, sessions: CommandSessions) -> Ex
         ),
         turn_id=turn.turn_id,
         thread_id="thread-1",
-        policy_revision=policy.revision,
         compile_sandbox=compile_sandbox,
         finalize_sandbox=finalize_sandbox,
     )

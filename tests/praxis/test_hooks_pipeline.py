@@ -145,7 +145,6 @@ def _ctx(
         ),
         turn_id=turn_id,
         thread_id="thread-1",
-        policy_revision=effective.revision,
         hooks=hooks,
     )
 

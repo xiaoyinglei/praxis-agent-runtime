@@ -110,15 +110,20 @@ agent chat --thread parser
 
 将 `TURN_ID` 替换为 `run` 或 `status` 显示的实际 ID。每条新请求创建 Turn。使用同一 `--thread` 可以接着聊，使用 `resume` 则继续原 Turn。自定义数据库时，在执行、查看和恢复命令中使用相同的 `--db-path`。
 
+恢复时会优先使用原 Turn 记录的模型别名，并核对实际模型名、服务商和服务地址。修改默认模型不会改变已绑定的 Turn。若原别名已指向另一模型或服务，请先还原配置。旧记录只能核对当时保存的字段。
+
 | 观察到的状态 | 操作 |
 | --- | --- |
 | `paused`，等待审批 | 查看目标和工具，选择 `agent resume TURN_ID --allow CALL_ID` 或 `agent resume TURN_ID --deny CALL_ID` |
 | `paused`，结果未知 | 用 `agent status TURN_ID` 查看每项的工具、窗口、路径和可用动作，再按具体票据对账 |
 | `paused`，预算耗尽 | 按状态显示的维度增加预算，例如 `agent resume TURN_ID --extend-steps 5` |
+| `paused`，`pricing_unavailable` | 为原模型补全价格后执行 `agent resume TURN_ID`。仍缺价时会继续暂停，原有金额上限不变 |
 | `interrupted` | 排除进程、模型或网络故障后，执行 `agent resume TURN_ID --confirm` |
 | `completed`、`cancelled`、`failed` | 回看本轮原因、事件和验证记录，按需在原 Thread 中提交新任务 |
 
 默认不限制工具轮数。需要控制步数时用 `--max-steps` 或 SDK 的 `Limits(steps=...)` 设置同一份预算。额度用尽后可用 `agent resume TURN_ID --extend-steps 10` 追加 10 轮。重开后按原记录继续计数。长任务建议单独设置 `--max-tokens`。一次请求在派发前会预留输入和最大输出额度，因此可能在实际用量达到上限前暂停。
+
+工具名不存在时，该调用没有执行，无需对账。对于执行结果未知的调用，只使用当前票据列出的动作。没有可选动作时，请先检查原工作区和执行记录。
 
 若你确认要保留当前文件，且状态列出了 `keep_current`，执行 `agent resume TURN_ID --resolve ID=keep_current`。把 `ID` 替换成对应操作的完整编号。它会关闭旧写入并要求后续覆盖前重新读取。若程序在替换文件过程中退出、目标缺失且备份和临时文件均可核验，状态会列出 `restore_original`，用于单独恢复原文件。
 

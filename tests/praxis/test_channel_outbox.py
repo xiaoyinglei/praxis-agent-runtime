@@ -34,6 +34,7 @@ from praxis.interfaces.sdk import (
     ToolCall,
     ToolRule,
     Usage,
+    WorkspaceAccess,
     open_channels,
     open_session,
 )
@@ -82,7 +83,8 @@ def _commit_turn(workspace: Path, *, notice: bool = False) -> list[Any]:
 
     async def run() -> list[Any]:
         session = open_session(
-            workspace, ScriptedAdapter(frames), thread_id=_THREAD, policy=policy, persist_always=not notice,
+            workspace, ScriptedAdapter(frames), thread_id=_THREAD, policy=policy,
+            access=WorkspaceAccess(persist_grants=not notice),
         )
         try:
             result = await session.submit(_SECRET_TEXT)

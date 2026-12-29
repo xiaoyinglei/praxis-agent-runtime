@@ -606,7 +606,7 @@ def test_extra_tools_collision_with_builtin_is_rejected(workspace: Path) -> None
     with pytest.raises(ValueError, match="tool name 'read'.*built-in"):
         build_session(
             workspace,
-            adapter=_scripted(),
+            _scripted(),
             extra_tools=(_fake_tool("read"),),
         )
 
@@ -615,13 +615,13 @@ def test_extra_tools_cross_server_collision_is_rejected(workspace: Path) -> None
     with pytest.raises(ValueError, match="another extra tool"):
         build_session(
             workspace,
-            adapter=_scripted(),
+            _scripted(),
             extra_tools=(_fake_tool("mcp__dup__tool"), _fake_tool("mcp__dup__tool")),
         )
 
 
 def test_extra_tools_merge_into_tool_table(workspace: Path) -> None:
-    session = build_session(workspace, adapter=_scripted(), extra_tools=(_fake_tool("mcp__probe__echo"),))
+    session = build_session(workspace, _scripted(), extra_tools=(_fake_tool("mcp__probe__echo"),))
     try:
         assert "mcp__probe__echo" in session._tools
         assert "read" in session._tools
@@ -639,7 +639,7 @@ def _scripted() -> ScriptedAdapter:
 
 
 def test_session_aclose_runs_integrations_before_store(workspace: Path) -> None:
-    session = build_session(workspace, adapter=_scripted())
+    session = build_session(workspace, _scripted())
     closer = _Closer(store=session._store)
     session._integrations = (closer,)
 
@@ -657,7 +657,7 @@ def test_session_close_always_closes_store_on_baseexception(workspace: Path) -> 
         async def aclose(self) -> None:
             raise KeyboardInterrupt
 
-    session = build_session(workspace, adapter=_scripted())
+    session = build_session(workspace, _scripted())
     session._integrations = (_ExplodingCloser(),)
     with pytest.raises(KeyboardInterrupt):
         session.close()
@@ -670,13 +670,11 @@ def test_real_bundle_is_closed_by_session_and_double_close_is_safe(workspace: Pa
 
     async def scenario() -> None:
         bundle = await _connect(workspace)
-        session = build_session(
-            workspace,
-            adapter=_scripted(),
-            extra_tools=bundle.tools,
-            integrations=(bundle,),
-        )
+        session = build_session(workspace, _scripted(), mcp=bundle)
+        for tool in bundle.tools:
+            assert session.tools[tool.definition.name] is tool
         await session.aclose()
+        assert not _owner_tasks()
         await bundle.aclose()  # Session 已关闭;幂等
         assert not _owner_tasks()
         await _wait_process_gone(token)

@@ -62,6 +62,7 @@ from praxis.protocol.budget import Limits, limits_payload
 from praxis.protocol.items import ItemKind
 from praxis.protocol.json import JsonValue
 from praxis.protocol.models import ModelResponse, Usage
+from praxis.protocol.session import SessionOptions
 from praxis.store.log import ItemEntry, Store
 from praxis.store.memory import (
     MEMORY_ENTRY_HISTORY_KEEP,
@@ -120,7 +121,6 @@ def _seed_turn(store: Store, thread_id: str, text: str) -> tuple[str, str]:
 
 def _session(ws: Path, responses: list[ModelResponse], **kw: Any) -> Any:
     kw.setdefault("tools", [])
-    kw.setdefault("enable_memory", False)
     return build_session(ws, ScriptedAdapter(responses), **kw)
 
 
@@ -359,7 +359,7 @@ def test_end_to_end_background_two_stage(workspace: Path) -> None:
                 _resp(_answer([_entry("pref.editor", ref, text="User prefers neovim.", kind="preference")])),
             ],
             thread_id="src",
-            enable_memory=True,
+            options=SessionOptions(enable_memory=True),
         )
         try:
             result = await session.submit("hello")
@@ -738,7 +738,7 @@ def test_rpf5_bounded_parent_truncates_share(workspace: Path) -> None:
                 _resp(_answer([_entry("k1", ref)]), usage=Usage(input_tokens=100, output_tokens=0)),
             ],
             thread_id="src",
-            budget=Limits(tokens=10_000),
+            options=SessionOptions(budget=Limits(tokens=10_000)),
         )
         try:
             await session.submit("hello")
@@ -769,7 +769,7 @@ def test_rpf5_exhausted_parent_retries_after_new_turn(workspace: Path) -> None:
             thread_id="src",
             # A legal one-step root completes after using its last step. It
             # cannot grant a maintenance child until new eligible history arrives.
-            budget=Limits(steps=1),
+            options=SessionOptions(budget=Limits(steps=1)),
         )
         try:
             await session.submit("hello")
@@ -795,7 +795,7 @@ def test_rpf5_exhausted_parent_retries_after_new_turn(workspace: Path) -> None:
                 _resp(_answer([_entry("k1", ref)])),
             ],
             thread_id="src",
-            budget=Limits(tokens=100_000),
+            options=SessionOptions(budget=Limits(tokens=100_000)),
         )
         try:
             await session2.submit("more budget")
@@ -829,7 +829,7 @@ def test_aclose_cancels_driver_without_join(workspace: Path) -> None:
             ),
             thread_id="src",
             tools=[],
-            enable_memory=True,
+            options=SessionOptions(enable_memory=True),
         )
         await session.submit("hello")
         await _wait_job(session.store, {"running"})

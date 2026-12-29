@@ -6,16 +6,70 @@ from dataclasses import replace
 
 import pytest
 
+from praxis.core import pipeline, turn
 from praxis.core.events import EventBus
 from praxis.core.pipeline import execute_batch
 from praxis.interfaces import sdk
+from praxis.protocol.channels import ChannelForbiddenError
 from praxis.protocol.items import ItemKind
 from praxis.protocol.messages import ToolCall
+from praxis.protocol.policy import PermissionPolicy, ToolRule
+from praxis.protocol.session import SessionOptions
 from praxis.tools.builtins.filesystem import create_read_tool
 from tests.praxis.test_pipeline import make_ctx
 from tests.praxis.test_request_basis import RESP_DONE, Capture, _tool_resp
 from tests.praxis.test_web_budget_tree import _web_toy
 from tests.praxis.tool_facts import declare
+
+
+def test_declarations_keep_the_publication_and_window_that_authorized_them():
+    identity = turn.TurnIdentity("turn", "thread")
+    assert turn.TurnState is turn.TurnIdentity
+    assert pipeline.ExecCtx is pipeline.DispatchContext
+    assert (identity.thread_id, identity.turn_id) == ("thread", "turn")
+    basis = {"through_seq": 4, "tool_versions": {"read": "1"}}
+    declaration = ToolCall("r", "read", {"path": "a.txt"})
+    bound = turn.bind_tool_call(declaration, 5, basis)
+    assert bound.declaration_seq == 5 and bound.request == basis
+    assert bound.input == declaration.input
+
+
+def test_dispatch_revision_always_describes_its_current_permissions(store, workspace):
+    ctx = make_ctx(store, EventBus(), workspace, {})
+    initial = ctx.policy_revision
+    policy = PermissionPolicy(tools=(ToolRule(pattern="read", decision="deny"),))
+    updated = replace(ctx, permissions=replace(ctx.permissions, policy=policy))
+    assert initial != policy.revision
+    assert updated.policy_revision == policy.revision
+    assert ctx.policy_revision == initial
+
+
+def test_batch_checks_its_own_authority_before_preparing_a_call(store, workspace):
+    read = create_read_tool(workspace)
+    ctx = make_ctx(store, EventBus(), workspace, {"read": read})
+    call = declare(ToolCall("r", "read", {"path": "f.txt"}), ctx)
+    before = store.read_turn_items(ctx.turn_id)
+
+    def revoked(conn):
+        raise ChannelForbiddenError
+
+    with pytest.raises(ChannelForbiddenError):
+        asyncio.run(execute_batch([call], replace(ctx, authorize_dispatch=revoked)))
+    assert store.read_turn_items(ctx.turn_id) == before
+
+
+def test_detecting_a_stale_publication_does_not_record_a_receipt(store, workspace):
+    read = create_read_tool(workspace)
+    ctx = make_ctx(store, EventBus(), workspace, {"read": read})
+    call = declare(ToolCall("r", "read", {"path": "f.txt"}), ctx)
+    changed = replace(read, definition=replace(read.definition, description="New read contract"))
+    ctx = replace(ctx, tools={"read": changed})
+    before = store.read_turn_items(ctx.turn_id)
+    assert pipeline.stale_request_scopes(ctx, call, changed, changed.resolve_use(call.input)) == ()
+    assert store.read_turn_items(ctx.turn_id) == before
+    result, = asyncio.run(execute_batch([call], ctx))
+    assert result.error.code == "request_changed"
+    assert len([i for i in store.read_turn_items(ctx.turn_id) if i.kind == ItemKind.TOOL_RESULT]) == 1
 
 
 def test_reconciliation_prepares_read_once(store, workspace):
@@ -37,7 +91,6 @@ def test_reconciliation_prepares_read_once(store, workspace):
         execute_batch(
             [declare(ToolCall("r", "read", {"path": "f.txt"}), ctx)],
             replace(ctx, tools={"read": checked}),
-            verify_authority=lambda: None,
             reconciliation_pending=True,
         )
     )
@@ -159,7 +212,7 @@ def test_integer_pagination_reaches_real_runner_and_dispatch_as_integers(tmp_pat
     memory = {"entries": [{"title": "target", "key": "first"}, {"title": "other", "key": "second"}]}
     tools = (create_inspect_data_file_tool(tmp_path), create_read_memory_tool(lambda: memory))
     model = Capture(_tool_resp("page", name, arguments), RESP_DONE)
-    with closing(sdk.open_session(tmp_path, model, tools=tools, tool_mode="full")) as session:
+    with closing(sdk.open_session(tmp_path, model, tools=tools, options=SessionOptions(tool_mode="full"))) as session:
         assert asyncio.run(session.submit("read a page")).status == "completed"
         (receipt,) = [i.payload for i in session.items() if i.kind == ItemKind.TOOL_RESULT]
         assert receipt["status"] == "ok", receipt.get("error_message")
