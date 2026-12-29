@@ -20,7 +20,7 @@ from prompt_toolkit.layout.menus import CompletionsMenu
 from prompt_toolkit.widgets import Button, Frame, TextArea
 
 from praxis.interfaces.capabilities import Category
-from praxis.interfaces.chat import Chat, ChatOutput, ExitChat, Verdict
+from praxis.interfaces.chat import Chat, ChatOutput, ExitChat, Verdict, resolution_instructions
 from praxis.interfaces.sdk import (
     ApprovalSummary,
     ChatDraft,
@@ -763,9 +763,8 @@ class TerminalChat:
         approval = next((result for result in results if result.pending_approvals), None)
         await self._set_approval(approval)
         unknown = [
-            f"Turn {result.turn_id}\n"
-            f"/resume {result.turn_id} --reconcile {call_id}=ok|failed"
-            for result in results for call_id in result.unknown_calls
+            classic.safe_terminal_text(line)
+            for result in results for line in resolution_instructions(result, command="/resume")
         ]
         if not unknown and self.app.layout.has_focus(self.unsettled):
             self._focus_editor()

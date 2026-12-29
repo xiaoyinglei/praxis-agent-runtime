@@ -104,9 +104,11 @@ def test_same_name_new_definition_replaces_search_index(tmp_path):
 def test_omissions_are_attached_to_only_the_request_that_needed_them(tmp_path):
     first, second = extra(tmp_path, "alpha"), extra(tmp_path, "beta")
     model = Capture(find("alpha"), find("beta"), RESP_DONE)
-    with closing(sdk.open_session(tmp_path, model, extra_tools=[first, second])) as session:
-        session._compact_limit_tokens = 50
-        session._measure_tokens = lambda req: 90 if {"alpha", "beta"} <= names(req) else 30
+    client = replace(
+        sdk.bind_model(model), compact_limit_tokens=50,
+        measure_tokens=lambda req: 90 if {"alpha", "beta"} <= names(req) else 30,
+    )
+    with closing(sdk.open_session(tmp_path, client, extra_tools=[first, second])) as session:
         asyncio.run(session.submit("discover"))
         bases = [
             {**i.payload["request"], **i.payload["context"]} for i in session.items() if i.kind == "model_response"

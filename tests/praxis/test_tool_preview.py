@@ -16,18 +16,24 @@ from tests.praxis.test_tool_discovery import RESP_DONE, Capture
 
 
 @pytest.mark.parametrize(
-    "mode,delivery,memory",
+    "mode,delivery,memory,program",
     [
-        ("auto", False, False),
-        ("full", False, True),
-        ("auto", True, False),
+        ("auto", False, False, False),
+        ("full", False, True, False),
+        ("auto", True, False, False),
+        ("auto", True, False, True),
+        ("full", True, True, True),
     ],
 )
-def test_preview_matches_first_model_request_and_never_opens_a_store(tmp_path, monkeypatch, mode, delivery, memory):
+def test_preview_matches_first_model_request_and_never_opens_a_store(
+    tmp_path, monkeypatch, mode, delivery, memory, program,
+):
     def forbidden(*args, **kwargs):
         pytest.fail("preview must not open a database, probe the host or connect to a server")
 
-    options = praxis.SessionOptions(tool_mode=mode, enable_delivery=delivery, enable_memory=memory)
+    options = praxis.SessionOptions(
+        tool_mode=mode, enable_delivery=delivery, enable_memory=memory, enable_program=program,
+    )
     with monkeypatch.context() as guards:
         for dependency in (
             "Store",
@@ -48,7 +54,7 @@ def test_preview_matches_first_model_request_and_never_opens_a_store(tmp_path, m
     assert ("preview_changes" in preview.published) is delivery
     assert "push_delivery" not in preview.published
     model = Capture(RESP_DONE)
-    session = sdk.open_session(tmp_path, model, enable_memory=memory, tool_mode=mode, enable_delivery=delivery)
+    session = sdk.open_session(tmp_path, model, options=options)
     try:
         asyncio.run(session.submit("ready"))
         (first,) = model.sent

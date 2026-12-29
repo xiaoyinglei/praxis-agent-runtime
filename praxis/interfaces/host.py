@@ -26,10 +26,10 @@ from praxis.interfaces.sdk import (
     ScriptedAdapter,
     Session,
     SessionOptions,
+    build_session,
     load_scripted_responses,
     open_channels,
     open_connected_session,
-    open_session,
     open_session_controls,
 )
 
@@ -88,7 +88,8 @@ async def _run_job(
                             controls.close()
                     adapter = ScriptedAdapter(script[offset:], delay_seconds=scripted_delay)
                 session, _ = await open_connected_session(
-                    workspace, adapter=adapter, model=model, thread_id=job.thread_id, db_path=db,
+                    workspace, adapter=adapter, default_model=model,
+                    thread_id=job.thread_id, db_path=db,
                     resume_turn_id=job.turn_id, job_ceiling=lambda: ledger.job_ceiling(job),
                     options=SessionOptions(tool_mode=tool_mode, enable_memory=workspace == memory_workspace),
                 )
@@ -135,9 +136,10 @@ async def _serve(
         ledger = HostJobs(controls)
         if script is None or args.enable_memory:
             adapter = ScriptedAdapter(script, delay_seconds=args.scripted_delay) if script is not None else None
-            runtime = open_session(
-                args.workspace, adapter, model=args.model, db_path=paths.db, thread_id="default", tools=(),
-                run_sweep=False, enable_memory=args.enable_memory, tool_mode=args.tool_mode,
+            runtime = build_session(
+                args.workspace, adapter if adapter is not None else args.model,
+                db_path=paths.db, thread_id="default", tools=(),
+                role="host", options=SessionOptions(enable_memory=args.enable_memory, tool_mode=args.tool_mode),
             )
             if args.enable_memory:
                 memory_session = runtime

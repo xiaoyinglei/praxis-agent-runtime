@@ -33,6 +33,7 @@ from praxis.protocol.json import JsonValue
 from praxis.protocol.messages import ToolCall
 from praxis.protocol.models import ModelResponse, Usage
 from praxis.protocol.operations import CheckObservation
+from praxis.protocol.session import SessionOptions
 from praxis.store.channel_delivery import put_intent_tx
 from praxis.store.channel_outbox import get_outbox_tx, insert_outbox_tx, settle_outbox_tx
 from praxis.store.channels import RegisteredSource
@@ -70,8 +71,11 @@ def test_invalid_completion_policy_is_rejected_before_sdk_or_cli_sampling(tmp_pa
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     adapter = ScriptedAdapter([])
+    invalid = {"integrate_write_children": 1}
     with pytest.raises(ValidationError):
-        open_session(workspace, adapter, completion_policy={"integrate_write_children": 1})
+        CompletionPolicy.model_validate(invalid)
+    with pytest.raises(TypeError, match="completion_policy"):
+        open_session(workspace, adapter, options=SessionOptions(completion_policy=invalid))
     assert adapter.last_request is None
     config = tmp_path / "completion.json"
     config.write_text('{"version":2}', encoding="utf-8")
@@ -94,7 +98,9 @@ def test_sdk_completion_resumes_with_live_receipts_and_rejects_an_external_save(
     responses = [ModelResponse("done", (), Usage(1, 1), "stop")] * 2
 
     async def run() -> None:
-        session = open_session(workspace, ScriptedAdapter(responses), thread_id=_ROOT, completion_policy=policy)
+        session = open_session(
+            workspace, ScriptedAdapter(responses), thread_id=_ROOT, options=SessionOptions(completion_policy=policy)
+        )
         try:
             first = await session.submit("complete the task")
             assert (first.status, first.reason) == (TurnStatus.PAUSED, "completion_blocked")
@@ -570,7 +576,10 @@ def test_completion_rechecks_a_signed_head_change_before_terminal_commit(
             ]
         )
         source = open_session(
-            tmp_path, adapter, thread_id="delivery-thread", completion_policy=policy, enable_delivery=True,
+            tmp_path,
+            adapter,
+            thread_id="delivery-thread",
+            options=SessionOptions(completion_policy=policy, enable_delivery=True),
         )
         channels = open_channels(tmp_path)
         try:

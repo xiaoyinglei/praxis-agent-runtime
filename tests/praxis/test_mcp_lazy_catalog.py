@@ -25,6 +25,7 @@ from praxis.interfaces.sdk import (
     open_session,
 )
 from praxis.protocol.floor import host_config_dir
+from praxis.protocol.session import SessionOptions
 from tests.praxis.test_mcp_http import _FakeMcpServer, _FakeTransport, _mcp_tool
 from tests.praxis.test_mcp_integration import _allow_network, _http_entry, _write_config
 
@@ -453,8 +454,8 @@ def test_catalog_drift_republishes_and_invalidates_old_approval(tmp_path: Path, 
     async def check() -> None:
         old = await connect_mcp_servers(tmp_path, policy=policy)
         first = open_session(tmp_path, ScriptedAdapter([declaration]), policy=policy,
-                             tool_mode="full", thread_id="catalog",
-                             extra_tools=old.tools, integrations=(old,))
+                             options=SessionOptions(tool_mode="full"), thread_id="catalog",
+                             mcp=old)
         try:
             paused = await first.submit("call the remote tool")
             (pending,) = paused.pending_approvals
@@ -472,8 +473,8 @@ def test_catalog_drift_republishes_and_invalidates_old_approval(tmp_path: Path, 
             await drift.aclose()
         changed = await connect_mcp_servers(tmp_path, policy=policy)
         resumed = open_session(tmp_path, ScriptedAdapter([declaration, done]), policy=policy,
-                               tool_mode="full", thread_id="catalog",
-                               extra_tools=changed.tools, integrations=(changed,))
+                               options=SessionOptions(tool_mode="full"), thread_id="catalog",
+                               mcp=changed)
         try:
             assert changed.tools[0].definition.input_schema == server.schema
             again = await resumed.resume(paused.turn_id, approval={call.call_id: "allow"})

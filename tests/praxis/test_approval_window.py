@@ -62,7 +62,6 @@ def _ctx(store: Store, workspace: Path) -> ExecCtx:
         permissions=PermissionContext(workspace=str(workspace), policy=policy, mode="on-request"),
         turn_id=turn.turn_id,
         thread_id="thread-1",
-        policy_revision=policy.revision,
     )
 
 

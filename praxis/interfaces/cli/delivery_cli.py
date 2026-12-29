@@ -182,7 +182,9 @@ def delivery_preview(
 ) -> None:
     """Preview changes recorded by one source turn."""
     with _controls(workspace, thread, db_path) as session:
-        preview = asyncio.run(session.commit_preview(source_turn_id, branch, message))
+        preview = asyncio.run(
+            session.commit_preview(source_turn_id=source_turn_id, branch_name=branch, message=message)
+        )
     if json_output:
         typer.echo(_json(asdict(preview)))
     else:
@@ -207,7 +209,7 @@ def commit(
 ) -> None:
     """Request approval for the exact preview and ref update."""
     with _controls(workspace, thread, db_path) as session:
-        result = asyncio.run(session.commit(message, branch, expected_preview_id=preview_id))
+        result = asyncio.run(session.commit(message=message, branch_name=branch, expected_preview_id=preview_id))
         raise typer.Exit(_operation_status(session, result, json_output))
 
 

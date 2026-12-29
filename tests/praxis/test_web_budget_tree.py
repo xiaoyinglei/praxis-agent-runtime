@@ -9,8 +9,7 @@
 - 跨 resume 计数累计(树折叠天然成立:新 tracker 从事实重建);
 - Q8:composition 把 WebLimits.turn_requests/browser_requests(默认 32/64)
   折进 root Limits 的 None 维;宿主 web.json 可调,显式 budget 维优先;
-- T3 minor⑩:--extend-web-requests/--extend-browser-requests 出路旗标补齐,
-  _echo_budget_hint 对 web/browser 维点名对应旗标;
+- CLI 在 web/browser 预算耗尽时提示对应的 resume 命令和扩容参数;
 - browser_render 旗标:渲染结果 metadata["browser_render"]=True(T2 fold 消费)。
 
 阶段 5 以同窗 TOOL_CALL 持久预留 web/browser 额度，结果携带已渲染或明确未渲染的证据。
@@ -51,6 +50,7 @@ from praxis.protocol.models import ModelResponse, Usage
 from praxis.protocol.permission import PermissionContext, SandboxAvailability
 from praxis.protocol.policy import NetworkPolicy, PermissionPolicy, ToolRule
 from praxis.protocol.sandbox import SandboxRefusal, SandboxSpec, ToolExecContext
+from praxis.protocol.session import SessionOptions
 from praxis.protocol.tools import (
     CancellationMode,
     InterruptBehavior,
@@ -174,7 +174,7 @@ def test_web_33rd_fetch_exceeded_tool_error_not_turn_failure(workspace: Path) ->
     calls = tuple((f"c{i}", "web_fetch") for i in range(1, 34))
     script = [_resp("", (call,)) for call in calls] + [_resp("done")]
     session = open_session(
-        workspace, ScriptedAdapter(script), tools=[_web_toy()], budget=Limits(web_requests=32)
+        workspace, ScriptedAdapter(script), tools=[_web_toy()], options=SessionOptions(budget=Limits(web_requests=32))
     )
     try:
         result = asyncio.run(session.submit("go"))
@@ -220,7 +220,7 @@ def test_web_deny_does_not_count(workspace: Path) -> None:
         workspace,
         ScriptedAdapter(script),
         tools=[_web_toy()],
-        budget=Limits(web_requests=1),
+        options=SessionOptions(budget=Limits(web_requests=1)),
         policy=PermissionPolicy(tools=(ToolRule(pattern="web_fetch", decision="deny"),)),
     )
     try:
@@ -316,7 +316,6 @@ def _ctx(
         ),
         turn_id=turn_id,
         thread_id=THREAD,
-        policy_revision=policy.revision,
         budget=budget,
         compile_sandbox=compiler,
     )
@@ -423,7 +422,10 @@ def test_web_counts_accumulate_across_resume(workspace: Path) -> None:
     ]
     probe = _web_toy("probe", effects=frozenset({ToolEffect.NETWORK}))
     session = open_session(
-        workspace, ScriptedAdapter(script), tools=[_web_toy(), probe], budget=Limits(web_requests=1)
+        workspace,
+        ScriptedAdapter(script),
+        tools=[_web_toy(), probe],
+        options=SessionOptions(budget=Limits(web_requests=1)),
     )
     try:
         paused = asyncio.run(session.submit("go"))
@@ -485,7 +487,10 @@ def test_q8_explicit_budget_dimension_wins_over_config(workspace: Path) -> None:
         json.dumps({"limits": {"turn_requests": 4}}), encoding="utf-8"
     )
     session = open_session(
-        workspace, ScriptedAdapter([_resp("hi")]), tools=[_web_toy()], budget=Limits(web_requests=7)
+        workspace,
+        ScriptedAdapter([_resp("hi")]),
+        tools=[_web_toy()],
+        options=SessionOptions(budget=Limits(web_requests=7)),
     )
     try:
         result = asyncio.run(session.submit("go"))
@@ -624,11 +629,9 @@ def test_budget_extend_flags_cover_web_dimensions() -> None:
     ("dimension", "flag"),
     [("web_requests", "--extend-web-requests"), ("browser_requests", "--extend-browser-requests")],
 )
-def test_echo_budget_hint_names_web_flags(
-    dimension: str, flag: str, monkeypatch: pytest.MonkeyPatch
+def test_paused_turn_reports_web_budget_resume_command(
+    dimension: str, flag: str, capsys: pytest.CaptureFixture[str],
 ) -> None:
-    lines: list[str] = []
-    monkeypatch.setattr(cli_main.typer, "echo", lambda text="", **kw: lines.append(str(text)))
     result = cli_main.TurnResult(
         turn_id="t1",
         status=TurnStatus.PAUSED,
@@ -636,8 +639,8 @@ def test_echo_budget_hint_names_web_flags(
         reason="budget_exhausted",
         budget_dimension=dimension,
     )
-    cli_main._echo_budget_hint(result)
-    assert lines and flag in lines[0] and dimension in lines[0]
+    assert cli_main._report_turn(result) == 2
+    assert f"budget exhausted ({dimension}): agent resume t1 {flag} N" in capsys.readouterr().out
 
 
 runner = CliRunner()

@@ -3,6 +3,7 @@ import Foundation
 @main struct NativeTests {
     @MainActor static func main() throws {
         try testPreferences()
+        testPendingResolutions()
         let c = Conversation(
             JSON([
                 "id": "t", "runtimeId": "r", "workspace": "w", "draft": "下一轮", "draftDirty": true,
@@ -140,6 +141,25 @@ import Foundation
         try testRestoration()
         print("Native state regression checks passed")
     }
+}
+
+private func testPendingResolutions() {
+    let interrupted = JSON(["status": "interrupted", "unknown": ["same"]] as [String: Any])
+    precondition(PendingResolution.read(from: interrupted).isEmpty)
+    let turn = JSON(["resolutions": [
+        ["id": "first", "call": "same", "window": 1, "actions": ["keep_current"]],
+        ["id": "second", "call": "same", "window": 3, "actions": ["restore_original"]],
+        ["id": "inspect", "call": "third", "window": 6, "actions": []],
+    ]] as [String: Any])
+    let rows = PendingResolution.read(from: turn)
+    precondition(rows.count == 3 && rows[0].title != rows[1].title)
+    precondition(PendingResolution.accepts(["first": "keep_current"], in: rows))
+    precondition(PendingResolution.accepts(["second": "restore_original"], in: rows))
+    precondition(!PendingResolution.accepts(["first": "keep_current", "second": "restore_original"], in: rows))
+    precondition(!PendingResolution.accepts(["same": "keep_current"], in: rows))
+    precondition(!PendingResolution.accepts(["first": "restore_original"], in: rows))
+    precondition(!PendingResolution.accepts(["inspect": "confirm_ok"], in: rows))
+    precondition(!PendingResolution.accepts([:], in: rows))
 }
 
 @MainActor private func testRestoration() throws {

@@ -41,7 +41,6 @@ from praxis.protocol.models import (
 from praxis.protocol.retry import ModelRequestStaleError
 from praxis.protocol.tools import ToolDefinition
 
-_SCRIPTED_MODEL_ID = "scripted"
 _SCRIPTED_MAX_OUTPUT_TOKENS = 4096
 _SCRIPTED_WIRE_REVISION = "praxis-scripted-wire-v1"
 
@@ -52,6 +51,8 @@ class ScriptExhausted(RuntimeError):  # noqa: N818 — 名称由 Task 9 brief �
 
 class ScriptedAdapter:
     """满足 ModelAdapter 协议的固定剧本实现。"""
+
+    wire_model_id = "scripted"
 
     def __init__(self, responses: Sequence[ModelResponse], *, delay_seconds: float = 0.0) -> None:
         self._responses = tuple(responses)
@@ -72,7 +73,7 @@ class ScriptedAdapter:
             index = self._next_index
             usage = self._responses[index].usage if index < len(self._responses) else Usage(0, 0)
         request = WireRequest(
-            model=_SCRIPTED_MODEL_ID,
+            model=self.wire_model_id,
             messages=tuple(messages),
             tools=tuple(tools),
             max_output_tokens=(

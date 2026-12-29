@@ -35,6 +35,7 @@ from praxis.protocol.messages import ToolCall
 from praxis.protocol.models import ModelResponse, Usage
 from praxis.protocol.permission import Decision
 from praxis.protocol.policy import PathRule, PermissionPolicy, ToolRule
+from praxis.protocol.session import SessionOptions
 from praxis.protocol.tools import args_digest
 from praxis.store.log import ItemEntry, Store
 from praxis.store.turns import create_turn, list_turns
@@ -595,7 +596,7 @@ def test_extend_only_resume_without_pending_approvals_has_no_settlement_notice(
     """M3 负形:budget_exhausted 暂停(无待批项)extend-only 续跑 → 无披露。"""
     session = open_ws(
         ScriptedAdapter([_resp("", (("c1", "read", {"path": "f.txt"}),)), _resp("done")]),
-        budget=Limits(steps=0),
+        options=SessionOptions(budget=Limits(steps=0)),
     )
     (workspace / "f.txt").write_text("x", encoding="utf-8")
     paused = asyncio.run(session.submit("read it"))

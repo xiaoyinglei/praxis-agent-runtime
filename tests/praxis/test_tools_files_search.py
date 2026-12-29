@@ -877,7 +877,6 @@ def test_pipeline_forwards_permissions_to_search(
         permissions=permissions,
         turn_id=created.turn_id,
         thread_id=created.thread_id,
-        policy_revision=policy.revision,
         # S-1:search_text 是 EXECUTE_PROCESS;此用例验证权限转发,用 identity
         # 前缀模拟管道已编译沙箱(真实 seatbelt 强制在 acceptance/S-1 用例)。
         compile_sandbox=lambda _permissions, _use, _root: SandboxSpec(

@@ -31,8 +31,9 @@ from praxis.adapters.models.retry import (
 from praxis.adapters.models.scripted import ScriptedAdapter
 from praxis.composition import build_session
 from praxis.core.sampling import attempt_records_from_items
+from praxis.core.session import SessionModel
 from praxis.core.statemachine import TurnStatus
-from praxis.core.turn import TurnDeps, TurnState, run_turn
+from praxis.core.turn import ModelTurn, TurnIdentity, run_turn
 from praxis.protocol.events import ModelOutputDelta, ModelResponseReceived, ModelRetried
 from praxis.protocol.items import Item, ItemKind
 from praxis.protocol.models import (
@@ -43,8 +44,6 @@ from praxis.protocol.models import (
     Usage,
     collect_events,
 )
-from praxis.protocol.permission import PermissionContext
-from praxis.protocol.policy import PermissionPolicy
 from praxis.protocol.retry import (
     AttemptRecord,
     ModelFailure,
@@ -56,6 +55,7 @@ from praxis.protocol.retry import (
 )
 from praxis.store.log import ItemEntry, Store
 from praxis.store.turns import create_turn
+from tests.praxis.tool_facts import turn_context
 
 # ---------------------------------------------------------------------------
 # 脚手架:假时钟 / provider 异常 / 流工厂
@@ -524,18 +524,14 @@ def _deps(
     retry_stream: object,
     *,
     adapter: object | None = None,
-) -> TurnDeps:
-    return TurnDeps(
-        store=store,
-        bus=bus,  # type: ignore[arg-type]
-        adapter=adapter if adapter is not None else ScriptedAdapter([]),  # type: ignore[arg-type]
-        tools={},
-        permissions=PermissionContext(
-            workspace=str(workspace), policy=PermissionPolicy(), mode="on-request"
+) -> ModelTurn:
+    return ModelTurn(
+        dispatch=turn_context(store, bus, workspace, TurnIdentity(_TURN, _THREAD)),  # type: ignore[arg-type]
+        model=SessionModel(
+            adapter=adapter if adapter is not None else ScriptedAdapter([]),  # type: ignore[arg-type]
+            retry_stream=retry_stream,  # type: ignore[arg-type]
         ),
-        workspace=workspace,
         system_prompt="retry test",
-        retry_stream=retry_stream,  # type: ignore[arg-type]
     )
 
 
@@ -574,7 +570,7 @@ def test_run_turn_writes_model_attempt_items_for_failure_and_success(
     deps = _deps(workspace, store, bus, retry_stream)
     sub = bus.subscribe()  # type: ignore[attr-defined]
 
-    result = asyncio.run(run_turn(deps, TurnState(_TURN, _THREAD)))
+    result = asyncio.run(run_turn(deps))
 
     assert result.status is TurnStatus.COMPLETED and result.output == "hi"
     attempts = [item for item in store.read_turn_items(_TURN) if item.kind == ItemKind.MODEL_ATTEMPT]
@@ -632,7 +628,7 @@ def test_run_turn_persists_final_failed_attempt_and_reason(
 
     deps = _deps(workspace, store, bus, retry_stream)
 
-    result = asyncio.run(run_turn(deps, TurnState(_TURN, _THREAD)))
+    result = asyncio.run(run_turn(deps))
 
     assert result.status is TurnStatus.INTERRUPTED
     assert result.reason is not None and result.reason.startswith("model_unavailable:server_error:")
@@ -711,7 +707,7 @@ def test_retry_stream_none_writes_no_attempt_items(
         workspace, store, bus, None, adapter=ScriptedAdapter([_scripted_response("fine")])
     )
 
-    result = asyncio.run(run_turn(deps, TurnState(_TURN, _THREAD)))
+    result = asyncio.run(run_turn(deps))
 
     assert result.status is TurnStatus.COMPLETED and result.output == "fine"
     assert [i for i in store.read_turn_items(_TURN) if i.kind == ItemKind.MODEL_ATTEMPT] == []
@@ -789,7 +785,7 @@ def test_real_retry_refuses_when_item_clock_floor_is_in_the_future(
         adapter=adapter,
     )
 
-    result = asyncio.run(run_turn(deps, TurnState(_TURN, _THREAD)))
+    result = asyncio.run(run_turn(deps))
 
     assert result.status is TurnStatus.INTERRUPTED
     assert result.reason is not None and result.reason.startswith("model_unavailable:server_error:")
@@ -823,7 +819,7 @@ def test_real_retry_failure_then_success_emits_one_delta_and_two_attempts(
     )
     sub = bus.subscribe()  # type: ignore[attr-defined]
 
-    result = asyncio.run(run_turn(deps, TurnState(_TURN, _THREAD)))
+    result = asyncio.run(run_turn(deps))
 
     assert result.status is TurnStatus.COMPLETED and result.output == "ok"
     assert adapter.calls == 2 and len(sleeps) == 1
@@ -845,7 +841,7 @@ def test_402_preserves_original_turn_for_resume(
         adapter=adapter,
     )
 
-    result = asyncio.run(run_turn(deps, TurnState(_TURN, _THREAD)))
+    result = asyncio.run(run_turn(deps))
 
     assert result.status is TurnStatus.INTERRUPTED
     assert result.reason is not None and "quota_exhausted" in result.reason

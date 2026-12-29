@@ -94,6 +94,36 @@ struct ApprovalCard: View {
     }
 }
 
+struct PendingResolution: Identifiable {
+    let id: String
+    let title: String
+    let actions: [String]
+
+    static func read(from turn: JSON) -> [PendingResolution] {
+        // A call ID may recur in another window. Only a receipt supplies the key and allowed actions.
+        turn["resolutions"].array.compactMap { row in
+            let id = row["id"].string
+            guard !id.isEmpty else { return nil }
+            let parts = [
+                row["tool"].string, row["call"].string, row["path"].string,
+                row["window"].isNull ? "" : "窗口 \(row["window"].int)",
+            ]
+            return PendingResolution(
+                id: id,
+                title: parts.filter { !$0.isEmpty }.joined(separator: " "),
+                actions: row["actions"].array.map(\.string))
+        }
+    }
+
+    static func accepts(_ choices: [String: String], in rows: [PendingResolution]) -> Bool {
+        guard !choices.isEmpty else { return false }
+        if choices.count > 1 && choices.values.contains("restore_original") { return false }
+        return choices.allSatisfy { id, action in
+            rows.contains { $0.id == id && $0.actions.contains(action) }
+        }
+    }
+}
+
 struct Recovery: View {
     @EnvironmentObject var store: Workbench
     @ObservedObject var c: Conversation
@@ -101,11 +131,11 @@ struct Recovery: View {
     @ViewState private var choices: [String: String] = [:]
     var body: some View {
         let turn = c.turn
-        let precise = !turn["resolutions"].array.isEmpty
-        let rows = precise ? turn["resolutions"].array : turn["unknown"].array
+        let rows = PendingResolution.read(from: turn)
         let pause = turn["status_seq"].int
         HStack {
-            Text(turn["reason"].string).lineLimit(2).foregroundStyle(.secondary)
+            Text(turn["reason"].string == "pricing_unavailable" ? "请先为原模型配置价格，再继续本轮。" : turn["reason"].string)
+                .lineLimit(2).foregroundStyle(.secondary)
             Spacer()
             if !rows.isEmpty {
                 Button("核对工具执行结果…") {
@@ -133,41 +163,41 @@ struct Recovery: View {
                     Text("核对工具执行结果").font(.title2.bold())
                     Text("请先检查文件或工具现场，再确认实际结果。")
                     Form {
-                        ForEach(rows.indices, id: \.self) { i in
-                            let row = rows[i]
-                            let key = precise ? row["id"].string : row.string
-                            let actions = precise ? row["actions"].array.map(\.string) : ["ok", "failed"]
-                            let title =
-                                precise
-                                ? [
-                                    row["tool"].string, row["call"].string, row["path"].string,
-                                    row["window"].isNull ? "" : "窗口 \(row["window"].int)",
-                                ].joined(separator: " ") : key
-                            Picker(
-                                title,
-                                selection: Binding(
-                                    get: { choices[key] ?? "" }, set: { choices[key] = $0.isEmpty ? nil : $0 })
-                            ) {
-                                Text(actions.isEmpty ? "请检查原工作区" : "暂不处理").tag("")
-                                ForEach(actions, id: \.self) { a in
-                                    Text(
-                                        [
-                                            "confirm_ok": "已执行成功", "confirm_failed": "执行失败", "ok": "已执行成功",
-                                            "failed": "执行失败",
-                                            "keep_current": "保留当前状态，不重试", "restore_original": "恢复已核实的原文件",
-                                        ][a] ?? a
-                                    ).tag(a)
+                        ForEach(rows) { row in
+                            if row.actions.isEmpty {
+                                LabeledContent(row.title, value: "请检查原工作区")
+                            } else {
+                                Picker(
+                                    row.title,
+                                    selection: Binding(
+                                        get: { choices[row.id] ?? "" },
+                                        set: { choices[row.id] = $0.isEmpty ? nil : $0 })
+                                ) {
+                                    Text("暂不处理").tag("")
+                                    ForEach(row.actions, id: \.self) { action in
+                                        Text(
+                                            [
+                                                "confirm_ok": "已执行成功", "confirm_failed": "执行失败",
+                                                "keep_current": "保留当前状态，不重试", "restore_original": "恢复已核实的原文件",
+                                            ][action] ?? action
+                                        ).tag(action)
+                                    }
                                 }
                             }
                         }
                     }.formStyle(.grouped)
+                    if choices.count > 1 && choices.values.contains("restore_original") {
+                        Text("恢复原文件时请单独提交这一项。").foregroundStyle(.secondary)
+                    }
                     HStack {
                         Button("取消") { reconcile = false }
                         Spacer()
-                        Button("提交结果并继续") {
-                            reconcile = false
-                            resume(turn, [precise ? "resolutions" : "reconcile": choices])
-                        }.disabled(choices.isEmpty || (!precise && choices.count != rows.count))
+                        if rows.contains(where: { !$0.actions.isEmpty }) {
+                            Button("提交结果并继续") {
+                                reconcile = false
+                                resume(turn, ["resolutions": choices])
+                            }.disabled(!PendingResolution.accepts(choices, in: rows))
+                        }
                     }
                 }.padding().frame(width: 525, height: 370)
             }

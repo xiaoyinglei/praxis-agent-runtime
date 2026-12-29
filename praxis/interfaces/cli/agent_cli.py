@@ -27,7 +27,7 @@ from praxis.interfaces.sdk import (
     ItemKind,
     ScriptedAdapter,
     Session,
-    open_session,
+    build_session,
 )
 
 EXIT_COMPLETED = 0
@@ -54,7 +54,7 @@ def _fail(message: str, code: int) -> NoReturn:
 def _session(workspace: Path | None, thread: str | None) -> Iterator[Session]:
     root = Path(workspace) if workspace is not None else Path.cwd()
     try:
-        session = open_session(root, ScriptedAdapter([]), thread_id=thread or "default")
+        session = build_session(root, ScriptedAdapter([]), thread_id=thread or "default")
     except (KeyError, OSError, ValueError) as exc:
         _fail(str(exc), EXIT_FAILED)
     try:

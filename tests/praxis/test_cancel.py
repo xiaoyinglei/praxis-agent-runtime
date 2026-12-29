@@ -26,8 +26,9 @@ from praxis.core.compensation import NOT_EXECUTED_TEXTS, OUTCOME_UNKNOWN_TEXTS
 from praxis.core.events import EventBus
 from praxis.core.locks import thread_execution_lock
 from praxis.core.recovery import sweep
+from praxis.core.session import SessionModel
 from praxis.core.statemachine import TRANSITIONS, TurnStatus
-from praxis.core.turn import TurnDeps, TurnState, run_turn
+from praxis.core.turn import ModelTurn, TurnIdentity, run_turn
 from praxis.interfaces import sdk as sdk_pkg
 from praxis.interfaces.cli import app
 from praxis.interfaces.sdk import (
@@ -39,8 +40,7 @@ from praxis.protocol.items import Item, ItemKind
 from praxis.protocol.json import JsonValue
 from praxis.protocol.messages import ToolCall
 from praxis.protocol.models import ModelResponse, Usage
-from praxis.protocol.permission import Decision, PermissionContext
-from praxis.protocol.policy import PermissionPolicy
+from praxis.protocol.permission import Decision
 from praxis.protocol.sandbox import ToolExecContext
 from praxis.protocol.tools import (
     CancellationMode,
@@ -52,7 +52,7 @@ from praxis.protocol.tools import (
 )
 from praxis.store.log import ItemEntry, Store
 from praxis.store.turns import create_turn
-from tests.praxis.tool_facts import append_history
+from tests.praxis.tool_facts import append_history, turn_context
 
 runner = CliRunner()
 
@@ -413,14 +413,10 @@ def test_queued_cancel_on_paused_turn_blocks_replay(
 # ---------------------------------------------------------------------------
 
 
-def _direct_deps(store: Store, bus: Any, workspace: Path, adapter: Any, tools: Mapping[str, Tool]) -> TurnDeps:
-    return TurnDeps(
-        store=store,
-        bus=bus,
-        adapter=adapter,
-        tools=tools,
-        permissions=PermissionContext(workspace=str(workspace), policy=PermissionPolicy(), mode="on-request"),
-        workspace=workspace,
+def _direct_deps(store: Store, bus: Any, workspace: Path, adapter: Any, tools: Mapping[str, Tool]) -> ModelTurn:
+    return ModelTurn(
+        dispatch=turn_context(store, bus, workspace, TurnIdentity("turn-1", "t"), tools=tools),
+        model=SessionModel(adapter=adapter),
         system_prompt="test-agent",
     )
 
@@ -435,7 +431,7 @@ def test_model_finished_guard_settles_orphan_windows(store: Store, bus: Any, wor
     )
     deps = _direct_deps(store, bus, workspace, ScriptedAdapter([_resp("done")]), {"noop": _toy("noop")})
 
-    result = asyncio.run(run_turn(deps, TurnState("turn-1", "t")))
+    result = asyncio.run(run_turn(deps))
 
     assert result.status is TurnStatus.COMPLETED and result.output == "done"
     results = [i.payload for i in store.read_turn_items("turn-1") if i.kind == ItemKind.TOOL_RESULT]
@@ -456,7 +452,7 @@ def test_cancel_request_at_loop_top_converges_before_model_call(store: Store, bu
     )
     deps = _direct_deps(store, bus, workspace, ScriptedAdapter([]), {"noop": _toy("noop")})
 
-    result = asyncio.run(run_turn(deps, TurnState("turn-1", "t")))
+    result = asyncio.run(run_turn(deps))
 
     assert result.status is TurnStatus.CANCELLED  # 剧本为空:若请求模型即 FAILED
     items = store.read_turn_items("turn-1")

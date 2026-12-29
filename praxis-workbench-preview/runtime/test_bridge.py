@@ -23,7 +23,7 @@ from openpyxl import Workbook
 
 from praxis.adapters.sandbox.base import probe_backend
 from praxis.core.context import to_messages
-from praxis.interfaces.sdk import open_session_controls
+from praxis.interfaces.sdk import WorkspaceAccess, open_session_controls
 
 
 @pytest.mark.parametrize("op", ["resume", "decide", "mode"])
@@ -66,13 +66,84 @@ def test_paused_session_is_reopened_for_changed_review_model(tmp_path, monkeypat
             await bridge.drive(op, request, tmp_path, "thread", "on-request", "original-turn")
             assert open_model.call_count == 2
             assert open_model.call_args.args[3] == "original-turn"
-            assert open_model.call_args.kwargs == {"bundle": reconnected, "review_model": next_review}
+            assert open_model.call_args.kwargs == {
+                "bundle": reconnected, "review_model": next_review, "access": WorkspaceAccess(), "enable_memory": False,
+            }
             assert [call.args[1] for call in observe.await_args_list] == [first, first, reopened]
             first.aclose.assert_awaited_once()
             bundle.aclose.assert_awaited_once()
             assert not bridge.paused_sessions
         finally:
             bridge.temporary_config.cleanup()
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize(("before", "after"), [("bypass", "ask"), ("ask", "bypass"), ("ask", "on-request")])
+def test_paused_session_rebinds_tools_when_desktop_read_scope_changes(tmp_path, monkeypatch, before, after):
+    from bridge import Bridge
+
+    from praxis import Limits, SessionOptions, open_session
+
+    script = tmp_path / "answer.json"
+    script.write_text('[{"content":"unused"}]')
+    bridge = Bridge(script)
+    selected = str(tmp_path / "selected")
+    request = {"desktop_approval": True, "external_read_dirs": [selected], "review_model": ""}
+    events = []
+    seen = []
+    monkeypatch.setattr("bridge.send", events.append)
+
+    async def exercise():
+        async with open_session(tmp_path, scripted=script, options=SessionOptions(budget=Limits(steps=0))) as initial:
+            paused = await initial.submit("inspect")
+
+        async def observe(operation, session, root, thread):
+            seen.append((session, session.permissions.external_read_dirs))
+            return paused if len(seen) == 1 else SimpleNamespace(status="completed")
+
+        monkeypatch.setattr(bridge, "observe", observe)
+        try:
+            for mode in (before, after):
+                await bridge.drive("resume", request, tmp_path, "default", mode, paused.turn_id)
+            assert not any(event["event"] == "operation_error" for event in events), events
+            expected = [("/",) if mode == "bypass" else (selected,) for mode in (before, after)]
+            assert [dirs for _, dirs in seen] == expected
+            assert (seen[0][0] is seen[1][0]) == ("bypass" not in (before, after))
+        finally:
+            for cached in bridge.paused_sessions.values():
+                await cached.session.aclose()
+            bridge.temporary_config.cleanup()
+
+    asyncio.run(exercise())
+
+
+def test_pricing_pause_uses_the_sdk_retry_and_reopens_to_reload_costs(tmp_path, monkeypatch):
+    from bridge import Bridge
+
+    from praxis import Limits, ResumeAction, SessionOptions, open_session
+
+    script = tmp_path / "answer.json"
+    script.write_text('[{"content":"not sent without a price"}]')
+    bridge = Bridge(script)
+    events = []
+    monkeypatch.setattr("bridge.send", events.append)
+
+    async def exercise():
+        options = SessionOptions(budget=Limits(cost_micros=10))
+        async with open_session(tmp_path, scripted=script, options=options) as session:
+            paused = await session.submit("inspect")
+            assert paused.resume_actions == (ResumeAction.RETRY,)
+            view = bridge.turn_view(session, session.status(paused.turn_id))
+            assert view["can_resume"] and view["reason"] == "pricing_unavailable"
+            assert not view["resolutions"] and not view["unknown"]
+        request = {"pause": view["status_seq"], "review_model": ""}
+        await bridge.drive("resume", request, tmp_path, "default", "on-request", paused.turn_id)
+        assert not any(event["event"] == "operation_error" for event in events), events
+        assert not bridge.paused_sessions
+        with bridge.controls(tmp_path, "default") as controls:
+            assert controls.result(paused.turn_id) == paused
+            assert not any(item.kind == "model_budget_dispatch" for item in controls.items())
 
     asyncio.run(exercise())
 
@@ -650,15 +721,16 @@ class BridgeTest(unittest.TestCase):
         with (
             patch("bridge.os.environ", {"PRAXIS_APPROVAL_MODEL": "deepseek-flash"}),
             patch.object(bridge, "direct_config") as store,
+            patch("bridge.model_from_spec"),
             patch("bridge.model_adapter_for") as adapter,
             patch("bridge.ModelApprovalReviewer") as reviewer,
-            patch("bridge.open_session") as session,
+            patch("bridge.build_session") as session,
         ):
             bridge.model_session(
                 self.workspace, "prefs", "on-request", None, "deepseek-v4-pro", None, review_model=""
             )
             reviewer.assert_not_called()
-            self.assertEqual(session.call_args.kwargs["approval_review_model"], "")
+            self.assertIsNone(session.call_args.kwargs["approval_reviewer"])
             bridge.model_session(self.workspace, "prefs", "on-request", None, "deepseek-v4-pro", None)
             self.assertEqual(
                 [call.args for call in store.call_args_list],
@@ -673,9 +745,10 @@ class BridgeTest(unittest.TestCase):
         with (
             patch("bridge.os.environ", {}),
             patch.object(bridge, "direct_config") as store,
+            patch("bridge.model_from_spec"),
             patch("bridge.model_adapter_for") as adapter,
             patch("bridge.ModelApprovalReviewer") as reviewer,
-            patch("bridge.open_session"),
+            patch("bridge.build_session"),
         ):
             bridge.model_session(
                 self.workspace, "prefs", "on-request", None, "deepseek-flash", None, review_model="deepseek-flash"
@@ -733,12 +806,16 @@ class BridgeTest(unittest.TestCase):
         )
 
         class ReviewBridge(Bridge):
-            def model_session(self, root, thread, mode, turn, model, effort, *, review_model=None):
+            def model_session(
+                self, root, thread, mode, turn, model, effort, *, review_model, access, bundle, enable_memory,
+            ):
                 return open_session(
                     root,
                     ScriptedAdapter(load_scripted_responses(script)),
                     thread_id=thread,
                     mode=mode,
+                    access=access,
+                    mcp=bundle,
                     approval_reviewer=WaitingReviewer(),
                 )
 

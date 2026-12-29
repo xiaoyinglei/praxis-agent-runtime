@@ -33,6 +33,7 @@ from praxis.interfaces.sdk import ModelResponse, ScriptedAdapter, ToolCall, Usag
 from praxis.protocol.agents import ROOT_WORKSPACE_KEY
 from praxis.protocol.budget import UNLIMITED, Limits, allocation_payload
 from praxis.protocol.items import Item, ItemKind
+from praxis.protocol.session import SessionOptions
 from praxis.store.log import ItemEntry, Store
 from praxis.store.memory import cas_put_metadata, get_metadata, read_state_verified
 from praxis.store.turns import create_turn, get_turn, list_turns
@@ -51,7 +52,7 @@ def _source_history(
     async def seed() -> tuple[str, str]:
         session = open_session(
             workspace, ScriptedAdapter([_response("Use the Kestrel test target.")]),
-            thread_id=thread, db_path=db_path, budget=budget,
+            thread_id=thread, db_path=db_path, options=SessionOptions(budget=budget),
         )
         try:
             result = await session.submit("The workspace uses Kestrel as a test target.")
@@ -197,7 +198,7 @@ def test_generate_off_does_not_enqueue_on_memory_enabled_turn(workspace: Path) -
     async def run() -> None:
         session = open_session(
             workspace, ScriptedAdapter([_response("root completed")]),
-            enable_memory=True, consume_memory=False, thread_id="notes",
+            options=SessionOptions(enable_memory=True), role="job", thread_id="notes",
         )
         try:
             state = {**memory_module.initial_state(), "generate_memories": False}
@@ -730,7 +731,7 @@ def test_model_visible_memory_requires_the_database_workspace(tmp_path: Path, cu
             ]
         )
         session = open_session(workspace, adapter, db_path=db, thread_id=thread,
-                               enable_memory=True, consume_memory=False)
+                               options=SessionOptions(enable_memory=True), role="job")
         try:
             assert (await session.submit("Read memory")).status == TurnStatus.COMPLETED
             assert adapter.last_request is not None

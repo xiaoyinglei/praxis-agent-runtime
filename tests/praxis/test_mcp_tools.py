@@ -177,7 +177,6 @@ def _ctx(
         permissions=PermissionContext(workspace=str(workspace), policy=effective, mode=mode),  # type: ignore[arg-type]
         turn_id=turn.turn_id,
         thread_id="thread-1",
-        policy_revision=effective.revision,
     )
 
 

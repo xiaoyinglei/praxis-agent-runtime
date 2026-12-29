@@ -14,6 +14,7 @@ import inspect
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
+from functools import cached_property
 from pathlib import Path
 from sqlite3 import Connection
 from typing import cast
@@ -87,14 +88,13 @@ _SHARED_EFFECTS = frozenset({ToolEffect.READ_WORKSPACE, ToolEffect.EXECUTE_PROCE
 # 外部化时 item 里保留的头部片段上限(字节;按 UTF-8 边界切,见 _finalize)。
 _ARTIFACT_HEAD_BYTES = 2_048
 
-# 沙箱编译/清理的注入签名(core 内类型别名,adapters.sandbox 结构匹配;
-# core 不 import adapters——compiler/finalizer 由 composition 经 ExecCtx/TurnDeps 注入)。
+# The session binds the platform sandbox once and reuses it for each dispatch.
 type SandboxCompiler = Callable[[PermissionContext, ResolvedUse, Path], SandboxSpec]
 type SandboxFinalizer = Callable[[SandboxSpec, Path], None]
 
 
 @dataclass(frozen=True)
-class ExecCtx:
+class DispatchContext:
     """Runtime bindings shared by every tool in one declaration window."""
 
     store: Store
@@ -104,7 +104,6 @@ class ExecCtx:
     permissions: PermissionContext
     turn_id: str
     thread_id: str
-    policy_revision: str
     compile_sandbox: SandboxCompiler | None = None
     finalize_sandbox: SandboxFinalizer | None = None
     # Without a store, oversized results keep only a UTF-8-safe preview.
@@ -119,6 +118,19 @@ class ExecCtx:
     delivery_enabled: bool = False
     discoverable_names: frozenset[str] = frozenset()
     parent_dispatch: str | None = None
+
+    @cached_property
+    def policy_revision(self) -> str:
+        """A new permission snapshot always gets its own approval revision."""
+        return self.permissions.policy.revision
+
+    def verify_authority(self) -> None:
+        """Recheck the channel after a wait. Dispatch also checks it inside the write transaction."""
+        if self.authorize_dispatch is not None:
+            self.store.snapshot(self.authorize_dispatch)
+
+
+ExecCtx = DispatchContext  # Compatibility for existing low-level callers.
 
 
 def _bounded(message: str) -> str:
@@ -262,7 +274,7 @@ def tool_result_entry(
     return ItemEntry(kind=ItemKind.TOOL_RESULT, payload=payload)
 
 
-def _policy_snapshot(ctx: ExecCtx) -> dict[str, object]:
+def _policy_snapshot(ctx: DispatchContext) -> dict[str, object]:
     permissions = ctx.permissions
     return {
         "policy": permissions.policy.model_dump(mode="json"),
@@ -277,7 +289,7 @@ def _policy_snapshot(ctx: ExecCtx) -> dict[str, object]:
 
 
 def _append_result_item(
-    ctx: ExecCtx,
+    ctx: DispatchContext,
     result: Receipt,
     *,
     declaration_seq: int,
@@ -343,7 +355,7 @@ def _matching_hook_specs(
 
 
 def _hook_request(
-    ctx: ExecCtx,
+    ctx: DispatchContext,
     call: BoundCall,
     tool_name: str,
     use: ResolvedUse,
@@ -368,7 +380,7 @@ def _hook_request(
 
 
 def _append_hook_item(
-    ctx: ExecCtx,
+    ctx: DispatchContext,
     *,
     invocation_id: str,
     event: HookEvent,
@@ -401,7 +413,7 @@ def _append_hook_item(
 
 
 async def settle_hook(
-    ctx: ExecCtx,
+    ctx: DispatchContext,
     hooks: HookSetup,
     spec: HookSpec,
     request: Mapping[str, JsonValue],
@@ -455,7 +467,7 @@ async def settle_hook(
 
 
 async def _pre_hook_decisions(
-    ctx: ExecCtx, hooks: HookSetup, prepared: _PreparedCall,
+    ctx: DispatchContext, hooks: HookSetup, prepared: _PreparedCall,
 ) -> tuple[HookDecision, ...]:
     """Pre-hooks can narrow permission. An allowed hook never grants permission."""
     call, tool, use = prepared.call, prepared.tool, prepared.use
@@ -479,7 +491,7 @@ async def _pre_hook_decisions(
 
 
 async def _apply_post_hooks(
-    ctx: ExecCtx,
+    ctx: DispatchContext,
     hooks: HookSetup,
     prepared: _PreparedCall,
     raw: ToolReturn,
@@ -524,7 +536,7 @@ def _bound_decision_valid(bound: Item, digest: str, policy_revision: str, declar
 
 
 def _pause_for_approval(
-    ctx: ExecCtx,
+    ctx: DispatchContext,
     prepared: _PreparedCall,
     *,
     decision: Decision,
@@ -596,11 +608,11 @@ def _pause_for_approval(
     return Receipt(call.call_id, call.name, ResultStatus.PAUSED)
 
 
-def _tool_state(ctx: ExecCtx, call: BoundCall) -> ToolState:
+def _tool_state(ctx: DispatchContext, call: BoundCall) -> ToolState:
     return ctx.store.snapshot(lambda conn: tool_state_tx(conn, ctx.turn_id, ctx.thread_id, call))
 
 
-def _cancel_refusal(ctx: ExecCtx, state: ToolState, call: BoundCall) -> Receipt | None:
+def _cancel_refusal(ctx: DispatchContext, state: ToolState, call: BoundCall) -> Receipt | None:
     return _cancelled_call(state, call)
 
 
@@ -623,7 +635,7 @@ class _ToolAwaitingReconciliationError(RuntimeError):
     """Dispatch was deferred while a preceding outcome is unresolved."""
 
 
-def _has_execution_hooks(ctx: ExecCtx, prepared: _PreparedCall) -> bool:
+def _has_execution_hooks(ctx: DispatchContext, prepared: _PreparedCall) -> bool:
     if ctx.hooks is None:
         return False
     name, effects = prepared.call.name, prepared.use.effects
@@ -633,7 +645,7 @@ def _has_execution_hooks(ctx: ExecCtx, prepared: _PreparedCall) -> bool:
     )
 
 
-def _supports_shared_execution(ctx: ExecCtx, prepared: _PreparedCall) -> bool:
+def _supports_shared_execution(ctx: DispatchContext, prepared: _PreparedCall) -> bool:
     tool, use = prepared.tool, prepared.use
     if not tool.concurrency_safe or not use.effects <= _SHARED_EFFECTS:
         return False
@@ -644,7 +656,7 @@ def _supports_shared_execution(ctx: ExecCtx, prepared: _PreparedCall) -> bool:
     return not _has_execution_hooks(ctx, prepared)
 
 
-def _reconciliation_safe(ctx: ExecCtx, prepared: _PreparedCall) -> bool:
+def _reconciliation_safe(ctx: DispatchContext, prepared: _PreparedCall) -> bool:
     """Only replay declared local reads while a prior outcome is unresolved."""
     return (
         prepared.tool.idempotent
@@ -655,9 +667,8 @@ def _reconciliation_safe(ctx: ExecCtx, prepared: _PreparedCall) -> bool:
 
 async def execute_batch(
     calls: Iterable[BoundCall],
-    ctx: ExecCtx,
+    ctx: DispatchContext,
     *,
-    verify_authority: Callable[[], None],
     reconciliation_pending: bool = False,
 ) -> list[Receipt]:
     """Admit in declaration order, keeping an exclusive barrier between shared groups."""
@@ -700,7 +711,7 @@ async def execute_batch(
             for task in running:
                 observe(task)
             running.clear()
-            verify_authority()
+            ctx.verify_authority()
 
     try:
         for call in calls:
@@ -710,7 +721,7 @@ async def execute_batch(
                 finished, running = await asyncio.wait(running, return_when=asyncio.FIRST_COMPLETED)
                 for task in finished:
                     observe(task)
-            verify_authority()
+            ctx.verify_authority()
             shared_dispatch = asyncio.get_running_loop().create_future()
             admission = _BatchAdmission(wait_for_earlier, lambda: reconciliation_pending, shared_dispatch)
             task = asyncio.create_task(execute_one(call, admission))
@@ -741,12 +752,13 @@ async def execute_batch(
                 await _drain_task(monitor)
 
 
-def _request_changed(
-    ctx: ExecCtx,
+def stale_request_scopes(
+    ctx: DispatchContext,
     call: BoundCall,
     tool: Tool,
     use: ResolvedUse,
-) -> Receipt | None:
+) -> tuple[str, ...] | None:
+    """Read current publication and steering. Even an empty scope tuple can be stale."""
     basis = call.request
     if basis is None:
         return None
@@ -764,6 +776,10 @@ def _request_changed(
         )
     ):
         return None
+    return tuple(current)
+
+
+def _record_request_change(ctx: DispatchContext, call: BoundCall, scopes: tuple[str, ...]) -> Receipt:
     status, _ = settlement_outcome(call.retry_of is not None, text_for="interrupted")
     result = _error_result(
         call,
@@ -776,12 +792,12 @@ def _request_changed(
         result,
         declaration_seq=call.declaration_seq,
         dispatch_item_id=call.retry_of.item_id if call.retry_of else None,
-        instruction_scopes=tuple(current),
+        instruction_scopes=scopes,
     )
     return result
 
 
-def _prepare_call(call: BoundCall, ctx: ExecCtx) -> _PreparedCall | Receipt:
+def _prepare_call(call: BoundCall, ctx: DispatchContext) -> _PreparedCall | Receipt:
     """Reject absent or hidden tools before entering extension validation."""
     tool = ctx.tools.get(call.name)
     if tool is None:
@@ -838,7 +854,7 @@ def _prepare_call(call: BoundCall, ctx: ExecCtx) -> _PreparedCall | Receipt:
     return _PreparedCall(call, tool, arguments, use, args_digest(arguments))
 
 
-def _bind_declaration(ctx: ExecCtx, call: BoundCall) -> BoundCall:
+def _bind_declaration(ctx: DispatchContext, call: BoundCall) -> BoundCall:
     """Only the committed declaration determines input, version grants and origin."""
 
     def read(conn: Connection) -> Item:
@@ -868,7 +884,7 @@ def _bind_declaration(ctx: ExecCtx, call: BoundCall) -> BoundCall:
 
 async def execute(
     call: BoundCall,
-    ctx: ExecCtx,
+    ctx: DispatchContext,
     *,
     admission: _BatchAdmission | None = None,
 ) -> Receipt:
@@ -899,8 +915,8 @@ async def execute(
     except (OSError, ValueError) as exc:
         return _record_error(ctx, call, "permission_denied", str(exc), status=ResultStatus.DENIED)
     if call.request and permission.tool_visible(tool, ctx.permissions):
-        if stale := _request_changed(ctx, call, tool, use):
-            return stale
+        if (scopes := stale_request_scopes(ctx, call, tool, use)) is not None:
+            return _record_request_change(ctx, call, scopes)
     bound, invalidation = _approval_state(ctx, call, tool, use, state)
     decisions: tuple[HookDecision, ...] | None = None
     if ctx.hooks is not None and invalidation is None:
@@ -921,7 +937,7 @@ async def execute(
 
 
 async def _execute_write(
-    ctx: ExecCtx,
+    ctx: DispatchContext,
     prepared: _PreparedCall,
     decisions: tuple[HookDecision, ...] | None,
 ) -> Receipt:
@@ -982,10 +998,10 @@ async def _execute_write(
 
 
 def _check_owned_write(
-    ctx: ExecCtx,
+    ctx: DispatchContext,
     prepared: _PreparedCall,
     decisions: tuple[HookDecision, ...] | None,
-) -> tuple[ExecCtx, ToolState, Receipt | None]:
+) -> tuple[DispatchContext, ToolState, Receipt | None]:
     call, tool, use = prepared.call, prepared.tool, prepared.use
     state = _tool_state(ctx, call)
     refusal = _cancel_refusal(ctx, state, call)
@@ -1027,20 +1043,19 @@ def _check_owned_write(
     return ctx, state, None
 
 
-def _refresh_permissions(ctx: ExecCtx) -> ExecCtx:
+def _refresh_permissions(ctx: DispatchContext) -> DispatchContext:
     if ctx.refresh_permissions is None:
         return ctx
-    permissions = ctx.refresh_permissions()
-    return replace(ctx, permissions=permissions, policy_revision=permissions.policy.revision)
+    return replace(ctx, permissions=ctx.refresh_permissions())
 
 
-def _potential_writer(ctx: ExecCtx, use: ResolvedUse) -> bool:
+def _potential_writer(ctx: DispatchContext, use: ResolvedUse) -> bool:
     return ToolEffect.WRITE_WORKSPACE in use.effects or (
         ctx.compile_sandbox is not None and ToolEffect.EXECUTE_PROCESS in use.effects
     )
 
 
-def _workspace_writer(ctx: ExecCtx, use: ResolvedUse) -> bool:
+def _workspace_writer(ctx: DispatchContext, use: ResolvedUse) -> bool:
     if ToolEffect.WRITE_WORKSPACE in use.effects:
         return True
     if not _potential_writer(ctx, use):
@@ -1055,7 +1070,7 @@ def _workspace_writer(ctx: ExecCtx, use: ResolvedUse) -> bool:
 
 
 def _approval_state(
-    ctx: ExecCtx,
+    ctx: DispatchContext,
     call: BoundCall,
     tool: Tool,
     use: ResolvedUse,
@@ -1091,7 +1106,7 @@ def _approval_state(
 
 
 def _approved_web_targets(
-    ctx: ExecCtx,
+    ctx: DispatchContext,
     call: BoundCall,
     tool: Tool,
     use: ResolvedUse,
@@ -1112,7 +1127,7 @@ def _approved_web_targets(
 
 
 def _dispatch_decision(
-    ctx: ExecCtx,
+    ctx: DispatchContext,
     prepared: _PreparedCall,
     bound: Item | None,
     invalidation: str | None,
@@ -1140,7 +1155,7 @@ def _dispatch_decision(
     return decision
 
 
-def _record_refusal(ctx: ExecCtx, prepared: _PreparedCall, decision: Decision, invalidated: bool) -> Receipt:
+def _record_refusal(ctx: DispatchContext, prepared: _PreparedCall, decision: Decision, invalidated: bool) -> Receipt:
     if decision.is_ask and ctx.parent_dispatch is None:
         return _pause_for_approval(ctx, prepared, decision=decision, invalidated=invalidated)
     return _record_error(
@@ -1150,7 +1165,7 @@ def _record_refusal(ctx: ExecCtx, prepared: _PreparedCall, decision: Decision, i
 
 
 def _record_error(
-    ctx: ExecCtx,
+    ctx: DispatchContext,
     call: BoundCall,
     code: str,
     message: str,
@@ -1164,7 +1179,7 @@ def _record_error(
 
 
 def _settle_refusal(
-    ctx: ExecCtx,
+    ctx: DispatchContext,
     call: BoundCall,
     result: Receipt,
     access: ResolvedUse | None = None,
@@ -1191,7 +1206,7 @@ class _ToolDispatchCancelledError(RuntimeError):
         self.result = result
 
 
-def _compile_sandbox(ctx: ExecCtx, prepared: _PreparedCall) -> SandboxSpec | Receipt | None:
+def _compile_sandbox(ctx: DispatchContext, prepared: _PreparedCall) -> SandboxSpec | Receipt | None:
     """Apply the execution floor even on resume. A refusal precedes any dispatch record."""
     call, use = prepared.call, prepared.use
     if denial := permission.safety_floor(prepared.tool, use, ctx.permissions):
@@ -1209,7 +1224,7 @@ def _compile_sandbox(ctx: ExecCtx, prepared: _PreparedCall) -> SandboxSpec | Rec
 
 
 def _dispatch_entry(
-    ctx: ExecCtx,
+    ctx: DispatchContext,
     prepared: _PreparedCall,
     state: ToolState,
     write_fd: int | None,
@@ -1257,7 +1272,7 @@ def _dispatch_entry(
     return replace(entry, payload=payload)
 
 
-def _authorize_dispatch_tx(conn: Connection, ctx: ExecCtx, call: BoundCall, state: ToolState) -> None:
+def _authorize_dispatch_tx(conn: Connection, ctx: DispatchContext, call: BoundCall, state: ToolState) -> None:
     """Check the current declaration, approval and user input inside the append transaction."""
     if ctx.authorize_dispatch is not None:
         ctx.authorize_dispatch(conn)
@@ -1299,7 +1314,7 @@ class _CommittedDispatch:
 
 
 def _commit_dispatch(
-    ctx: ExecCtx,
+    ctx: DispatchContext,
     prepared: _PreparedCall,
     state: ToolState,
     entry: ItemEntry,
@@ -1352,7 +1367,7 @@ def _commit_dispatch(
 
 
 def _execution_context(
-    ctx: ExecCtx,
+    ctx: DispatchContext,
     prepared: _PreparedCall,
     dispatch: _CommittedDispatch,
     entry: ItemEntry,
@@ -1458,7 +1473,7 @@ def _execution_context(
 
 
 async def _dispatch(
-    ctx: ExecCtx,
+    ctx: DispatchContext,
     prepared: _PreparedCall,
     state: ToolState,
     *,
@@ -1492,8 +1507,8 @@ async def _dispatch(
             )
         # A hook, writer lease or checkpoint may have yielded since the initial check.
         if write_fd is not None or ctx.hooks is not None:
-            if stale := _request_changed(ctx, call, tool, use):
-                return stale
+            if (scopes := stale_request_scopes(ctx, call, tool, use)) is not None:
+                return _record_request_change(ctx, call, scopes)
         policy = _policy_snapshot(ctx)
         policy_version = ctx.store.transact(lambda conn: snapshot(conn, policy))
         grant: dict[str, JsonValue] = {
@@ -1529,8 +1544,8 @@ async def _dispatch(
             await admission.wait_for_earlier()
         if refusal := _cancel_refusal(ctx, _tool_state(ctx, call), call):
             return refusal
-        if stale := _request_changed(ctx, call, tool, use):
-            return stale
+        if (scopes := stale_request_scopes(ctx, call, tool, use)) is not None:
+            return _record_request_change(ctx, call, scopes)
         return _record_refusal(
             ctx,
             prepared,

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 import time
-from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+from collections.abc import AsyncIterator, Mapping, Sequence
 from sqlite3 import Connection
 from typing import TYPE_CHECKING, Literal, cast
 from uuid import uuid4
@@ -14,7 +14,6 @@ from praxis.protocol.events import ModelOutputDelta, ModelOutputPreview, ModelRe
 from praxis.protocol.items import Item, ItemKind
 from praxis.protocol.json import JsonValue
 from praxis.protocol.models import (
-    ModelAdapter,
     ModelEvent,
     ModelReasoningDelta,
     ModelResponse,
@@ -31,8 +30,9 @@ from praxis.store.log import ItemEntry
 from praxis.store.tool_records import snapshot
 
 if TYPE_CHECKING:
+    from praxis.core.pipeline import DispatchContext
     from praxis.core.request import PreparedRequest
-    from praxis.core.turn import TurnDeps, TurnState
+    from praxis.core.session import SessionModel
 
 
 def model_response_entry(
@@ -130,7 +130,7 @@ def _model_attempt_entry(record: AttemptRecord) -> ItemEntry:
 
 
 def persist_attempts(
-    deps: TurnDeps, state: TurnState, attempts: Sequence[AttemptRecord], start_index: int
+    ctx: DispatchContext, attempts: Sequence[AttemptRecord], start_index: int
 ) -> None:
     """把机制新追加的尝试记录写成 model_attempt item,并 emit 重试提示。
 
@@ -140,14 +140,14 @@ def persist_attempts(
     new_records = list(attempts[start_index:])
     if not new_records:
         return
-    deps.store.append_items(
-        state.thread_id, state.turn_id, [_model_attempt_entry(record) for record in new_records]
+    ctx.store.append_items(
+        ctx.thread_id, ctx.turn_id, [_model_attempt_entry(record) for record in new_records]
     )
     for record in new_records:
         if record.outcome == "failed" and record.retry_at is not None:
-            deps.bus.emit(
+            ctx.bus.emit(
                 ModelRetried(
-                    turn_id=state.turn_id,
+                    turn_id=ctx.turn_id,
                     attempt=record.attempt,
                     kind=record.kind,
                     retry_at=record.retry_at,
@@ -155,39 +155,39 @@ def persist_attempts(
             )
 
 
-def emit_output_deltas(deps: TurnDeps, state: TurnState, events: Sequence[ModelEvent]) -> None:
+def emit_output_deltas(ctx: DispatchContext, events: Sequence[ModelEvent]) -> None:
     """最终成功那次尝试的增量按序 emit 一次;失败尝试的帧从不出现。"""
     for event in events:
         if isinstance(event, ModelTextDelta) and event.text:
-            deps.bus.emit(ModelOutputDelta(turn_id=state.turn_id, kind="text", text=event.text))
+            ctx.bus.emit(ModelOutputDelta(turn_id=ctx.turn_id, kind="text", text=event.text))
         elif isinstance(event, ModelReasoningDelta) and event.text:
-            deps.bus.emit(
-                ModelOutputDelta(turn_id=state.turn_id, kind="reasoning", text=event.text)
+            ctx.bus.emit(
+                ModelOutputDelta(turn_id=ctx.turn_id, kind="reasoning", text=event.text)
             )
         elif isinstance(event, ModelToolCallDelta) and event.arguments_fragment:
-            deps.bus.emit(
+            ctx.bus.emit(
                 ModelOutputDelta(
-                    turn_id=state.turn_id, kind="tool_arguments", text=event.arguments_fragment
+                    turn_id=ctx.turn_id, kind="tool_arguments", text=event.arguments_fragment
                 )
             )
 
 
 async def preview_stream(
-    deps: TurnDeps, state: TurnState, adapter: ModelAdapter, request: WireRequest, attempt: str,
+    ctx: DispatchContext, model: SessionModel, request: WireRequest, attempt: str,
 ) -> AsyncIterator[ModelEvent]:
-    live = deps.bus.previews_requested
+    live = ctx.bus.previews_requested
     prompt_tokens = (
-        deps.measure_tokens(request) if live and deps.measure_tokens is not None
+        model.measure_tokens(request) if live and model.measure_tokens is not None
         else request.prompt_tokens
     )
     initial = Usage(prompt_tokens, 0, source="estimated") if prompt_tokens is not None else None
-    deps.bus.emit(ModelOutputPreview(state.turn_id, attempt, "start", usage=initial))
+    ctx.bus.emit(ModelOutputPreview(ctx.turn_id, attempt, "start", usage=initial))
     completed = False
     output_bytes = reasoning_bytes = 0
     last_activity: Literal["reasoning", "tool_arguments", "answering"] | None = None
     next_update = 0.0
     try:
-        async for frame in adapter.stream(request):
+        async for frame in model.require_adapter().stream(request):
             if live and isinstance(frame, (ModelTextDelta, ModelReasoningDelta, ModelToolCallDelta)):
                 activity: Literal["reasoning", "tool_arguments", "answering"]
                 if isinstance(frame, ModelReasoningDelta):
@@ -207,30 +207,28 @@ async def preview_stream(
                         prompt_tokens or 0, (output_bytes + 3) // 4,
                         reasoning_tokens=(reasoning_bytes + 3) // 4, source="estimated",
                     ) if prompt_tokens is not None else None
-                    deps.bus.emit(ModelOutputPreview(
-                        state.turn_id, attempt, "progress", activity=activity, usage=estimated,
+                    ctx.bus.emit(ModelOutputPreview(
+                        ctx.turn_id, attempt, "progress", activity=activity, usage=estimated,
                     ))
                     last_activity = activity
                     next_update = now + 0.2
             if isinstance(frame, ModelTextDelta) and frame.text:
-                deps.bus.emit(ModelOutputPreview(state.turn_id, attempt, "text", frame.text))
+                ctx.bus.emit(ModelOutputPreview(ctx.turn_id, attempt, "text", frame.text))
             yield frame
         completed = True
     finally:
         if not completed:
-            deps.bus.emit(ModelOutputPreview(state.turn_id, attempt, "discard"))
+            ctx.bus.emit(ModelOutputPreview(ctx.turn_id, attempt, "discard"))
 
 
 async def sample_step(
-    deps: TurnDeps,
-    state: TurnState,
-    adapter: ModelAdapter,
+    ctx: DispatchContext,
+    model: SessionModel,
     request: PreparedRequest,
     *,
     observed_seq: int,
     attempts: list[AttemptRecord],
     use_tail: bool,
-    authorize_dispatch: Callable[[Connection], None] | None,
 ) -> tuple[ModelResponse, int]:
     """Settle the provider attempt and commit its declaration window before returning calls."""
     dispatched_at = 0.0
@@ -240,42 +238,42 @@ async def sample_step(
 
     def settle_failure(previous: AttemptRecord) -> None:
         nonlocal claim_id, start_index
-        if claim_id is not None and deps.budget is not None:
-            deps.budget.fail_model(claim_id, not_sent=proven_not_sent(previous))
+        if claim_id is not None and ctx.budget is not None:
+            ctx.budget.fail_model(claim_id, not_sent=proven_not_sent(previous))
             claim_id = None
-        persist_attempts(deps, state, attempts, start_index)
+        persist_attempts(ctx, attempts, start_index)
         start_index = len(attempts)
 
     def stream_factory() -> AsyncIterator[ModelEvent]:
         nonlocal claim_id, dispatched_at, preview_attempt
-        if deps.budget is not None:
-            claim_id = deps.budget.start_model(
+        if ctx.budget is not None:
+            claim_id = ctx.budget.start_model(
                 request.wire,
                 use_tail=use_tail and not dispatched_at,
-                authorize_dispatch=authorize_dispatch,
+                authorize_dispatch=ctx.authorize_dispatch,
             )
-        elif authorize_dispatch is not None:
-            deps.store.snapshot(authorize_dispatch)
+        else:
+            ctx.verify_authority()
         dispatched_at = time.time()
         preview_attempt = uuid4().hex
-        return preview_stream(deps, state, adapter, request.wire, preview_attempt)
+        return preview_stream(ctx, model, request.wire, preview_attempt)
 
-    if deps.retry_stream is None:
+    if model.retry_stream is None:
         try:
             events = await collect_events(stream_factory())
         except Exception as exc:
-            if deps.budget is not None:
-                deps.budget.fail_model_exception(claim_id, exc)
+            if ctx.budget is not None:
+                ctx.budget.fail_model_exception(claim_id, exc)
             raise
     else:
         floor = clock_floor(attempts, time.time())
         try:
-            if deps.budget is None:
-                events = await deps.retry_stream(stream_factory, attempts, floor)
+            if ctx.budget is None:
+                events = await model.retry_stream(stream_factory, attempts, floor)
             else:
-                events = await deps.retry_stream(stream_factory, attempts, floor, on_failure=settle_failure)
+                events = await model.retry_stream(stream_factory, attempts, floor, on_failure=settle_failure)
         except Exception:
-            persist_attempts(deps, state, attempts, start_index)
+            persist_attempts(ctx, attempts, start_index)
             raise
         output_started = any(
             isinstance(event, (ModelTextDelta, ModelReasoningDelta, ModelToolCallDelta)) for event in events
@@ -290,7 +288,7 @@ async def sample_step(
                 outcome="ok",
             )
         )
-        persist_attempts(deps, state, attempts, start_index)
+        persist_attempts(ctx, attempts, start_index)
 
     def save_tools(conn: Connection) -> None:
         visible = {tool.definition.name for tool in request.tools.candidate_tools}
@@ -300,9 +298,9 @@ async def sample_step(
             if tool.config_snapshot is not None:
                 snapshot(conn, tool.config_snapshot)
 
-    deps.store.transact(save_tools)
+    ctx.store.transact(save_tools)
     response = assemble_model_events(events)
-    emit_output_deltas(deps, state, events)
+    emit_output_deltas(ctx, events)
     # Keep incomplete or malformed declarations for audit without executing any of them.
     entries = [
         model_response_entry(
@@ -314,19 +312,19 @@ async def sample_step(
         )
     ]
     appended = (
-        deps.budget.settle_model(claim_id, response.usage, entries)
-        if deps.budget is not None
-        else deps.store.append_items(state.thread_id, state.turn_id, entries)
+        ctx.budget.settle_model(claim_id, response.usage, entries)
+        if ctx.budget is not None
+        else ctx.store.append_items(ctx.thread_id, ctx.turn_id, entries)
     )
     window_seq = appended[0].seq
-    deps.bus.emit(
+    ctx.bus.emit(
         ModelOutputPreview(
-            state.turn_id,
+            ctx.turn_id,
             preview_attempt,
             "commit",
             response_seq=window_seq,
             usage=response.usage,
         )
     )
-    deps.bus.emit(ModelResponseReceived(turn_id=state.turn_id, content_preview=response.content[:200]))
+    ctx.bus.emit(ModelResponseReceived(turn_id=ctx.turn_id, content_preview=response.content[:200]))
     return response, window_seq

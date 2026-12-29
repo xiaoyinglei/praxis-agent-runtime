@@ -101,6 +101,7 @@ from praxis.protocol.models import (  # noqa: E402
 )
 from praxis.protocol.policy import NetworkPolicy, PermissionPolicy  # noqa: E402
 from praxis.protocol.sandbox import ToolExecContext  # noqa: E402
+from praxis.protocol.session import SessionOptions  # noqa: E402
 from praxis.protocol.tools import (  # noqa: E402
     CancellationMode,
     InterruptBehavior,
@@ -435,7 +436,7 @@ async def _amain_matrix(workspace: Path, scripts: Mapping[str, Any], thread_id: 
         router,
         thread_id=thread_id,
         enable_subagents=True,
-        budget=Limits(**scripts.get("budget", {})),
+        options=SessionOptions(budget=Limits(**scripts.get("budget", {}))),
         extra_tools=extra,
         policy=PermissionPolicy(network=NetworkPolicy(decision="allow")),
     )

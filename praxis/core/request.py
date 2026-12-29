@@ -25,12 +25,12 @@ from praxis.core.tool_discovery import StepTools, tool_revision
 from praxis.core.working_state import WorkingState
 from praxis.protocol.items import Item, ItemKind
 from praxis.protocol.json import JsonValue
-from praxis.protocol.models import ModelAdapter, ModelMessage, WireRequest
+from praxis.protocol.models import ModelMessage, WireRequest
 from praxis.protocol.permission import PermissionContext
 from praxis.protocol.tools import ToolSource
 
 if TYPE_CHECKING:
-    from praxis.core.turn import TurnDeps
+    from praxis.core.turn import ModelTurn
 
 _CAPACITY_NOTICE = (
     "\nSome selected tool definitions exceed the available context. Only published tools are callable. "
@@ -93,8 +93,7 @@ class PreparedRequest:
 class RequestBuilder:
     """Rebuild a step against a candidate history or a smaller set of definitions."""
 
-    deps: TurnDeps
-    adapter: ModelAdapter
+    deps: ModelTurn
     work: WorkingState
     permissions: PermissionContext
     plan_item: Item | None
@@ -102,19 +101,22 @@ class RequestBuilder:
 
     def _instructions(self, builtins: set[str], basis: dict[str, JsonValue]) -> str:
         deps, work = self.deps, self.work
-        project, facts = project_instructions(deps.workspace, deps.tools.get("read"), self.permissions, work.scopes)
+        ctx = deps.dispatch
+        project, facts = project_instructions(ctx.workspace, ctx.tools.get("read"), self.permissions, work.scopes)
         basis["instruction_versions"] = facts
         system = deps.system_prompt
         role = "off"
-        if deps.use_agent_instructions:
+        if system is None:
             role, collaboration = collaboration_instructions(
                 self.permissions,
                 builtins,
                 slots=work.worker_slots,
                 worker_mode=deps.worker_mode,
             )
-            system = execution_instructions(self.permissions, builtins, collaboration=collaboration) + system
-        if deps.use_agent_instructions or self.permissions.external_read_dirs:
+            system = execution_instructions(self.permissions, builtins, collaboration=collaboration)
+            if deps.completion_prompt:
+                system += "\n\n" + deps.completion_prompt
+        if deps.system_prompt is None or self.permissions.external_read_dirs:
             system += read_scope_instructions(self.permissions, builtins)
         system += project
         if role != "off":
@@ -166,7 +168,7 @@ class RequestBuilder:
             deps.command_status if "manage_command" in builtins else None,
             deps.skills_catalog if "invoke_skill" in builtins else None,
             can_read_artifacts=reader,
-            skill_chars=min(8192, (deps.context_window_tokens or 65536) // 8),
+            skill_chars=min(8192, (deps.model.context_window_tokens or 65536) // 8),
         )
         if reader:
             history = _history_notes(work.turn_id, visible, self.plan_item, repeated)
@@ -177,14 +179,10 @@ class RequestBuilder:
         # A low-level caller can inject standalone context without a registry.
         # Session only supplies navigation for configured tools.
         enriched: Sequence[ModelMessage] = messages
-        if deps.skills_catalog is not None and ("invoke_skill" in builtins or not deps.tools):
+        if deps.skills_catalog is not None and ("invoke_skill" in builtins or not deps.dispatch.tools):
             enriched = append_skill_catalog(enriched, deps.skills_catalog)
-        if "read_memory" in builtins or not deps.tools:
-            navigation = deps.memory_navigation
-            if callable(navigation):
-                navigation = navigation()
-            if navigation is not None:
-                enriched = append_memory_navigation(enriched, navigation)
+        if deps.load_memory_navigation is not None and ("read_memory" in builtins or not deps.dispatch.tools):
+            enriched = append_memory_navigation(enriched, deps.load_memory_navigation())
         return enriched
 
     def build(self, items: Sequence[Item], tools: StepTools, *, capacity_notice: bool = False) -> PreparedRequest:
@@ -203,10 +201,11 @@ class RequestBuilder:
         builtins = {t.definition.name for t in tools.candidate_tools if t.source == ToolSource.BUILTIN}
         messages = self._messages(items, builtins, basis, capacity_notice)
         definitions = [t.definition for t in tools.candidate_tools]
-        request = self.adapter.build_request(messages, definitions, self.deps.model_settings)
+        model = self.deps.model
+        request = model.require_adapter().build_request(messages, definitions, self.deps.model_settings)
         count = None
-        if (self.deps.compact_limit_tokens or self.deps.context_window_tokens) and self.deps.measure_tokens:
-            count = self.deps.measure_tokens(request)
+        if (model.compact_limit_tokens or model.context_window_tokens) and model.measure_tokens:
+            count = model.measure_tokens(request)
             basis["input_estimate"] = count
         return PreparedRequest(request, tools, basis, count)
 

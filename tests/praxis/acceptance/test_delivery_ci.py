@@ -25,6 +25,7 @@ from praxis.interfaces.sdk import (
     open_session,
     open_session_controls,
 )
+from praxis.protocol.session import SessionOptions
 from praxis.tools.builtins.child_env import child_env
 from tests.praxis.acceptance.test_background_host import HostCLI
 from tests.praxis.test_channel_outbox import _host, _loopback_provider, _wait
@@ -61,7 +62,7 @@ async def _make_delivery(root: Path, thread: str, branch: str) -> str:
         ),
         ModelResponse("ready", (), Usage(1, 1), "stop"),
     ]
-    writer = open_session(root, ScriptedAdapter(frames), thread_id=thread, enable_delivery=True)
+    writer = open_session(root, ScriptedAdapter(frames), thread_id=thread, options=SessionOptions(enable_delivery=True))
     try:
         work = await writer.submit("Create the delivery file")
         assert work.status is TurnStatus.COMPLETED
@@ -337,7 +338,9 @@ def test_a_channel_turn_cannot_prepare_a_different_registered_principal(
                 ),
                 ModelResponse("done", (), Usage(1, 1), "stop"),
             ]
-            session = open_session(root, ScriptedAdapter(frames), thread_id=thread, enable_delivery=True)
+            session = open_session(
+                root, ScriptedAdapter(frames), thread_id=thread, options=SessionOptions(enable_delivery=True)
+            )
             try:
                 job = await HostJobs(session).run(accepted["job_id"])
                 result, = [

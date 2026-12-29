@@ -34,8 +34,9 @@ from praxis.core.context import build_context, checkpoint_digest, elide_old_tool
 from praxis.core.context_window import ContextWindow
 from praxis.core.events import EventBus
 from praxis.core.recovery import classify_pending
+from praxis.core.session import SessionModel
 from praxis.core.statemachine import TurnStatus
-from praxis.core.turn import TurnDeps, TurnState, run_turn
+from praxis.core.turn import ModelTurn, TurnIdentity, run_turn
 from praxis.protocol.items import Item, ItemKind
 from praxis.protocol.json import thaw_json
 from praxis.protocol.models import (
@@ -46,13 +47,11 @@ from praxis.protocol.models import (
     Usage,
     WireRequest,
 )
-from praxis.protocol.permission import PermissionContext
-from praxis.protocol.policy import PermissionPolicy
 from praxis.protocol.tools import ToolDefinition
 from praxis.store.artifacts import ArtifactStore
 from praxis.store.log import ItemEntry, Store
 from praxis.store.turns import create_turn
-from tests.praxis.tool_facts import allow_permission, append_history
+from tests.praxis.tool_facts import allow_permission, append_history, turn_context
 
 THREAD = "thread-1"
 TURN = "turn-1"
@@ -916,19 +915,11 @@ def _turn_deps(
     adapter: ScriptedAdapter,
     *,
     compact_limit_tokens: int | None,
-) -> TurnDeps:
-    return TurnDeps(
-        store=store,
-        bus=bus,
-        adapter=adapter,
-        tools={},
-        permissions=PermissionContext(
-            workspace=str(workspace), policy=PermissionPolicy(), mode="never"
-        ),
-        workspace=workspace,
+) -> ModelTurn:
+    return ModelTurn(
+        dispatch=turn_context(store, bus, workspace, TurnIdentity(TURN, THREAD), mode="never"),
+        model=SessionModel(adapter=adapter, compact_limit_tokens=compact_limit_tokens, measure_tokens=_measure),
         system_prompt="test system prompt",
-        compact_limit_tokens=compact_limit_tokens,
-        measure_tokens=_measure,
     )
 
 
@@ -977,7 +968,7 @@ def test_resume_projects_latest_saved_plan_after_its_tool_window_is_compacted(st
     ])
     adapter = ScriptedAdapter([_response("done")])
     deps = _turn_deps(store, bus, workspace, adapter, compact_limit_tokens=None)
-    assert asyncio.run(run_turn(deps, TurnState(TURN, THREAD))).status is TurnStatus.COMPLETED
+    assert asyncio.run(run_turn(deps)).status is TurnStatus.COMPLETED
     assert adapter.last_request is not None
     assert [
         message.content for message in adapter.last_request.messages if "recorded task plan" in message.content
@@ -1001,7 +992,7 @@ def test_run_turn_compacts_at_most_once_then_completes(
     adapter = ScriptedAdapter([_response("COMPACTED"), _response("done")])
 
     deps = _turn_deps(store, bus, workspace, adapter, compact_limit_tokens=1)
-    result = asyncio.run(run_turn(deps, TurnState(TURN, THREAD)))
+    result = asyncio.run(run_turn(deps))
 
     assert result.status is TurnStatus.COMPLETED
     assert result.output == "done"
@@ -1024,7 +1015,7 @@ def test_run_turn_without_compact_limit_keeps_item_sequence(
     adapter = ScriptedAdapter([_response("done")])
 
     deps = _turn_deps(store, bus, workspace, adapter, compact_limit_tokens=None)
-    result = asyncio.run(run_turn(deps, TurnState(TURN, THREAD)))
+    result = asyncio.run(run_turn(deps))
 
     assert result.status is TurnStatus.COMPLETED
     kinds = [item.kind for item in store.read_items(THREAD)]
@@ -1053,7 +1044,7 @@ def test_turn_read_chain_elides_old_tool_outputs(
     adapter = ScriptedAdapter([_response("done")])
 
     deps = _turn_deps(store, bus, workspace, adapter, compact_limit_tokens=None)
-    result = asyncio.run(run_turn(deps, TurnState(TURN, THREAD)))
+    result = asyncio.run(run_turn(deps))
 
     assert result.status is TurnStatus.COMPLETED
     assert adapter.last_request is not None
@@ -1228,7 +1219,7 @@ def test_reopened_window_orders_retained_plan_before_new_instructions_and_live_t
     )).compacted
     adapter = ScriptedAdapter([_response("done")])
     deps = _turn_deps(store, bus, workspace, adapter, compact_limit_tokens=None)
-    assert asyncio.run(run_turn(deps, TurnState(TURN, THREAD))).status is TurnStatus.COMPLETED
+    assert asyncio.run(run_turn(deps)).status is TurnStatus.COMPLETED
     messages = adapter.last_request.messages
     assert [m.role for m in messages[-3:]] == ["user", "assistant", "tool"]
     assert messages[-3].content == "Keep both exports"
@@ -1477,7 +1468,7 @@ def test_actual_request_rejects_growth_and_keeps_original(store, bus, workspace)
     create_turn(store, turn_id=TURN, thread_id=THREAD, binding={})
     adapter = ScriptedAdapter([_response("expansion " * 900), _response("done")])
     deps = _turn_deps(store, bus, workspace, adapter, compact_limit_tokens=1)
-    result = asyncio.run(run_turn(deps, TurnState(TURN, THREAD)))
+    result = asyncio.run(run_turn(deps))
     assert result.output == "done"
     assert [m.content for m in adapter.last_request.messages].count("short") == len(items)
     assert not any(i.kind in (ItemKind.SUMMARY, ItemKind.COMPACTION_BOUNDARY) for i in store.read_items(THREAD))
@@ -1505,10 +1496,13 @@ def test_segmented_summary_only_commits_complete_history(store, bus, workspace):
             return _response("part")
 
     adapter = SegmentAdapter([_response("done")])
-    deps = replace(_turn_deps(store, bus, workspace, adapter, compact_limit_tokens=500),
-                   context_window_tokens=4096, summary_prompt_max_chars=4096,
-                   model_settings=ModelSettings(max_output_tokens=512))
-    result = asyncio.run(run_turn(deps, TurnState(TURN, THREAD)))
+    deps = _turn_deps(store, bus, workspace, adapter, compact_limit_tokens=500)
+    deps = replace(
+        deps,
+        model=replace(deps.model, context_window_tokens=4096, summary_prompt_max_chars=4096),
+        model_settings=ModelSettings(max_output_tokens=512),
+    )
+    result = asyncio.run(run_turn(deps))
     assert result.output == "done"
     assert 1 < len(prompts) <= 32 and all(len(p) <= 4096 for p in prompts)
     assert all("Correction" not in p for p in prompts)
@@ -1538,9 +1532,9 @@ def test_reactive_overflow_shrinks_request_before_retry(store, bus, workspace):
                 yield event
 
     adapter = Overflow([_response("summary"), _response("done")])
-    deps = replace(_turn_deps(store, bus, workspace, adapter, compact_limit_tokens=9000),
-                   context_window_tokens=100_000)
-    result = asyncio.run(run_turn(deps, TurnState(TURN, THREAD)))
+    deps = _turn_deps(store, bus, workspace, adapter, compact_limit_tokens=9000)
+    deps = replace(deps, model=replace(deps.model, context_window_tokens=100_000))
+    result = asyncio.run(run_turn(deps))
     assert result.output == "done" and len(sizes) == 3 and sizes[-1] < sizes[0]
 
 
@@ -1719,7 +1713,7 @@ def test_provider_overflow_does_not_retry_unchanged_protected_input(store, bus, 
             yield
 
     deps = _turn_deps(store, bus, workspace, AlwaysFull([]), compact_limit_tokens=9999)
-    result = asyncio.run(run_turn(deps, TurnState(TURN, THREAD)))
+    result = asyncio.run(run_turn(deps))
     assert result.status == TurnStatus.INTERRUPTED and result.reason == "context_overflow_no_progress"
     assert len(attempts) == 1
 
@@ -1743,11 +1737,18 @@ def test_hard_limit_makes_progress_across_mixed_groups(store, bus, workspace, sh
             return _response("short recap " * 19 if shape == "many" else "part")
 
     adapter = Segments([_response("done")])
-    deps = replace(_turn_deps(store, bus, workspace, adapter, compact_limit_tokens=500),
-                   context_window_tokens=4096, summary_max_output_tokens=512,
-                   summary_prompt_max_chars=1024 if shape == "many" else 4096,
-                   model_settings=ModelSettings(max_output_tokens=512))
-    result = asyncio.run(run_turn(deps, TurnState(TURN, THREAD)))
+    deps = _turn_deps(store, bus, workspace, adapter, compact_limit_tokens=500)
+    deps = replace(
+        deps,
+        model=replace(
+            deps.model,
+            context_window_tokens=4096,
+            summary_max_output_tokens=512,
+            summary_prompt_max_chars=1024 if shape == "many" else 4096,
+        ),
+        model_settings=ModelSettings(max_output_tokens=512),
+    )
+    result = asyncio.run(run_turn(deps))
     assert result.output == "done"
     live, _ = store.snapshot(lambda conn: ContextWindow(THREAD).advance(conn, TURN))
     assert sum(i.kind == ItemKind.SUMMARY for i in live) == 1

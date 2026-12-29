@@ -76,20 +76,24 @@ def test_pick_uses_personal_alias_exact_connection_and_remote_model_without_regi
     bridge, root, host = source
     original = (host / "models.yaml").read_bytes()
 
-    def inspect_session(*args, **kwargs):
-        spec = kwargs["config_store"].resolve_spec(kwargs["model"])
+    def inspect_model(spec, credential, **kwargs):
+        assert credential == "opaque-value"
         assert spec.model_id == "chosen-personal"
         assert spec.wire_model_id == "actual-remote-model"
         assert spec.base_url == "https://models.example.test/compatible/v1"
         assert spec.api_key_env == "PERSONAL_TEST_KEY"
         assert spec.max_output_tokens == 4096
-        return "session"
+        return "bound-client"
 
     with (
         patch("bridge.resolve_model_credential", return_value="opaque-value"),
-        patch("bridge.open_session", side_effect=inspect_session),
+        patch("bridge.model_from_spec", side_effect=inspect_model) as bind,
+        patch("bridge.build_session", return_value="session") as build,
     ):
         assert bridge.model_session(root, "chosen", "ask", None, "chosen-personal", None) == "session"
+    bind.assert_called_once()
+    assert build.call_args.args == (root, "bound-client")
+    assert not {"config_store", "model_api_key", "model"}.intersection(build.call_args.kwargs)
     assert (host / "models.yaml").read_bytes() == original
     store = ModelConfigStore()
     try:
@@ -121,12 +125,14 @@ def test_missing_optional_flash_reviewer_does_not_block_the_selected_model(sourc
     with (
         patch("bridge.resolve_model_credential", return_value="opaque-value"),
         patch.object(bridge, "direct_config", side_effect=ValueError("No Flash credential")),
-        patch("bridge.open_session") as open_selected,
+        patch("bridge.model_from_spec") as bind,
+        patch("bridge.build_session") as open_selected,
     ):
         bridge.model_session(
             root, "chosen", "on-request", None, "chosen-personal", None, review_model="deepseek-flash"
         )
-    assert open_selected.call_args.kwargs["model"] == "chosen-personal"
+    assert bind.call_args.args[0].model_id == "chosen-personal"
+    assert open_selected.call_args.args[1] is bind.return_value
     assert open_selected.call_args.kwargs["approval_reviewer"] is None
 
 
@@ -139,15 +145,19 @@ def test_workspace_or_installation_dotenv_supplies_only_the_selected_credentials
     monkeypatch.delenv("PERSONAL_TEST_KEY", raising=False)
     (root / ".env").write_text("PERSONAL_TEST_KEY='workspace-secret'\n")
 
-    with patch("bridge.resolve_model_credential", return_value=None), patch("bridge.open_session") as session:
+    with (
+        patch("bridge.resolve_model_credential", return_value=None),
+        patch("bridge.model_from_spec") as bind,
+        patch("bridge.build_session"),
+    ):
         bridge.model_session(root, "chosen", "ask", None, "chosen-personal", None)
-        assert session.call_args.kwargs["model_api_key"] == "workspace-secret"
+        assert bind.call_args.args[1] == "workspace-secret"
         (root / ".env").unlink()
         bridge.model_session(root, "chosen", "ask", None, "chosen-personal", None)
-        assert session.call_args.kwargs["model_api_key"] == "installation-secret"
+        assert bind.call_args.args[1] == "installation-secret"
         with patch("bridge.resolve_model_credential", return_value="stored-secret"):
             bridge.model_session(root, "chosen", "ask", None, "chosen-personal", None)
-            assert session.call_args.kwargs["model_api_key"] == "stored-secret"
+            assert bind.call_args.args[1] == "stored-secret"
     assert "PERSONAL_TEST_KEY" not in os.environ
 
 
@@ -210,16 +220,24 @@ def test_resume_reuses_historical_alias_and_refuses_a_changed_wire_model(source)
     with (
         patch("bridge.resolve_model_credential", return_value="opaque-value"),
         patch.object(bridge, "controls", return_value=nullcontext(controls)),
-        patch("bridge.open_session") as session,
+        patch("bridge.model_from_spec") as bind,
+        patch("bridge.build_session") as session,
     ):
         bridge.model_session(root, "chosen", "ask", "historical", "a-selected-next-model", None)
-        assert session.call_args.kwargs["model"] == "chosen-personal"
+        assert bind.call_args.args[0].model_id == "chosen-personal"
+        assert session.call_args.args[1] is bind.return_value
         assert session.call_args.kwargs["resume_turn_id"] == "historical"
         session.reset_mock()
+        bind.reset_mock()
         turn.binding["model"] = "different-remote-model"
         with pytest.raises(ValueError, match="供应商模型已变更"):
             bridge.model_session(root, "chosen", "ask", "historical", "a-selected-next-model", None)
         session.assert_not_called()
+        turn.binding.update(model="actual-remote-model", model_endpoint_digest="different")
+        with pytest.raises(ValueError, match="服务地址"):
+            bridge.model_session(root, "chosen", "ask", "historical", "a-selected-next-model", None)
+        session.assert_not_called()
+        bind.assert_not_called()
 
 
 @pytest.mark.parametrize("version", [1, 2])

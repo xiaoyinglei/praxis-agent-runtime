@@ -56,6 +56,7 @@ from praxis.protocol.models import (
     collect_events,
 )
 from praxis.protocol.policy import NetworkPolicy, PathRule, PermissionPolicy
+from praxis.protocol.session import SessionOptions
 from praxis.protocol.tools import (
     CancellationMode,
     InterruptBehavior,
@@ -448,8 +449,12 @@ def test_delivery_requires_verification_after_last_child_apply(repo: Path) -> No
         ]
         holder: list[Any] = []
         session = open_session(
-            repo, _Router(frames, holder, marked), thread_id="parent",
-            completion_policy=CompletionPolicy(integrate_write_children=True, local_checks=("combined",)),
+            repo,
+            _Router(frames, holder, marked),
+            thread_id="parent",
+            options=SessionOptions(
+                completion_policy=CompletionPolicy(integrate_write_children=True, local_checks=("combined",))
+            ),
         )
         holder.append(session)
         try:

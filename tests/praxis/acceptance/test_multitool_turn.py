@@ -19,8 +19,10 @@ from praxis.adapters.models.scripted import ScriptedAdapter
 from praxis.adapters.sandbox.base import probe_backend
 from praxis.adapters.sandbox.compile import compile_sandbox, finalize_sandbox
 from praxis.core.events import EventBus
+from praxis.core.pipeline import DispatchContext
+from praxis.core.session import SessionModel
 from praxis.core.statemachine import TurnStatus
-from praxis.core.turn import TurnDeps, TurnState, run_turn
+from praxis.core.turn import ModelTurn, run_turn
 from praxis.protocol.items import ItemKind
 from praxis.protocol.messages import ToolCall
 from praxis.protocol.models import ModelResponse, Usage
@@ -83,26 +85,24 @@ def test_multitool_turn_end_to_end(tmp_path: Path) -> None:
                 _resp("文件已写入并验证:内容即 praxis phase1 acceptance"),
             ]
         )
-        deps = TurnDeps(
-            store=store,
-            bus=bus,
-            adapter=adapter,
-            tools=tools,
-            permissions=PermissionContext(
-                workspace=str(workspace),
-                # Task 4 迁移:真实 decide 下 bash 需 network allow(默认 ask 会第 2 步暂停)。
-                policy=PermissionPolicy(network=NetworkPolicy(decision="allow")),
-                mode="on-request",
-                # Task 7:真实 probe + compiler/finalizer 注入(darwin seatbelt)。
-                sandbox=probe_backend(),
-            ),
-            workspace=workspace,
+        permissions = PermissionContext(
+            workspace=str(workspace),
+            policy=PermissionPolicy(network=NetworkPolicy(decision="allow")),
+            mode="on-request",
+            sandbox=probe_backend(),
+        )
+        dispatch = DispatchContext(
+            store=store, bus=bus, workspace=workspace, turn_id=TURN_ID, thread_id=THREAD_ID,
+            tools=tools, permissions=permissions,
+            compile_sandbox=compile_sandbox, finalize_sandbox=finalize_sandbox,
+        )
+        deps = ModelTurn(
+            dispatch=dispatch,
+            model=SessionModel(adapter=adapter),
             system_prompt="你是验收 agent:按 write → bash → read 的顺序完成任务。",
-            compile_sandbox=compile_sandbox,
-            finalize_sandbox=finalize_sandbox,
         )
 
-        result = asyncio.run(run_turn(deps, TurnState(TURN_ID, THREAD_ID)))
+        result = asyncio.run(run_turn(deps))
 
         # ── 终态 ──
         assert result.status is TurnStatus.COMPLETED

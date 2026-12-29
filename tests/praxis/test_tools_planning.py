@@ -52,7 +52,6 @@ def make_ctx(
         ),
         turn_id=turn.turn_id,
         thread_id="thread-plan",
-        policy_revision=policy.revision,
     )
 
 

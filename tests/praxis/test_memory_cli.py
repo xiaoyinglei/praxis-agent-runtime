@@ -42,6 +42,7 @@ from praxis.protocol.messages import ToolCall
 from praxis.protocol.models import ModelResponse, Usage
 from praxis.protocol.permission import PermissionContext, SandboxAvailability
 from praxis.protocol.policy import PermissionPolicy
+from praxis.protocol.session import SessionOptions
 from praxis.protocol.tools import (
     CancellationMode,
     InterruptBehavior,
@@ -675,7 +676,9 @@ def test_real_cli_entrypoint_navigation_matches_model_and_resume(
 
     # model 入口:组合根 open_session。
     model_adapter = ScriptedAdapter([_resp("done")])
-    model_session = open_session(workspace, model_adapter, enable_memory=True, thread_id="model")
+    model_session = open_session(
+        workspace, model_adapter, options=SessionOptions(enable_memory=True), thread_id="model"
+    )
     try:
         asyncio.run(model_session.submit("hi"))
     finally:
@@ -698,7 +701,7 @@ def test_real_cli_entrypoint_navigation_matches_model_and_resume(
     resume_session = open_session(
         workspace,
         resume_adapter,
-        enable_memory=True,
+        options=SessionOptions(enable_memory=True),
         thread_id="resume",
         extra_tools=[_approval_tool()],
     )

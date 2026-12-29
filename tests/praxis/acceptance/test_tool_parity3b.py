@@ -660,7 +660,6 @@ def _pipeline_ctx(
         ),
         turn_id="turn-1",
         thread_id="thread-1",
-        policy_revision=effective.revision,
         hooks=hooks,
     )
 

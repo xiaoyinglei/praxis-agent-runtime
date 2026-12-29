@@ -377,7 +377,9 @@ def test_program_cannot_use_external_read_grants(tmp_path, monkeypatch):
 
         frame = ToolCall("p", "code_execution", {"code": code})
         adapter = runtime.ScriptedAdapter(runtime.load_scripted_responses(script(root, [frame])))
-        session = runtime.open_session(root, adapter, enable_program=True, external_read_dirs=(str(outside),))
+        session = runtime.open_session(
+            root, adapter, options=SessionOptions(enable_program=True), access=runtime.WorkspaceAccess((str(outside),))
+        )
         try:
             assert (await session.submit("inspect")).status == "completed"
             return session.messages(), session.items()

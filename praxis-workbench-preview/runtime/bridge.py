@@ -43,9 +43,14 @@ from praxis.interfaces.sdk import (
     ModelConfigStore,
     ModelEntry,
     ModelOutputPreview,
+    ResumeAction,
     ScriptedAdapter,
     Session,
+    SessionOptions,
+    WorkspaceAccess,
     available_catalog,
+    bind_model,
+    build_session,
     bundled_catalog,
     catalog_entry,
     connect_mcp_servers,
@@ -53,7 +58,7 @@ from praxis.interfaces.sdk import (
     latest_plan,
     load_scripted_responses,
     model_adapter_for,
-    open_session,
+    model_from_spec,
     open_session_controls,
     operator_tool_result,
     resolve_declared_policy,
@@ -68,13 +73,13 @@ from praxis.protocol.delivery import DeliveryConflictError, DeliveryUnavailableE
 from praxis.protocol.floor import host_config_dir
 from praxis.protocol.json import thaw_json
 from praxis.protocol.models import REASONING_EFFORTS
+from praxis.protocol.session import ModelIdentity, TurnBinding
 from praxis.protocol.workspaces import CheckpointError
 
 MODEL = "deepseek-flash"
 DIRECT_MODELS = {MODEL: "DeepSeek Flash", "deepseek-v4-pro": "DeepSeek V4 Pro"}
 ENDPOINT = "https://api.deepseek.com/v1"
 MODES = {"ask", "on-request", "never", "bypass"}
-RESUME_PAUSES = {"completion_waiting", "completion_blocked", "budget_contention"}
 DIRECT_CREDENTIAL = "DEEPSEEK_API_KEY"
 MAX_DOTENV_BYTES = 1024 * 1024
 MARKDOWN = MarkdownIt("commonmark", {"html": False}).enable(("table", "strikethrough")).disable("image")
@@ -85,8 +90,7 @@ class PausedSession:
     turn_id: str
     review_model: str
     session: Session
-    external_read_dirs: tuple[str, ...] = ()
-    desktop_approval: bool = False
+    access: WorkspaceAccess
 
 
 def effective_review_model(selection):
@@ -416,14 +420,14 @@ class Bridge:
                 for item in result.pending_approvals
             ],
             "unknown": result.unknown_calls,
+            "unknown_tool_calls": result.unknown_tool_calls,
             "resolutions": [
                 {"state": item.state, "id": item.resolution_id, "call": item.call_id, "window": item.window_seq,
                  "tool": item.tool_name, "actions": item.actions, "path": self.redact(item.path or "")}
                 for item in result.pending_resolutions
             ],
             "ready": [item.request_seq for item in session.ready_approvals() if item.turn_id == turn.turn_id],
-            "can_resume": result.status.value == "interrupted"
-            or (result.status.value == "paused" and result.reason in RESUME_PAUSES),
+            "can_resume": any(action in (ResumeAction.CONFIRM, ResumeAction.RETRY) for action in result.resume_actions),
         }
 
     def view(self, req, root, thread, mode):
@@ -738,89 +742,62 @@ class Bridge:
             raise
         return store
 
+    def approval_reviewer(self, root, choice, spec, credential):
+        """Automatic review only uses the direct connection selected for it."""
+        try:
+            if choice.model_id != MODEL or not choice.is_direct:
+                review, credential = self.select_model(root, MODEL, require_direct=True)
+                with closing(self.model_config(review)) as store:
+                    spec = store.resolve_spec(MODEL)
+            if not credential:
+                return None
+            self.secrets.add(credential)
+            return ModelApprovalReviewer(model_adapter_for(spec, credential), unit_costs=spec.cost)
+        except (ValueError, OSError, subprocess.SubprocessError):
+            # An unavailable optional reviewer leaves human approval available.
+            return None
+
     def model_session(
-        self, root, thread, mode, turn, model, effort, *, review_model=None, bundle=None, external_read_dirs=(),
-        desktop_approval=False, enable_memory=False,
+        self, root, thread, mode, turn, model, effort, *,
+        review_model=None, bundle=None, access=None, enable_memory=False,
     ):
+        recorded = None
+        progress = 0
         if turn:
             with self.controls(root, thread, mode) as controls:
                 binding = controls.status(turn).binding
+                if self.script:
+                    progress = controls.model_response_count(turn)
             if binding.get("operator_tool"):
                 return open_session_controls(root, thread_id=thread, mode=mode)
-        else:
-            binding = {}
-        integration = {"extra_tools": bundle.tools, "integrations": (bundle,)} if bundle else {}
-        if enable_memory:
-            integration["enable_memory"] = True
+            recorded = TurnBinding.from_mapping(binding)
+            effort = recorded.reasoning_effort
+
+        reviewer = None
         if self.script:
-            with self.controls(root, thread, mode) as controls:
-                progress = controls.model_response_count(turn) if turn else 0
-            adapter = ScriptedAdapter(
-                load_scripted_responses(self.script)[progress:], delay_seconds=self.script_delay
-            )
-            return open_session(
-                root,
-                adapter,
-                thread_id=thread,
-                mode=mode,
-                resume_turn_id=turn,
-                reasoning_effort=effort,
-                approval_review_model="",
-                external_read_dirs=external_read_dirs,
-                desktop_approval=desktop_approval,
-                **integration,
-            )
-        if turn:
-            model = binding.get("model_alias") or binding.get("model")
-            effort = binding.get("reasoning_effort")
-            if not isinstance(model, str) or not model:
-                raise ValueError("当前轮次没有可用的历史模型绑定。")
-        choice, credential = self.select_model(root, model)
-        model = choice.model_id
-        store = self.model_config(choice)
-        review_store = None
-        try:
-            spec = store.resolve_spec(model)
-            if turn and binding.get("model_alias") and spec.wire_model_id != binding.get("model"):
-                raise ValueError("历史轮次绑定的供应商模型已变更，请恢复原配置后重试。")
+            adapter = ScriptedAdapter(load_scripted_responses(self.script)[progress:], delay_seconds=self.script_delay)
+            client = bind_model(adapter, reasoning_effort=effort)
+        else:
+            if recorded is not None:
+                model = recorded.model.alias or binding.get("model")
+                if not isinstance(model, str) or not model:
+                    raise ValueError("当前轮次没有可用的历史模型绑定。")
+            choice, credential = self.select_model(root, model)
+            with closing(self.model_config(choice)) as store:
+                spec = store.resolve_spec(choice.model_id)
+            if recorded is not None and not recorded.model.matches(ModelIdentity.from_spec(spec)):
+                raise ValueError("历史轮次绑定的服务地址或供应商模型已变更，请恢复原配置后重试。")
             if credential:
                 self.secrets.add(credential)
-            reviewer = None
+            client = model_from_spec(spec, credential, reasoning_effort=effort)
             if effective_review_model(review_model) == MODEL:
-                try:
-                    if model == MODEL and choice.is_direct:
-                        review_store, review_credential = store, credential
-                    else:
-                        review_choice, review_credential = self.select_model(root, MODEL, require_direct=True)
-                        review_store = self.model_config(review_choice)
-                    if review_credential:
-                        self.secrets.add(review_credential)
-                        review_spec = review_store.resolve_spec(MODEL)
-                        reviewer = ModelApprovalReviewer(
-                            model_adapter_for(review_spec, review_credential), unit_costs=review_spec.cost,
-                        )
-                except (ValueError, OSError, subprocess.SubprocessError):
-                    # A missing optional review credential leaves human approval available.
-                    pass
-            return open_session(
-                root,
-                model=model,
-                config_store=store,
-                mode=mode,
-                thread_id=thread,
-                resume_turn_id=turn,
-                reasoning_effort=effort,
-                approval_reviewer=reviewer,
-                approval_review_model="",
-                model_api_key=credential,
-                external_read_dirs=external_read_dirs,
-                desktop_approval=desktop_approval,
-                **integration,
-            )
-        finally:
-            if review_store is not None and review_store is not store:
-                review_store.close()
-            store.close()
+                reviewer = self.approval_reviewer(root, choice, spec, credential)
+
+        return build_session(
+            root, client, options=SessionOptions(enable_memory=enable_memory),
+            thread_id=thread, mode=mode, resume_turn_id=turn,
+            approval_reviewer=reviewer, access=access or WorkspaceAccess(), mcp=bundle,
+        )
 
     def direct_config(self, model):
         return self.model_store(self.direct_entry(model))
@@ -891,13 +868,14 @@ class Bridge:
                 isinstance(path, str) and Path(path).is_absolute() and "\0" not in path for path in directories
             ):
                 raise ValueError("外部目录授权无效。")
-            external_read_dirs = tuple(directories) if not background and op != "verify" else ()
+            access = WorkspaceAccess.for_desktop(
+                mode, directories if not background and op != "verify" else (), approval=desktop_approval,
+            )
             review_model = effective_review_model((req["review_model"] or "") if "review_model" in req else None)
             cached = self.paused_sessions.pop(key, None) if op != "verify" else None
             if cached is not None:
                 if (not background and cached.turn_id == turn and cached.review_model == review_model
-                        and cached.external_read_dirs == external_read_dirs
-                        and cached.desktop_approval == desktop_approval):
+                        and cached.access == access):
                     session = cached.session
                     session.set_permission_mode(mode)
                 else:
@@ -905,18 +883,10 @@ class Bridge:
             if session is None and (op == "verify" or background):
                 session = await asyncio.to_thread(open_session_controls, root, thread_id=thread, mode=mode)
             elif session is None:
-                mcp_options = {}
-                if req.get("enable_memory") is True and not turn:
-                    mcp_options["enable_memory"] = True
-                if external_read_dirs:
-                    mcp_options["external_read_dirs"] = external_read_dirs
-                if desktop_approval:
-                    mcp_options["desktop_approval"] = True
                 if resolve_mcp_config_path(root) is not None:
                     policy = resolve_declared_policy(root, None)
                     bundle = await connect_mcp_servers(root, policy=policy)
                     self.record_mcp(root, bundle)
-                    mcp_options["bundle"] = bundle
                 session = await asyncio.to_thread(
                     self.model_session,
                     root,
@@ -926,7 +896,9 @@ class Bridge:
                     req.get("model"),
                     req.get("effort"),
                     review_model=review_model,
-                    **mcp_options,
+                    bundle=bundle,
+                    access=access,
+                    enable_memory=req.get("enable_memory") is True and not turn,
                 )
             self.running_sessions[(root, thread)] = session
             starting_mode = self.starting_modes.pop((root, thread), None)
@@ -971,9 +943,13 @@ class Bridge:
                     if checkpoint else partial(session.verify_changes, req["check"], current=True, source_turn_id=turn)
                 )
             result = await self.observe(operation, session, root, thread)
-            if not background and op != "verify" and getattr(result, "status", None) == "paused":
+            # A retry after configuring prices must reopen the model with its current rates.
+            if (
+                not background and op != "verify" and getattr(result, "status", None) == "paused"
+                and getattr(result, "reason", None) != "pricing_unavailable"
+            ):
                 self.paused_sessions[key] = PausedSession(
-                    result.turn_id, review_model, session, external_read_dirs, desktop_approval,
+                    result.turn_id, review_model, session, access,
                 )
                 session = None
                 bundle = None  # The paused Session still owns its MCP connections.

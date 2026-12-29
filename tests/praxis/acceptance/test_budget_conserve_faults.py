@@ -54,6 +54,7 @@ from praxis.interfaces.sdk import (
     open_session_controls,
 )
 from praxis.protocol.budget import Limits, limits_from_payload
+from praxis.protocol.session import SessionOptions
 from praxis.store.log import ItemEntry, Store, append_items_tx
 from praxis.store.turns import create_turn_tx, get_turn, list_turns
 
@@ -1106,7 +1107,7 @@ def test_cli_budget_near_limit_pauses_then_extend_tokens_resumes(tmp_path: Path)
             workspace,
             ScriptedAdapter([_response(s) for s in frames]),
             thread_id="budget-cli",
-            budget=Limits(tokens=22),
+            options=SessionOptions(budget=Limits(tokens=22)),
         )
         try:
             result = await session.submit("go")

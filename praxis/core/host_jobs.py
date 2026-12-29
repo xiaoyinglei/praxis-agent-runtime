@@ -17,6 +17,7 @@ from praxis.core.approvals import ready_approvals
 from praxis.core.execution import ExecutionIdentityError, resolve_execution_location_tx
 from praxis.core.locks import ThreadBusy, ThreadExecutionLock, thread_execution_lock
 from praxis.core.resolutions import RESOLUTION_PAUSES
+from praxis.core.results import retry_transition
 from praxis.core.session import (
     ApprovalSnapshotChangedError,
     ConversationBusy,
@@ -26,9 +27,7 @@ from praxis.core.session import (
 )
 from praxis.core.statemachine import IllegalTransition, TurnStatus
 from praxis.protocol.attachments import draft_job_key
-from praxis.protocol.budget import BUDGET_CONTENTION_REASON
 from praxis.protocol.channels import CHANNEL_INPUT_KEY, ChannelForbiddenError
-from praxis.protocol.completion import COMPLETION_RETRY_REASONS
 from praxis.protocol.host import (
     DraftStart,
     HostJob,
@@ -270,7 +269,7 @@ class HostJobs:
                 raise HostJobInvalidError("approval has no unconsumed decision in this pause")
         elif (
             not resume.reconcile and not resume.resolutions and not resume.extend
-            and last_status_reason_tx(conn, turn) not in (BUDGET_CONTENTION_REASON, *COMPLETION_RETRY_REASONS)
+            and retry_transition(last_status_reason_tx(conn, turn)) is None
         ):
             raise HostJobInvalidError(
                 "a paused turn requires reconciliation, a budget extension or a recorded decision"

@@ -28,6 +28,7 @@ from praxis.interfaces.sdk import (
     open_session_controls,
 )
 from praxis.interfaces.tui.app import render_operator_output
+from praxis.protocol.session import SessionOptions
 
 
 def test_paged_sdk_reads_keep_the_opening_and_terminal_order(workspace: Path) -> None:
@@ -137,8 +138,10 @@ def test_a_new_pause_reusing_the_call_id_requires_its_own_decision(workspace: Pa
 def test_chat_reopens_a_turn_using_its_persisted_delivery_tools(workspace: Path) -> None:
     async def run() -> None:
         original = open_session(
-            workspace, ScriptedAdapter([]), thread_id="delivery", budget=Limits(steps=0),
-            completion_policy=CompletionPolicy(),
+            workspace,
+            ScriptedAdapter([]),
+            thread_id="delivery",
+            options=SessionOptions(budget=Limits(steps=0), completion_policy=CompletionPolicy()),
         )
         try:
             paused = await original.submit("Prepare the delivery.")
@@ -171,8 +174,11 @@ def test_chat_preserves_explicit_subagent_opt_out_on_resume(workspace: Path, req
     async def run() -> None:
         thread_id = "older-delivery"
         original = open_session(
-            workspace, ScriptedAdapter([]), thread_id=thread_id, budget=Limits(steps=0),
-            completion_policy=CompletionPolicy(), enable_subagents=False,
+            workspace,
+            ScriptedAdapter([]),
+            thread_id=thread_id,
+            options=SessionOptions(budget=Limits(steps=0), completion_policy=CompletionPolicy()),
+            enable_subagents=False,
         )
         try:
             paused = await original.submit("Prepare the delivery.")
@@ -182,7 +188,7 @@ def test_chat_preserves_explicit_subagent_opt_out_on_resume(workspace: Path, req
         adapter = ScriptedAdapter([ModelResponse("done", (), Usage(1, 1), "stop")])
         current = open_session(
             workspace, adapter, thread_id=thread_id,
-            completion_policy=CompletionPolicy(integrate_write_children=require_integration),
+            options=SessionOptions(completion_policy=CompletionPolicy(integrate_write_children=require_integration)),
         )
         try:
             assert "integrate_child_workspace" in current.tools

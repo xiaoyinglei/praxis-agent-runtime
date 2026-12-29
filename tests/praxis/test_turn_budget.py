@@ -32,8 +32,9 @@ from praxis.core import session as session_module
 from praxis.core.budget import BudgetTracker, fold_turn_facts
 from praxis.core.events import EventBus
 from praxis.core.recovery import sweep
+from praxis.core.session import SessionModel
 from praxis.core.statemachine import TurnStatus, transition
-from praxis.core.turn import TurnDeps, TurnResult, TurnState, run_turn
+from praxis.core.turn import ModelTurn, TurnIdentity, TurnResult, run_turn
 from praxis.interfaces import sdk as sdk_pkg
 from praxis.interfaces.cli import app
 from praxis.interfaces.sdk import Limits, open_session
@@ -42,9 +43,8 @@ from praxis.protocol.items import ItemKind
 from praxis.protocol.json import JsonValue
 from praxis.protocol.messages import ToolCall
 from praxis.protocol.models import CostMicros, ModelResponse, ModelSpec, Usage, WireRequest
-from praxis.protocol.permission import PermissionContext
-from praxis.protocol.policy import PermissionPolicy
 from praxis.protocol.sandbox import ToolExecContext
+from praxis.protocol.session import SessionOptions
 from praxis.protocol.tools import (
     CancellationMode,
     InterruptBehavior,
@@ -57,6 +57,7 @@ from praxis.protocol.tools import (
 from praxis.store.log import ItemEntry, Store
 from praxis.store.turns import create_turn, get_turn
 from tests.praxis.conftest import make_minimal_tool
+from tests.praxis.tool_facts import turn_context
 
 THREAD = "thread-1"
 TURN = "turn-1"
@@ -116,21 +117,15 @@ def _deps(
     adapter: Any,
     tools: Mapping[str, Tool],
     *,
+    turn_id: str = TURN,
     budget: BudgetTracker | None = None,
     compact_limit_tokens: int | None = None,
     measure_tokens: Callable[[WireRequest], int] | None = None,
-) -> TurnDeps:
-    return TurnDeps(
-        store=store,
-        bus=bus,
-        adapter=adapter,
-        tools=tools,
-        permissions=PermissionContext(workspace=str(workspace), policy=PermissionPolicy(), mode="on-request"),
-        workspace=workspace,
+) -> ModelTurn:
+    return ModelTurn(
+        dispatch=turn_context(store, bus, workspace, TurnIdentity(turn_id, THREAD), tools=tools, budget=budget),
+        model=SessionModel(adapter=adapter, compact_limit_tokens=compact_limit_tokens, measure_tokens=measure_tokens),
         system_prompt="test-agent system prompt",
-        budget=budget,
-        compact_limit_tokens=compact_limit_tokens,
-        measure_tokens=measure_tokens,
     )
 
 
@@ -172,7 +167,7 @@ def test_steps_budget_exhaustion_pauses_not_fails(store: Store, bus: Any, worksp
         store, bus, workspace, adapter, {"noop": _toy_tool("noop")}, budget=_tracker(store, Limits(steps=2))
     )
 
-    result = asyncio.run(run_turn(deps, TurnState(TURN, THREAD)))
+    result = asyncio.run(run_turn(deps))
 
     assert result.status is TurnStatus.PAUSED  # 树预算是约定,不是失控:绝不 FAILED
     assert result.reason == "budget_exhausted"
@@ -206,7 +201,7 @@ def test_token_exhaustion_pauses_before_next_dispatch_settle_not_truncated(
     tracker = _tracker(store, Limits(tokens=100))
     deps = _deps(store, bus, workspace, adapter, {"noop": _toy_tool("noop")}, budget=tracker)
 
-    result = asyncio.run(run_turn(deps, TurnState(TURN, THREAD)))
+    result = asyncio.run(run_turn(deps))
 
     assert result.status is TurnStatus.PAUSED and result.reason == "budget_exhausted"
     assert result.budget_dimension == "tokens"
@@ -257,7 +252,7 @@ def _compaction_scenario(
         compact_limit_tokens=1000 if compact else None,
         measure_tokens=(lambda req: sum(len(m.content) for m in req.messages) // 4) if compact else None,
     )
-    result = asyncio.run(run_turn(deps, TurnState(TURN, THREAD)))
+    result = asyncio.run(run_turn(deps))
     return result, tracker
 
 
@@ -319,7 +314,7 @@ def test_normal_dispatch_after_continuation_cannot_eat_protected_tail(
         ),
     )
 
-    result = asyncio.run(run_turn(deps, TurnState(TURN, THREAD)))
+    result = asyncio.run(run_turn(deps))
 
     assert result.status is TurnStatus.PAUSED and result.reason == "budget_exhausted"
     assert result.budget_dimension == "tokens"
@@ -353,7 +348,7 @@ def test_over_threshold_without_compaction_readmits_as_normal(store: Store, bus:
         measure_tokens=lambda req: sum(len(m.content) for m in req.messages) // 4,
     )
 
-    result = asyncio.run(run_turn(deps, TurnState(TURN, THREAD)))
+    result = asyncio.run(run_turn(deps))
 
     assert result.status is TurnStatus.PAUSED and result.reason == "budget_exhausted"
     kinds = _kinds(store)
@@ -377,7 +372,7 @@ def test_pricing_unavailable_pauses_before_dispatch(
         store, bus, workspace, adapter, {}, budget=_tracker(store, Limits(cost_micros=1), unit_costs=unit_costs)
     )
 
-    result = asyncio.run(run_turn(deps, TurnState(TURN, THREAD)))
+    result = asyncio.run(run_turn(deps))
 
     assert result.status is TurnStatus.PAUSED and result.reason == "pricing_unavailable"
     assert result.budget_dimension is None  # 只有 budget_exhausted 填耗尽维
@@ -403,7 +398,7 @@ def test_cost_exhaustion_pauses_with_budget_exhausted(store: Store, bus: Any, wo
     )
     deps = _deps(store, bus, workspace, adapter, {"noop": _toy_tool("noop")}, budget=tracker)
 
-    result = asyncio.run(run_turn(deps, TurnState(TURN, THREAD)))
+    result = asyncio.run(run_turn(deps))
 
     assert result.status is TurnStatus.PAUSED and result.reason == "budget_exhausted"
     assert result.budget_dimension == "cost_micros"
@@ -420,14 +415,15 @@ def test_unlimited_tracker_item_sequence_identical_to_no_budget(store: Store, bu
     tools = {"noop": _toy_tool("noop")}
     _turn(store)
     baseline = asyncio.run(run_turn(
-        _deps(store, bus, workspace, ScriptedAdapter(script), tools), TurnState(TURN, THREAD),
+        _deps(store, bus, workspace, ScriptedAdapter(script), tools),
     ))
     baseline_kinds = _kinds(store)
 
     _turn(store, turn_id="turn-2")
     adapter = ScriptedAdapter(script)
-    deps = _deps(store, bus, workspace, adapter, tools, budget=_tracker(store, UNLIMITED, turn_id="turn-2"))
-    result = asyncio.run(run_turn(deps, TurnState("turn-2", THREAD)))
+    tracker = _tracker(store, UNLIMITED, turn_id="turn-2")
+    deps = _deps(store, bus, workspace, adapter, tools, turn_id="turn-2", budget=tracker)
+    result = asyncio.run(run_turn(deps))
 
     assert baseline.status is TurnStatus.COMPLETED
     assert result.status is TurnStatus.COMPLETED and result.output == "done"
@@ -436,14 +432,16 @@ def test_unlimited_tracker_item_sequence_identical_to_no_budget(store: Store, bu
 
 def test_sdk_max_steps_is_one_persisted_budget(open_ws: Callable[..., Any]) -> None:
     script = [_resp("", (("c1", "minimal", {}),)), _resp("done")]
-    session = open_ws(ScriptedAdapter(script), tools=[make_minimal_tool()], max_steps=1)
+    session = open_ws(
+        ScriptedAdapter(script), tools=[make_minimal_tool()], options=SessionOptions(budget=Limits(steps=1))
+    )
     paused = asyncio.run(session.submit("task"))
     assert paused.status is TurnStatus.PAUSED and paused.budget_dimension == "steps"
     assert session.turn_budget_limits(paused.turn_id).steps == 1
     done = asyncio.run(session.resume(paused.turn_id, extend={"steps": 1}))
     assert done.status is TurnStatus.COMPLETED and done.output == "done"
-    with pytest.raises(ValueError, match="steps"):
-        open_ws(ScriptedAdapter([]), budget=Limits(steps=5), max_steps=4)
+    with pytest.raises(TypeError, match="max_steps"):
+        open_ws(ScriptedAdapter([]), options=SessionOptions(budget=Limits(steps=5)), max_steps=4)
 
 
 def _seed_round(store: Store, call_id: str) -> None:
@@ -481,9 +479,8 @@ def test_steps_counted_only_from_persisted_rounds(store: Store, bus: Any, worksp
     _seed_round(store, "p2")
     adapter = ScriptedAdapter([_resp("done")])
     deps = _deps(store, bus, workspace, adapter, {"noop": _toy_tool("noop")})
-    state = TurnState(TURN, THREAD)
 
-    result = asyncio.run(run_turn(deps, state))
+    result = asyncio.run(run_turn(deps))
 
     assert result.status is TurnStatus.COMPLETED
     assert fold_turn_facts(store.read_turn_items(TURN), unit_costs=None).steps == 2
@@ -503,9 +500,8 @@ def test_explicit_steps_accumulate_across_resume(store: Store, bus: Any, workspa
         store, bus, workspace, adapter, {"noop": _toy_tool("noop")},
         budget=_tracker(store, Limits(steps=2)),
     )
-    state = TurnState(TURN, THREAD)
 
-    paused = asyncio.run(run_turn(deps, state))
+    paused = asyncio.run(run_turn(deps))
     assert paused.status is TurnStatus.PAUSED and paused.reason == "budget_exhausted"
     assert fold_turn_facts(store.read_turn_items(TURN), unit_costs=None).steps == 2
 
@@ -513,7 +509,7 @@ def test_explicit_steps_accumulate_across_resume(store: Store, bus: Any, workspa
         THREAD, TURN, [ItemEntry(kind=ItemKind.BUDGET_EXTENSION, payload={"limits_delta": {"steps": 5}})]
     )
     transition(store, bus, TURN, TurnStatus.RUNNING, reason="budget_extended")
-    result = asyncio.run(run_turn(deps, state))
+    result = asyncio.run(run_turn(deps))
 
     assert result.status is TurnStatus.COMPLETED and result.output == "done"
     assert _kinds(store).count(ItemKind.MODEL_RESPONSE) == 4
@@ -559,7 +555,7 @@ def _other_store(workspace: Path, fn: Callable[[Store], Any]) -> Any:
 
 
 def test_submit_binding_carries_budget_payload(workspace: Path, open_ws: Callable[..., Any]) -> None:
-    session = open_ws(ScriptedAdapter([_sresp("hi")]), budget=Limits(tokens=100, steps=3))
+    session = open_ws(ScriptedAdapter([_sresp("hi")]), options=SessionOptions(budget=Limits(tokens=100, steps=3)))
 
     result = asyncio.run(session.submit("go"))
 
@@ -614,7 +610,12 @@ def test_no_step_budget_continues_through_multiple_fifties(open_ws: Callable[...
 def test_public_step_budget_survives_fifty_rounds_and_reopen(workspace: Path, limit: int) -> None:
     count = limit
     script = [_sresp("", ((f"c{i}", "minimal", {}),)) for i in range(count)]
-    first = open_session(workspace, ScriptedAdapter(script), budget=Limits(steps=limit), tools=[make_minimal_tool()])
+    first = open_session(
+        workspace,
+        ScriptedAdapter(script),
+        options=SessionOptions(budget=Limits(steps=limit)),
+        tools=[make_minimal_tool()],
+    )
     try:
         paused = asyncio.run(first.submit("long job"))
         assert paused.status is TurnStatus.PAUSED and paused.budget_dimension == "steps", paused.reason
@@ -641,7 +642,7 @@ def test_budget_exhausted_resume_extend_continues(workspace: Path, open_ws: Call
             _sresp("done"),
         ]
     )
-    session = open_ws(adapter, budget=Limits(steps=2), tools=[make_minimal_tool()])
+    session = open_ws(adapter, options=SessionOptions(budget=Limits(steps=2)), tools=[make_minimal_tool()])
 
     paused = asyncio.run(session.submit("go"))
     assert paused.status is TurnStatus.PAUSED and paused.reason == "budget_exhausted"
@@ -666,7 +667,7 @@ def test_budget_exhausted_resume_extend_continues(workspace: Path, open_ws: Call
 def test_extend_validation_before_transition_zero_writes(workspace: Path, open_ws: Callable[..., Any]) -> None:
     """R-T3-3:负值/bool/未知维度一律拒绝,且拒绝发生在任何 transition/写入之前。"""
     adapter = ScriptedAdapter([_sresp("", (("c1", "minimal", {}),)), _sresp("done")])
-    session = open_ws(adapter, budget=Limits(steps=1), tools=[make_minimal_tool()])
+    session = open_ws(adapter, options=SessionOptions(budget=Limits(steps=1)), tools=[make_minimal_tool()])
     paused = asyncio.run(session.submit("go"))
     assert paused.status is TurnStatus.PAUSED and paused.reason == "budget_exhausted"
     before = [(i.seq, i.kind) for i in session.items()]
@@ -745,7 +746,7 @@ def test_missing_budget_binding_no_warning(
 
 def test_explicit_adapter_without_pricing_fail_closed(workspace: Path, open_ws: Callable[..., Any]) -> None:
     """显式 adapter 无 ModelSpec → unit_costs None → cost 限额生效即 fail-closed。"""
-    session = open_ws(ScriptedAdapter([_sresp("hi")]), budget=Limits(cost_micros=10))
+    session = open_ws(ScriptedAdapter([_sresp("hi")]), options=SessionOptions(budget=Limits(cost_micros=10)))
 
     result = asyncio.run(session.submit("go"))
 
@@ -755,7 +756,8 @@ def test_explicit_adapter_without_pricing_fail_closed(workspace: Path, open_ws: 
 def test_composition_injects_unit_costs_from_config_store(
     workspace: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    config = ModelConfigStore(tmp_path / "models.db")
+    monkeypatch.setenv("PRAXIS_CONFIG_DIR", str(tmp_path / "models"))
+    config = ModelConfigStore()
     try:
         connection = ConnectionEntry("local", "ollama", "http://127.0.0.1:11434")
         spec = ModelSpec(
@@ -765,23 +767,22 @@ def test_composition_injects_unit_costs_from_config_store(
         revision = config.upsert_model(ModelEntry(spec=spec, connection=connection, revision=0))
         config.set_default_model("priced", expected_revision=revision)
 
-        captured: list[TurnDeps] = []
+        captured: list[ModelTurn] = []
 
-        async def fake_run_turn(
-            deps: TurnDeps, state: TurnState, *, resume_calls: Any = (), initial_call: Any = None,
-        ) -> TurnResult:
-            assert initial_call is None
-            captured.append(deps)
-            return TurnResult(
-                turn_id=state.turn_id, status=TurnStatus.COMPLETED, output="ok", reason="model_finished"
-            )
+        async def observe(execution: ModelTurn, **kwargs: Any) -> TurnResult:
+            assert kwargs["initial_call"] is None
+            captured.append(execution)
+            return await run_turn(execution, **kwargs)
 
-        monkeypatch.setattr(session_module, "run_turn", fake_run_turn)
-        session = open_session(workspace, model="priced", config_store=config, budget=Limits(cost_micros=10_000))
+        monkeypatch.setattr(session_module, "run_turn", observe)
+        session = open_session(
+            workspace, model="priced", options=SessionOptions(budget=Limits(steps=0, cost_micros=10_000)),
+        )
         try:
-            asyncio.run(session.submit("hi"))
+            paused = asyncio.run(session.submit("hi"))
+            assert paused.budget_dimension == "steps"
             assert len(captured) == 1
-            tracker = captured[0].budget
+            tracker = captured[0].dispatch.budget
             assert tracker is not None
             node = tracker.refresh()  # store 关闭前读(store 生命周期归 session)
         finally:

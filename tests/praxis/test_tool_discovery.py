@@ -12,6 +12,7 @@ from praxis.core.compaction import maybe_compact
 from praxis.core.context_window import ContextWindow
 from praxis.core.tool_discovery import Discoveries, step_tools
 from praxis.interfaces import sdk
+from praxis.protocol.session import SessionOptions
 from praxis.protocol.tools import ToolSource
 from praxis.store.artifacts import ArtifactStore
 from praxis.tools.builtins.filesystem import create_read_tool
@@ -135,7 +136,9 @@ def test_same_batch_does_not_authorize_unpublished_call_or_forged_result(tmp_pat
 
 def test_discovery_survives_zero_tail_compaction_and_reopen(tmp_path):
     adapter = Capture(find("web"))
-    session = sdk.open_session(tmp_path, adapter, budget=sdk.Limits(steps=1), thread_id="restore")
+    session = sdk.open_session(
+        tmp_path, adapter, options=SessionOptions(budget=sdk.Limits(steps=1)), thread_id="restore"
+    )
     try:
         result = asyncio.run(session.submit("check"))
         assert result.reason == "budget_exhausted"
@@ -187,9 +190,11 @@ def test_browser_catalog_import_does_not_preload_a_conflicting_driver():
 
 def test_measured_request_excludes_cold_tools_and_blocks_reuse_until_reloaded(tmp_path):
     model = Capture(find("alpha"), find("beta"), _tool_resp("retry", "alpha", {"path": "x"}), RESP_DONE)
-    session = sdk.open_session(tmp_path, model, extra_tools=[extra(tmp_path, "alpha"), extra(tmp_path, "beta")])
-    session._compact_limit_tokens = 50
-    session._measure_tokens = lambda req: 100 if {"alpha", "beta"} <= names(req) else 40
+    client = replace(
+        sdk.bind_model(model), compact_limit_tokens=50,
+        measure_tokens=lambda req: 100 if {"alpha", "beta"} <= names(req) else 40,
+    )
+    session = sdk.open_session(tmp_path, client, extra_tools=[extra(tmp_path, "alpha"), extra(tmp_path, "beta")])
     try:
         asyncio.run(session.submit("discover"))
         assert "alpha" in names(model.sent[1])
@@ -208,10 +213,11 @@ def test_measured_request_excludes_cold_tools_and_blocks_reuse_until_reloaded(tm
 
 def test_oversized_selection_explains_actual_capacity_without_truncating_schema(tmp_path):
     model = Capture(find("huge"), RESP_DONE)
-    session = sdk.open_session(tmp_path, model, extra_tools=[extra(tmp_path, "huge")])
-    session._compact_limit_tokens = None
-    session._context_window_tokens = 100_000
-    session._measure_tokens = lambda req: 200_000 if "huge" in names(req) else 100
+    client = replace(
+        sdk.bind_model(model), context_window_tokens=100_000,
+        measure_tokens=lambda req: 200_000 if "huge" in names(req) else 100,
+    )
+    session = sdk.open_session(tmp_path, client, extra_tools=[extra(tmp_path, "huge")])
     try:
         assert asyncio.run(session.submit("load")).status == "completed"
         assert "huge" not in names(model.sent[1])

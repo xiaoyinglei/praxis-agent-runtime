@@ -55,6 +55,7 @@ from praxis.protocol.models import ModelResponse, Usage
 from praxis.protocol.permission import PermissionUpdate
 from praxis.protocol.policy import ToolRule, path_access, resolve_policy
 from praxis.protocol.sandbox import ToolExecContext
+from praxis.protocol.session import SessionOptions
 from praxis.protocol.tools import (
     CancellationMode,
     InterruptBehavior,
@@ -286,7 +287,7 @@ def test_spawn_default_grant_reserves_half_of_parent_remaining(workspace: Path) 
             ]
         )
         parent = open_session(
-            workspace, adapter, tools=tools, thread_id="parent", budget=Limits(tokens=1000)
+            workspace, adapter, tools=tools, thread_id="parent", options=SessionOptions(budget=Limits(tokens=1000))
         )
         manager = SubagentManager(parent=parent, store=parent.store)
         holder.append(manager)
@@ -356,7 +357,7 @@ def test_spawn_requested_truncated_to_share_and_small_request_honored(workspace:
             ]
         )
         parent = open_session(
-            workspace, adapter, tools=tools, thread_id="parent", budget=Limits(tokens=1000)
+            workspace, adapter, tools=tools, thread_id="parent", options=SessionOptions(budget=Limits(tokens=1000))
         )
         manager = SubagentManager(parent=parent, store=parent.store)
         holder.append(manager)
@@ -389,7 +390,7 @@ def test_spawn_small_request_granted_as_requested(workspace: Path) -> None:
             ]
         )
         parent = open_session(
-            workspace, adapter, tools=tools, thread_id="parent", budget=Limits(tokens=1000)
+            workspace, adapter, tools=tools, thread_id="parent", options=SessionOptions(budget=Limits(tokens=1000))
         )
         manager = SubagentManager(parent=parent, store=parent.store)
         holder.append(manager)
@@ -421,7 +422,7 @@ def test_spawn_grant_exhausted_dimension_rejected_zero_write(
             [_resp("", (("s1", "spawn_probe", {}),)), _resp("parent done")]
         )
         parent = open_session(
-            workspace, adapter, tools=tools, thread_id="parent", budget=budget
+            workspace, adapter, tools=tools, thread_id="parent", options=SessionOptions(budget=budget)
         )
         manager = SubagentManager(parent=parent, store=parent.store, output_reserve=900)
         holder.append(manager)
@@ -466,7 +467,7 @@ def test_child_completion_settles_unused_share_back_to_parent(workspace: Path) -
             ]
         )
         parent = open_session(
-            workspace, adapter, tools=tools, thread_id="parent", budget=Limits(tokens=1000)
+            workspace, adapter, tools=tools, thread_id="parent", options=SessionOptions(budget=Limits(tokens=1000))
         )
         manager = SubagentManager(parent=parent, store=parent.store)
         holder.append(manager)
@@ -1847,7 +1848,7 @@ def test_worker_state_reads_family_once_and_counts_maintenance_only_as_active(wo
     )
     payload["source"] = "memory"
     store.append_items(threads[0], turns[0], [ItemEntry(ItemKind.CHILD_ALLOCATION, payload)])
-    session = open_session(workspace, ScriptedAdapter([]), thread_id=threads[0], run_sweep=False)
+    session = open_session(workspace, ScriptedAdapter([]), thread_id=threads[0], role="job")
     try:
         manager = SubagentManager(parent=session, store=store, limits_cfg={"max_total": 3, "max_concurrent": 4})
         statements: list[str] = []

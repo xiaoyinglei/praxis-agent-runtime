@@ -25,6 +25,7 @@ from praxis.interfaces.sdk import (
     open_session,
     open_session_controls,
 )
+from praxis.protocol.session import SessionOptions
 from tests.praxis.acceptance.test_background_host import HostCLI
 from tests.praxis.acceptance.test_dirty_delivery import _git
 
@@ -163,7 +164,7 @@ def _cli_delivery(cli: HostCLI, script: Path, policy: Path, empty_script: Path) 
 async def _sdk_delivery(root: Path, script: Path) -> Delivery:
     source_session = open_session(
         root, ScriptedAdapter(load_scripted_responses(script)), thread_id=_THREAD,
-        completion_policy=_POLICY, budget=Limits(tokens=_TOKENS),
+        options=SessionOptions(completion_policy=_POLICY, budget=Limits(tokens=_TOKENS)),
     )
     try:
         source = await source_session.submit(_PROMPT)
